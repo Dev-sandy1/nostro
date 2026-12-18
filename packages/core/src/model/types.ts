@@ -288,7 +288,6 @@ export interface ExpectationChanges {
   readonly dueAt?: Date | null
   readonly expiresAt?: Date | null
   readonly metadata?: Readonly<Record<string, string>>
-  readonly fingerprintSuffix?: bigint | null
 }
 
 export interface Allocation {
@@ -334,6 +333,7 @@ export interface DecisionQuery {
   readonly movementId?: string
   readonly from?: Date
   readonly to?: Date
+  readonly afterSeq?: number
   readonly limit?: number
 }
 
@@ -405,6 +405,8 @@ export interface DecisionCandidateJson {
 export interface DecisionInputsJson {
   readonly movement: MovementJson & { readonly tenantId: string }
   readonly candidates: readonly DecisionCandidateJson[]
+  /** Total open/matching candidates considered before pruning zero-signal rows. */
+  readonly considered?: number
 }
 
 /** A decision written by a transaction, with its tenant and decided-at time. */

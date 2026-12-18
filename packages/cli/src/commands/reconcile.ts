@@ -1,3 +1,4 @@
+import { pairInternalTransfers } from '@nostro-labs/nostro'
 import { COMMON, flag, integer, positionals, tenant } from '../args.js'
 import type { Command } from '../command.js'
 import { COMMON_HELP, withStore } from '../command.js'
@@ -15,12 +16,39 @@ another reconcile: each movement is decided once.
 
 Options:
   --batch <n>         Movements per round (default 100)
+  --pair-transfers    Pair internal transfers already in the exceptions queue
 ${COMMON_HELP}`,
-  options: { ...COMMON, batch: { type: 'string' } },
+  options: { ...COMMON, batch: { type: 'string' }, 'pair-transfers': { type: 'boolean' } },
   async run(args, io) {
     positionals(args, 0)
     const tenantId = tenant(args, io)
     const limit = integer(args, 'batch', 100, 1, 10_000)
+
+    if (flag(args, 'pair-transfers')) {
+      const report = await withStore(args, io, (store) => pairInternalTransfers({ store, tenantId, limit }))
+      const failed = report.errors.length > 0
+      if (flag(args, 'json')) {
+        await write(
+          io.stdout,
+          json({
+            examined: report.examined,
+            paired: report.paired,
+            skipped: report.skipped,
+            journalEntries: report.journalEntries,
+            errors: report.errors.map((e) => ({ movementId: e.movementId, error: e.error.message })),
+          }),
+        )
+        return failed ? 1 : 0
+      }
+      await write(
+        io.stdout,
+        `Examined ${report.examined} exception movement(s): paired ${report.paired} internal transfer(s), skipped ${report.skipped}. Posted ${report.journalEntries} journal entr${report.journalEntries === 1 ? 'y' : 'ies'}.\n`,
+      )
+      for (const e of report.errors) {
+        await write(io.stderr, `Failed on movement ${e.movementId}: ${clean(e.error.message)}\n`)
+      }
+      return failed ? 1 : 0
+    }
 
     const { exceptions, errors, ...totals } = await withStore(args, io, (store) => reconcileAll(store, tenantId, limit, io.signal))
 

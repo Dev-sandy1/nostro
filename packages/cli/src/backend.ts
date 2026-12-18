@@ -166,6 +166,9 @@ class LocalBackend implements Backend {
         if (err instanceof ConstraintError && err.constraint === 'expectation_muxed_id_unique') {
           throw new CliError(err.message)
         }
+        if (err instanceof ConstraintError && err.constraint === 'expectation_fingerprint_unique') {
+          throw new CliError(err.message)
+        }
         throw err
       }
     })
@@ -276,6 +279,7 @@ class ApiBackend implements Backend {
       ...(input.metadata === undefined || Object.keys(input.metadata).length === 0
         ? {}
         : { metadata: { ...input.metadata } }),
+      ...(input.fingerprintSuffix === 'allocate' ? { fingerprint: true } : {}),
     }
     return expectationFromJson(await this.client.createExpectation(body))
   }

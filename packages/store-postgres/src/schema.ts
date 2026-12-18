@@ -830,4 +830,10 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     END $do$;
     ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}));
   `,
+  (s) => `
+    DROP INDEX IF EXISTS ${s}.expectations_fingerprint;
+    CREATE UNIQUE INDEX IF NOT EXISTS expectations_fingerprint
+      ON ${s}.expectations (tenant_id, account, asset, fingerprint_suffix)
+      WHERE status IN ('open', 'partially_paid') AND fingerprint_suffix IS NOT NULL;
+  `,
 ]

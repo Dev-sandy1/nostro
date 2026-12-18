@@ -47,7 +47,10 @@ the expectation's status. It is independent of matching's `LATE_BEYOND_WINDOW`: 
 expectation can draw both, as two separate `exception.opened` events.
 
 Records use the same JSON as the HTTP API: amounts are exact decimal strings next to their asset,
-and ids and dates are strings.
+and ids and dates are strings. New `Allocation` records in `movement.decided`,
+`expectation.partially_paid`, and `expectation.settled` carry `strategy` and `score` directly and
+set `decision: null` (the full decision snapshot is stored once per movement in `decisions`); older
+rows may still include `decision`.
 
 ```json
 {

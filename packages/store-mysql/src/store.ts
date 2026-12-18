@@ -101,7 +101,9 @@ import {
   checkJournalPeriodReopen,
   checkResolution,
   exceptionChanged,
+  fingerprintedAmount,
   issueMuxedId,
+  pickFingerprintSuffix,
   expectationAmended,
   expectationChanged,
   expectationCreated,
@@ -365,6 +367,7 @@ class MysqlReader implements StoreReader {
       .add((p) => `movement_id = ${p}`, q.movementId)
       .add((p) => `decided_at >= ${p}`, q.from)
       .add((p) => `decided_at < ${p}`, q.to)
+      .add((p) => `seq > ${p}`, q.afterSeq)
     const sql = `SELECT * FROM ${this.s}.decisions${w} ORDER BY seq${w.limit(q.limit)}`
     return (await this.run<DecisionRow>(sql, w.params)).map(toDecisionRecord)
   }
@@ -1333,20 +1336,40 @@ class MysqlTx extends MysqlReader implements StoreTx {
     let fingerprintSuffix: bigint | null = null
     if (n.fingerprintSuffix === 'allocate') {
       await this.lockTenant(`nostro:fingerprint:${this.s}:${n.tenantId}:${n.account}:${n.amount.asset}`)
-      const rows = await this.run<{ fingerprint_suffix: string }>(
-        `SELECT fingerprint_suffix FROM ${this.s}.expectations
+      const openRows = await this.run<{ id: string; amount: string; decimals: number; status: string; fingerprint_suffix: string | null }>(
+        `SELECT id, amount, decimals, status, fingerprint_suffix FROM ${this.s}.expectations
           WHERE tenant_id = ? AND account = ? AND asset = ?
-            AND status = 'open' AND fingerprint_suffix IS NOT NULL
-          ORDER BY fingerprint_suffix`,
+            AND status IN ('open', 'partially_paid')`,
         [n.tenantId, n.account, n.amount.asset],
       )
-      const taken = new Set(rows.map((r) => BigInt(r.fingerprint_suffix)))
-      let candidate = 1n
-      while (taken.has(candidate)) candidate++
-      fingerprintSuffix = candidate
+      const taken = new Set<bigint>()
+      const openAmounts = new Set<bigint>()
+      const partIds: string[] = []
+      for (const r of openRows) {
+        if (r.fingerprint_suffix != null) taken.add(BigInt(r.fingerprint_suffix))
+        if (r.status === 'partially_paid') partIds.push(r.id)
+        else if (r.decimals === n.amount.decimals) openAmounts.add(BigInt(r.amount))
+      }
+      const allocatedByExp = new Map<string, bigint>()
+      if (partIds.length > 0) {
+        const allocRows = await this.run<{ expectation_id: string; amount: string }>(
+          `SELECT expectation_id, amount FROM ${this.s}.allocations WHERE tenant_id = ? AND expectation_id IN (${partIds.map(() => '?').join(',')})`,
+          [n.tenantId, ...partIds],
+        )
+        for (const a of allocRows) {
+          allocatedByExp.set(a.expectation_id, (allocatedByExp.get(a.expectation_id) ?? 0n) + BigInt(a.amount))
+        }
+      }
+      for (const r of openRows) {
+        if (r.status === 'partially_paid' && r.decimals === n.amount.decimals) {
+          openAmounts.add(BigInt(r.amount) - (allocatedByExp.get(r.id) ?? 0n))
+        }
+      }
+      fingerprintSuffix = pickFingerprintSuffix(n.amount.raw, taken, openAmounts)
     } else if (n.fingerprintSuffix != null) {
       fingerprintSuffix = n.fingerprintSuffix
     }
+    const storedAmount = fingerprintedAmount(n.amount, fingerprintSuffix)
 
     const id = this.ids()
     const savepoint = `nostro_${++this.savepoints}`
@@ -1364,9 +1387,9 @@ class MysqlTx extends MysqlReader implements StoreTx {
           n.reference,
           n.account,
           n.direction ?? 'credit',
-          n.amount.asset,
-          n.amount.decimals,
-          n.amount.raw.toString(),
+          storedAmount.asset,
+          storedAmount.decimals,
+          storedAmount.raw.toString(),
           muxedId == null ? null : muxedId.toString(),
           memoType,
           memoValue,
@@ -1438,7 +1461,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
       await this.run(
         `UPDATE ${this.s}.expectations
             SET amount = ?, decimals = ?, asset = ?, muxed_id = ?, memo_type = ?, memo_value = ?, memo_text = ?,
-                payers = ?, due_at = ?, expires_at = ?, status = ?, metadata = ?, updated_at = ?
+                payers = ?, due_at = ?, expires_at = ?, status = ?, metadata = ?, fingerprint_suffix = ?, updated_at = ?
           WHERE tenant_id = ? AND id = ?`,
         [
           next.amount.raw.toString(),
@@ -1453,6 +1476,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
           next.expiresAt,
           next.status,
           JSON.stringify({ ...next.metadata }),
+          next.fingerprintSuffix == null ? null : next.fingerprintSuffix.toString(),
           next.updatedAt,
           tenantId,
           id,

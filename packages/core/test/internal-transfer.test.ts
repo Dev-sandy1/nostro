@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { NewMovement } from '../src/index.js'
-import { doctor, MemoryStore, Money, asset, reconcile } from '../src/index.js'
+import { doctor, MemoryStore, Money, asset, pairInternalTransfers, reconcile } from '../src/index.js'
 
 const T = 'group'
 const A = `G${'A'.repeat(55)}`
@@ -131,5 +131,76 @@ describe('internal transfers', () => {
     expect(await store.listInternalTransferLinks({ tenantId: T, txHash: hash })).toEqual([])
     expect(await rolesFor(store, debit!.id)).not.toContainEqual(['due_from', 'debit'])
     expect(await rolesFor(store, credit!.id)).not.toContainEqual(['due_to', 'credit'])
+  })
+
+  it('pairs when B has an open invoice or A has an open payout, whichever side is reconciled first', async () => {
+    for (const scenario of ['invoice_on_B', 'payout_on_A'] as const) {
+      for (const firstAccount of [A, B]) {
+        const store = await books()
+        await store.transaction((tx) =>
+          scenario === 'invoice_on_B'
+            ? tx.insertExpectation({ tenantId: T, reference: 'INV-77', account: B, amount: usdc('77'), direction: 'credit' })
+            : tx.insertExpectation({ tenantId: T, reference: 'PAY-77', account: A, amount: usdc('77'), direction: 'debit' }),
+        )
+        const hash = txHash()
+        const debit = transfer({ txHash: hash, amount: usdc('500') })
+        const credit = transfer({ txHash: hash, account: B, direction: 'credit', counterparty: A, amount: usdc('500') })
+        await ingest(store, ...(firstAccount === A ? [debit, credit] : [credit, debit]))
+
+        const report = await reconcile({ store, tenantId: T })
+        expect(report.errors).toEqual([])
+        expect(report.ignored).toBe(1)
+        expect(await store.listInternalTransferLinks({ tenantId: T, txHash: hash })).toHaveLength(1)
+        expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+      }
+    }
+  })
+
+  it('pairs two and three equal transfers in one transaction using operationId', async () => {
+    for (const count of [2, 3]) {
+      const store = await books()
+      const hash = txHash()
+      const batch: NewMovement[] = []
+      for (let i = 1; i <= count; i++) {
+        batch.push(transfer({ txHash: hash, amount: usdc('100'), operationId: `op-${i}` }))
+        batch.push(transfer({ txHash: hash, account: B, direction: 'credit', counterparty: A, amount: usdc('100'), operationId: `op-${i}` }))
+      }
+      await ingest(store, ...batch)
+
+      const report = await reconcile({ store, tenantId: T })
+      expect(report.errors).toEqual([])
+      expect(report.ignored).toBe(count)
+      expect(await store.listInternalTransferLinks({ tenantId: T, txHash: hash })).toHaveLength(count)
+      expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+    }
+  })
+
+  it('pairInternalTransfers clears existing exception queue and is idempotent', async () => {
+    const store = await books()
+    const hash = txHash()
+    const [d, c] = await ingest(
+      store,
+      transfer({ txHash: hash, amount: usdc('200') }),
+      transfer({ txHash: hash, account: B, direction: 'credit', counterparty: A, amount: usdc('200') }),
+    )
+    // Simulate both legs already sitting in exceptions queue.
+    await store.transaction(async (tx) => {
+      await tx.openException({ tenantId: T, code: 'UNEXPECTED_DEBIT', movementId: d!.id, account: A, amount: usdc('200'), detail: 'debit' })
+      await tx.setDisposition(T, d!.id, 'exception')
+      await tx.openException({ tenantId: T, code: 'MEMO_MISSING', movementId: c!.id, account: B, amount: usdc('200'), detail: 'credit' })
+      await tx.setDisposition(T, c!.id, 'exception')
+    })
+
+    const first = await pairInternalTransfers({ store, tenantId: T })
+    expect(first.paired).toBe(1)
+    expect(first.errors).toEqual([])
+    expect((await store.getMovement(T, d!.id))!.disposition).toBe('ignored')
+    expect((await store.getMovement(T, c!.id))!.disposition).toBe('ignored')
+    expect(await store.listExceptions({ tenantId: T, status: 'open' })).toEqual([])
+    expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+
+    const second = await pairInternalTransfers({ store, tenantId: T })
+    expect(second.paired).toBe(0)
+    expect(second.examined).toBe(0)
   })
 })

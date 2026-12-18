@@ -13,6 +13,7 @@ export type ProblemCode =
   | 'not_found'
   | 'reference_taken'
   | 'muxed_id_taken'
+  | 'fingerprint_taken'
   | 'expectation_conflict'
   | 'event_history_pruned'
   | 'consumer_position_conflict'

@@ -57,4 +57,54 @@ describe('decideExceptions batch', () => {
     expect(report.errors).toBe(0)
     expect((await doctor({ store, tenantId: T })).findings).toEqual([])
   })
+
+  it('refuses opposite answers and rethrows unexpected store errors in row mode', async () => {
+    const store = new MemoryStore()
+    await store.transaction((tx) => tx.insertExpectation({ tenantId: T, reference: 'INV-OPP', account: A, amount: xlm('10') }))
+    const m1 = await paid(store, '15')
+    const m2 = await paid(store, '10')
+    const ex1 = (await store.listExceptions({ tenantId: T, movementId: m1.id }))[0]!
+    const ex2 = (await store.listExceptions({ tenantId: T, movementId: m2.id }))[0]!
+
+    // Person A ignores m1.
+    const ig = await decideExceptions({
+      store,
+      tenantId: T,
+      mode: 'row',
+      decisions: [{ exceptionId: ex1.id, decision: { action: 'ignore', note: 'overpayment ignored' } }],
+    })
+    expect(ig.errors).toBe(0)
+
+    // Colleague tries to apply m1 -> refused with exception_not_open.
+    const ap = await decideExceptions({
+      store,
+      tenantId: T,
+      mode: 'row',
+      decisions: [{ exceptionId: ex1.id, decision: { action: 'apply', allocations: [{ reference: 'INV-OPP' }], note: 'apply' } }],
+    })
+    expect(ap.errors).toBe(1)
+    expect(ap.results[0]!.error?.detail).toContain('exception_not_open')
+
+    // Unexpected store failure (e.g. DB serialization error) in row mode is thrown,
+    // leaving already-committed rows committed.
+    const failingStore = Object.create(store) as MemoryStore
+    let calls = 0
+    failingStore.transaction = async (fn) => {
+      calls++
+      if (calls === 2) throw new Error('could not serialize access due to concurrent update')
+      return store.transaction(fn)
+    }
+    await expect(
+      decideExceptions({
+        store: failingStore,
+        tenantId: T,
+        mode: 'row',
+        decisions: [
+          { exceptionId: ex2.id, decision: { action: 'apply', allocations: [{ reference: 'INV-OPP' }], note: 'first' } },
+          { exceptionId: ex1.id, decision: { action: 'ignore', note: 'overpayment ignored' } },
+        ],
+      }),
+    ).rejects.toThrow(/could not serialize/)
+    expect((await store.getMovement(T, m2.id))!.disposition).toBe('allocated')
+  })
 })

@@ -32,10 +32,10 @@ describe('nostro replay', () => {
     const { cwd, movements } = await books()
     const run = await nostro(cwd, ['replay'])
     expect(run.code, run.stderr).toBe(0)
-    expect(run.stdout).toContain('Replayed 3: unchanged 3, would settle 0, would go to person 0, would change expectation 0, unreplayable 0.\n')
+    expect(run.stdout).toContain('Replayed 3: unchanged 3, would settle 0, would go to person 0, would change expectation 0, would change exception 0, unreplayable 0.\n')
     expect(JSON.parse((await nostro(cwd, ['replay', '--json'])).stdout)).toMatchObject({ replayed: 3, unchanged: 3 })
     expect((await nostro(cwd, ['replay', '--to', '2020-01-01'])).stdout).toContain('Replayed 0:')
-    expect((await nostro(cwd, ['replay', '--from', '2020-01-01', '--limit', '1'])).stdout).toContain('Replayed 1:')
+    expect((await nostro(cwd, ['replay', '--from', '2020-01-01', '--limit', '1'])).stdout).toContain('Replayed 1 (truncated):')
 
     const paid = movements.find((m) => m.disposition === 'allocated')!
     expect(await nostro(cwd, ['replay', paid.id])).toMatchObject({ code: 0, stdout: `Movement ${paid.id}: agree\n` })
@@ -208,5 +208,21 @@ describe('nostro export for accounting packages', () => {
       expect(run.code, argv.join(' ')).toBe(2)
       expect(run.stderr, argv.join(' ')).toContain(message)
     }
+  })
+
+  it('nostro expect --fingerprint returns the full amount and fingerprintSuffix', async () => {
+    const cwd = await migrated()
+    const run = await nostro(cwd, ['expect', 'INV-FP-CLI', '--account', A, '--amount', '25', '--fingerprint', '--json'])
+    expect(run.code, run.stderr).toBe(0)
+    const exp = JSON.parse(run.stdout) as { amount: string; fingerprintSuffix: string | null }
+    expect(exp.fingerprintSuffix).toBe('1')
+    expect(exp.amount).toBe('25.0000001')
+  })
+
+  it('nostro reconcile --pair-transfers runs cleanly on an empty queue', async () => {
+    const cwd = await migrated()
+    const run = await nostro(cwd, ['reconcile', '--pair-transfers', '--json'])
+    expect(run.code, run.stderr).toBe(0)
+    expect(JSON.parse(run.stdout)).toMatchObject({ examined: 0, paired: 0, skipped: 0 })
   })
 })

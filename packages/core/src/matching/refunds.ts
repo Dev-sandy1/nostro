@@ -3,6 +3,7 @@ import type { StoreTx } from '../store/index.js'
 import { ConstraintError, refundCoverage, sumAmounts } from '../store/index.js'
 import { postMovement } from '../journal/index.js'
 import type { PostOptions } from '../journal/index.js'
+import { snapshotSpecialDecision } from './decisions.js'
 
 export async function recogniseRefund(
   tx: StoreTx,
@@ -13,6 +14,20 @@ export async function recogniseRefund(
 ): Promise<'allocated' | 'REFUND_UNLINKED'> {
   const tenantId = refund.tenantId
   const unmatched = async (detail: string): Promise<'REFUND_UNLINKED'> => {
+    const decidedAt = new Date()
+    const evidence = { returnHash: String(refund.memo?.value ?? '') }
+    await tx.recordDecision({
+      tenantId,
+      movementId: refund.id,
+      decidedAt,
+      snapshot: snapshotSpecialDecision(
+        refund,
+        { outcome: 'exception', code: 'REFUND_UNLINKED', expectationId: null, amount: refund.amount.toString(), detail },
+        evidence,
+        {},
+        decidedAt,
+      ),
+    })
     await tx.openException({
       tenantId,
       movementId: refund.id,
@@ -20,7 +35,7 @@ export async function recogniseRefund(
       amount: refund.amount,
       code: 'REFUND_UNLINKED',
       detail,
-      evidence: { returnHash: String(refund.memo?.value ?? '') },
+      evidence,
     })
     await tx.setDisposition(tenantId, refund.id, 'exception')
     return 'REFUND_UNLINKED'
@@ -40,12 +55,26 @@ export async function recogniseRefund(
   let credit = candidates[0]!
   if (credit.disposition === 'pending') await prepareCredit(credit.id)
   credit = (await tx.getMovement(tenantId, credit.id))!
+  let link
   try {
-    await tx.linkRefund(tenantId, credit.id, refund.id)
+    link = await tx.linkRefund(tenantId, credit.id, refund.id)
   } catch (err) {
     if (err instanceof ConstraintError) return unmatched(err.message)
     throw err
   }
+  const decidedAt = new Date()
+  await tx.recordDecision({
+    tenantId,
+    movementId: refund.id,
+    decidedAt,
+    snapshot: snapshotSpecialDecision(
+      refund,
+      { outcome: 'refund', creditMovementId: credit.id, linkId: link.id },
+      { creditMovementId: credit.id, linkId: link.id },
+      {},
+      decidedAt,
+    ),
+  })
   const links = await tx.listRefundLinks({ tenantId, creditMovementId: credit.id })
   const allocations = await tx.listAllocations({ tenantId, movementId: credit.id })
   const covered = sumAmounts(

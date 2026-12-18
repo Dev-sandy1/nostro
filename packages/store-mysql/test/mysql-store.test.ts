@@ -91,6 +91,19 @@ if (admin === undefined) {
       expect(await store.schemaVersion()).toEqual({ current: 2, latest: MIGRATIONS.length })
     })
 
+    it('gives two concurrent writers allocating fingerprint suffixes distinct suffixes', async () => {
+      const store = await freshStore()
+      const account = `G${'A'.repeat(55)}`
+      const alloc = (reference: string) =>
+        store.transaction((tx) =>
+          tx.insertExpectation({ tenantId: 't', reference, account, amount: Money.parse('25', NATIVE), fingerprintSuffix: 'allocate' }),
+        )
+      const [a, b] = await Promise.all([alloc('fp1'), alloc('fp2')])
+      expect(a.fingerprintSuffix).not.toBeNull()
+      expect(b.fingerprintSuffix).not.toBeNull()
+      expect(a.fingerprintSuffix).not.toEqual(b.fingerprintSuffix)
+    })
+
     it('commits events in seq order, so a reader after a seq can never miss one', async () => {
       const store = await freshStore()
       const open = (tenantId: string, detail: string) => (tx: StoreTx) =>

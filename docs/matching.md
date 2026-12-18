@@ -34,6 +34,7 @@ randomness, and every decision records its reasons as evidence.
 | `memo_near_miss` | identifier | 0.50 | a text-memo token is one edit from the reference after normalisation | a different reference one character away |
 | `fingerprint_amount` | amount | 0.65 | amount matches a fingerprinted expectation (non-null `fingerprintSuffix`) exactly, inside its window | a payer who rounds off (sends 25 instead of 25.0000137) misses; a coincidental sub-unit match is very unlikely |
 | `exact_amount` | amount | 0.60 unique / 0.20 shared | exactly the amount still owed, same asset, inside the window | any two invoices for the same amount |
+| `rounded_amount` | amount | 0.20 | amount matches the base amount of a fingerprinted expectation with its suffix omitted | multiple fingerprinted invoices share the same base amount; suggestion only, never settles alone |
 | `known_payer` | payer | 0.40 | `counterparty` is an account listed in `payers` | accounts are shared and reused; corroboration only, never an identifier |
 
 **An amount alone never settles anything:** 0.65 (`fingerprint_amount`) and 0.60 (`exact_amount`) are
@@ -46,19 +47,25 @@ automatically. Lowering `threshold` changes that, and should be a deliberate dec
 ### Amount fingerprints
 
 An expectation can carry a `fingerprintSuffix`: a positive integer count of the asset's smallest
-unit, appended to the base invoice amount. An invoice for 25 USDC with suffix 137 (at 7 decimals) is
-invoiced as 25.0000137. The suffix is unique among open expectations on the same `(account, asset)`
-pair; the store enforces this with a partial unique index (SQL stores) or a trigger (SQLite), plus
-uniqueness checks in the memory store.
+unit, added to the base amount you supply so the stored `amount` is `base + suffix`. An invoice for
+25 USDC with suffix 137 (at 7 decimals) is stored and invoiced as `25.0000137`. The suffix is
+unique among `open` and `partially_paid` expectations on the same `(account, asset)` pair; the store
+enforces this with a partial unique index (PostgreSQL), a generated column unique index (MySQL), or
+triggers (SQLite), plus uniqueness checks in the memory store.
 
-To request a suffix, set `fingerprintSuffix: 'allocate'` on the new expectation. The store picks the
-lowest positive integer not already in use on that account/asset. You can also supply a specific
-`bigint` value. The suffix is released when the expectation leaves `open` status (settled, cancelled,
-or expired), so the value can be reused by later expectations.
+To allocate a suffix automatically, set `fingerprintSuffix: 'allocate'` (`"fingerprint": true` in
+HTTP `POST /v1/expectations`, or `nostro expect --fingerprint` in the CLI). The store picks the
+lowest free integer from `1` to `9,999` raw units on that `(account, asset)` that is not already in
+use and whose `base + suffix` does not collide with another open or partially paid amount on that
+account and asset. You can also supply a specific positive `bigint` suffix. The suffix stays reserved
+while the expectation is `open` or `partially_paid`, and is released when it becomes `settled` or
+`cancelled` (or when `amount` is amended, which sets the full amount and clears `fingerprintSuffix`),
+so the value can be reused by later expectations.
 
-**Rounded-off payments:** a payer who sends 25 instead of 25.0000137 does not match
-`fingerprint_amount`. They score under `exact_amount` against the base amount (0.60), which stays
-below threshold, so the payment enters the exceptions queue for a person to resolve.
+**Rounded-off payments:** a payer who sends `25` instead of `25.0000137` does not match
+`fingerprint_amount`. They score `0.20` under `rounded_amount` against the base amount, which stays
+below threshold (even with `known_payer` at `0.40`), so the payment enters the exceptions queue with
+the fingerprinted invoice attached as a suggestion for a person to resolve.
 
 ### Cross-type memo matching (`memo_cross_type`)
 
@@ -245,3 +252,58 @@ that needs a new receivable must record a new expectation explicitly. No transac
 Read links through `store.listRefundLinks({tenantId,creditMovementId})`, by `refundMovementId`, or
 by `movementIds`. `GET /v1/movements/{id}` returns `refunds` on either side, with exact decimal
 amounts. See [journal treatment](./journal.md#refunds).
+
+## Internal transfers
+
+When value moves between two watched accounts in the same transaction (`txHash`), `reconcile()`
+pairs both legs into an `InternalTransferLink`, marks both `ignored` with reason
+`internal transfer between watched accounts`, dismisses any open exceptions on either leg with that
+note, records an `internal_transfer` decision on each movement, and posts the journal entries
+(`in_transit` for same-entity transfers, `due_from` / `due_to` for intercompany transfers).
+
+- **Open invoices do not block pairing:** a leg only blocks internal-transfer pairing if it is aimed
+  at an expectation — meaning `decide()` would allocate it, or any candidate produces an
+  `identifier` signal (`muxed_id`, `memo_id`, `memo_hash`, `memo_text`, etc.). Amount or `known_payer`
+  signals alone do not block pairing. Both legs must pass this check.
+- **Multiple equal transfers in one transaction:** when both movements carry an `operationId`, their
+  `operationId` must match. When either is missing, there must be exactly one matching partner in the
+  transaction.
+- **Pairing an existing queue:** `pairInternalTransfers({ store, tenantId, limit })` (or
+  `nostro reconcile --pair-transfers`) pairs transfers that already have an open exception, without
+  touching any movement that has an allocation, a refund link, or a decision by a person.
+
+## Decisions and replay
+
+Every automatic decision is recorded in `decisions` (one row per movement, storing only candidates
+that produced at least one signal plus `considered`, the total candidate count). You can inspect
+the reasons for any movement's match via `GET /v1/movements/{id}` (`decision` field) or
+`nostro show <movement-id> --json`.
+
+To test proposed matching options read-only before changing configuration, use `replayDecisions`
+(`GET /v1/decisions/replay` or `nostro replay [--threshold <n>] [--margin <n>] [--strategy <name>]`).
+Replay pages through all decisions in `seq` order (and sets `truncated: true` when stopped by a
+`limit`). Outcomes are compared by outcome, expectation, amount/residual, and exception code
+(`scores` and detail text do not count as changes), reporting `none`, `would_settle`,
+`would_go_to_person`, `would_change_expectation`, `would_change_exception`, or `unreplayable`
+(for example when a replay asks for a strategy not in the recorded strategy list, or for
+`internal_transfer` / `refund` decisions). `explainMovement` (`GET /v1/movements/{id}/explain` or
+`nostro replay <movement-id>`) explains a single movement using the same rules.
+
+## Resolving exceptions in batches
+
+`decideExceptions` (`POST /v1/exceptions/resolve` or `nostro resolve --file <decisions.csv> [--mode atomic|row]`)
+resolves up to 200 exceptions in one call:
+
+- **`atomic` mode (default):** all rows run in a single database transaction; if any row fails,
+  nothing changes.
+- **`row` mode:** each row runs in its own transaction. Rows that succeed stay committed; rows that
+  fail with `NotFoundError`, `ConstraintError`, `ValidationError`, or `PrecisionError` are reported
+  per row (`HTTP 207` when any row fails). Any unexpected store or serialization error is thrown so
+  the caller can safely retry the same file.
+- **Retries and stale exceptions:** both single (`POST /v1/exceptions/:id/resolve`) and batch paths
+  enforce the same rule inside the transaction: acting through an exception that is no longer
+  `open` is refused with `exception_not_open` (HTTP 409) unless it is an exact retry (same
+  references, same amounts where given, and manual allocations for `apply`; same final state and
+  note for `ignore` and `close`), in which case it returns `alreadyApplied: true` (including when
+  the movement is still `partial`).
+

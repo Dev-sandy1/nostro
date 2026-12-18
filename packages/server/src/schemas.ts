@@ -120,7 +120,7 @@ export const query = {
           { type: 'array', items: { type: 'string', minLength: 1 } },
         ],
       },
-      limit: { type: 'integer', minimum: 1, maximum: 5000, default: 1000 },
+      limit: { type: 'integer', minimum: 1, maximum: 5000 },
     },
   },
 } as const
@@ -162,6 +162,7 @@ export const expectationBody = {
     dueAt: { type: 'string', format: 'date-time' },
     expiresAt: { type: 'string', format: 'date-time' },
     metadata: { type: 'object', maxProperties: 50, additionalProperties: { type: 'string', maxLength: 1024 } },
+    fingerprint: { type: 'boolean', description: 'When true, allocate a unique sub-unit suffix and add it to `amount`.' },
   },
 } as const
 
@@ -349,6 +350,7 @@ const PROBLEM_CODES: readonly ProblemCode[] = [
   'not_found',
   'reference_taken',
   'muxed_id_taken',
+  'fingerprint_taken',
   'expectation_conflict',
   'event_history_pruned',
   'consumer_position_conflict',
@@ -436,6 +438,7 @@ export const components = {
     status: { enum: [...EXPECTATION_STATUSES] },
     cancelReason: nullable(str),
     metadata: { type: 'object', additionalProperties: str },
+    fingerprintSuffix: nullable({ type: 'string', pattern: UINT64 }),
     createdAt: time,
     updatedAt: time,
   }),
@@ -691,7 +694,7 @@ export const components = {
     decidedAt: time,
     recorded: {},
     proposed: nullable({}),
-    change: { enum: ['none', 'would_settle', 'would_go_to_person', 'would_change_expectation', 'unreplayable'] },
+    change: { enum: ['none', 'would_settle', 'would_go_to_person', 'would_change_expectation', 'would_change_exception', 'unreplayable'] },
     laterManual: nullable(record({ expectationId: str, agrees: { type: 'boolean' } })),
     reason: nullable(str),
   }),
@@ -702,7 +705,9 @@ export const components = {
     wouldSettle: int,
     wouldGoToPerson: int,
     wouldChangeExpectation: int,
+    wouldChangeException: int,
     unreplayable: int,
+    truncated: { type: 'boolean' },
     rows: { type: 'array', items: ref('ReplayRow') },
   }),
   ExpectationDetail: record({

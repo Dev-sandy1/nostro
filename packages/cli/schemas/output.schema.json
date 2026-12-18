@@ -63,7 +63,7 @@
       "type": "object",
       "required": [
         "id", "seq", "reference", "account", "direction", "amount", "asset", "muxedId", "memo", "payers",
-        "dueAt", "expiresAt", "status", "cancelReason", "metadata", "createdAt", "updatedAt", "paid"
+        "dueAt", "expiresAt", "status", "cancelReason", "metadata", "fingerprintSuffix", "createdAt", "updatedAt", "paid"
       ],
       "properties": {
         "id": { "type": "string" },
@@ -81,6 +81,7 @@
         "status": { "enum": ["open", "partially_paid", "settled", "cancelled"] },
         "cancelReason": { "$ref": "#/$defs/nullableString" },
         "metadata": { "type": "object", "additionalProperties": { "type": "string" } },
+        "fingerprintSuffix": { "$ref": "#/$defs/nullableString" },
         "createdAt": { "$ref": "#/$defs/timestamp" },
         "updatedAt": { "$ref": "#/$defs/timestamp" },
         "paid": { "$ref": "#/$defs/amount" }

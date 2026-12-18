@@ -64,12 +64,47 @@ export function decisionResult(decision: Decision): Json {
   }
 }
 
-/** The JSON stored with an allocation and in the decisions table. */
+/** The JSON stored in the decisions table. Only candidates that produced a signal are kept. */
 export function snapshotDecision(
   movement: Movement,
   candidates: readonly Candidate[],
   decision: Decision,
   options: DecideOptions,
+  decidedAt: Date = new Date(),
+): DecisionSnapshot {
+  const strategies = options.strategies ?? DEFAULT_STRATEGIES
+  const matchingCandidates = candidates.filter((candidate) =>
+    strategies.some((s) => {
+      const res = s.evaluate(movement, candidate, candidates)
+      return res !== null && (!Array.isArray(res) || res.length > 0)
+    }),
+  )
+  return {
+    engineVersion: ENGINE_VERSION,
+    decidedAt: decidedAt.toISOString(),
+    options: resolvedOptions(options),
+    inputs: {
+      movement: { tenantId: movement.tenantId, ...movementJson(movement) },
+      candidates: matchingCandidates.map((candidate) => ({
+        expectation: {
+          tenantId: candidate.expectation.tenantId,
+          ...expectationJson(candidate.expectation),
+        },
+        remaining: candidate.remaining.toString(),
+        decimals: candidate.remaining.decimals,
+      })),
+      considered: candidates.length,
+    },
+    evidence: decision.outcome === 'ignore' ? { outcome: 'ignore', reason: decision.reason } : decision.evidence,
+    result: decisionResult(decision),
+  }
+}
+
+export function snapshotSpecialDecision(
+  movement: Movement,
+  result: Json,
+  evidence: Json,
+  options: DecideOptions = {},
   decidedAt: Date = new Date(),
 ): DecisionSnapshot {
   return {
@@ -78,19 +113,11 @@ export function snapshotDecision(
     options: resolvedOptions(options),
     inputs: {
       movement: { tenantId: movement.tenantId, ...movementJson(movement) },
-      candidates: candidates.map((candidate) => ({
-        expectation: {
-          tenantId: candidate.expectation.tenantId,
-          fingerprintSuffix:
-            candidate.expectation.fingerprintSuffix === null ? null : candidate.expectation.fingerprintSuffix.toString(),
-          ...expectationJson(candidate.expectation),
-        },
-        remaining: candidate.remaining.toString(),
-        decimals: candidate.remaining.decimals,
-      })),
+      candidates: [],
+      considered: 0,
     },
-    evidence: decision.outcome === 'ignore' ? { outcome: 'ignore', reason: decision.reason } : decision.evidence,
-    result: decisionResult(decision),
+    evidence,
+    result,
   }
 }
 

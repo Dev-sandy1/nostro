@@ -88,11 +88,11 @@ function rank(a: Scored, b: Scored): number {
   return a.candidate.expectation.id < b.candidate.expectation.id ? -1 : 1
 }
 
-function unmatchedCode(movement: Movement, candidates: readonly Candidate[]): ExceptionCode {
+function unmatchedCode(movement: Movement, candidates: readonly Candidate[], considered = candidates.length): ExceptionCode {
   if (movement.direction === 'debit') return 'UNEXPECTED_DEBIT'
   if (movement.enrichment === 'missing') return 'ENRICHMENT_MISSING'
   if (movement.memo === null && movement.muxedId === null) {
-    return candidates.length > 0 ? 'MEMO_MISSING' : 'UNEXPECTED_CREDIT'
+    return considered > 0 ? 'MEMO_MISSING' : 'UNEXPECTED_CREDIT'
   }
   // A memo is present but cannot be used for matching:
   // - return memos are for refunds (#15 in roadmap)
@@ -109,10 +109,12 @@ export function decide(
   movement: Movement,
   candidates: readonly Candidate[],
   options: DecideOptions = {},
+  considered?: number,
 ): Decision {
   const strategies = options.strategies ?? DEFAULT_STRATEGIES
   const threshold = options.threshold ?? 0.7
   const margin = options.margin ?? 0.15
+  const totalConsidered = considered ?? candidates.length
 
   if (movement.kind === 'fee') {
     return { outcome: 'ignore', reason: 'network fee: posted to expense, never matched' }
@@ -132,14 +134,14 @@ export function decide(
 
   const [top, second] = scored
   if (top === undefined) {
-    const code = unmatchedCode(movement, candidates)
+    const code = unmatchedCode(movement, candidates, totalConsidered)
     return {
       outcome: 'exception',
       code,
       expectationId: null,
       amount: movement.amount,
       detail: `No expectation matches this ${movement.direction} of ${movement.amount.toString()}.`,
-      evidence: { candidates: [], considered: candidates.length },
+      evidence: { candidates: [], considered: totalConsidered },
     }
   }
 

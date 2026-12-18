@@ -35,8 +35,11 @@ import {
   failureReason,
   getConsumerStatus,
   normalizeReference,
+  pairInternalTransfers,
   postJournal,
   reconcile,
+  replayDecisions,
+  decideExceptions,
   rewindConsumer,
   sweepExpectations,
 } from '@nostro-labs/nostro'
@@ -1698,6 +1701,214 @@ export function describeStoreConformance(
       expect(new ConstraintError('allocation_unique', 'x').code).toBe('CONSTRAINT')
       expect(new NotFoundError('movement', 'x').code).toBe('NOT_FOUND')
       expect(new TransactionClosedError().code).toBe('TX_CLOSED')
+    })
+
+    describe('amount fingerprints (#186)', () => {
+      it('tells apart two fingerprinted invoices for 25 end to end and enforces constraints', async () => {
+        const e1 = await store.transaction((tx) =>
+          tx.insertExpectation({
+            tenantId: T,
+            reference: 'FP-1',
+            account: ACCOUNT,
+            amount: usdc('25'),
+            payers: [PAYER],
+            fingerprintSuffix: 'allocate',
+          }),
+        )
+        const e2 = await store.transaction((tx) =>
+          tx.insertExpectation({
+            tenantId: T,
+            reference: 'FP-2',
+            account: ACCOUNT,
+            amount: usdc('25'),
+            payers: [PAYER],
+            fingerprintSuffix: 'allocate',
+          }),
+        )
+        expect(e1.fingerprintSuffix).toBe(1n)
+        expect(e1.amount.toString()).toBe('25.0000001')
+        expect(e2.fingerprintSuffix).toBe(2n)
+        expect(e2.amount.toString()).toBe('25.0000002')
+
+        // Duplicate or non-positive suffix is refused with typed errors.
+        await expect(
+          store.transaction((tx) =>
+            tx.insertExpectation({
+              tenantId: T,
+              reference: 'FP-DUP',
+              account: ACCOUNT,
+              amount: usdc('25'),
+              fingerprintSuffix: 1n,
+            }),
+          ),
+        ).rejects.toMatchObject(constraint('expectation_fingerprint_unique'))
+
+        await expect(
+          store.transaction((tx) =>
+            tx.insertExpectation({
+              tenantId: T,
+              reference: 'FP-NEG',
+              account: ACCOUNT,
+              amount: usdc('25'),
+              fingerprintSuffix: -3n,
+            }),
+          ),
+        ).rejects.toBeInstanceOf(ValidationError)
+
+        // Amending fingerprintSuffix directly is refused; amending amount clears it.
+        await expect(
+          store.transaction((tx) =>
+            tx.amendExpectation(T, e1.id, { fingerprintSuffix: 9n } as never, 'bad'),
+          ),
+        ).rejects.toBeInstanceOf(ValidationError)
+
+        // Payments settle each invoice by its fingerprinted amount.
+        const m2 = await record({ amount: usdc('25.0000002'), counterparty: PAYER, memo: null, occurredAt: new Date() })
+        const m1 = await record({ amount: usdc('25.0000001'), counterparty: PAYER, memo: null, occurredAt: new Date() })
+        const rep = await reconcile({ store, tenantId: T })
+        expect(rep.allocated).toBe(2)
+        expect((await store.getMovement(T, m1.id))!.disposition).toBe('allocated')
+        expect((await store.getMovement(T, m2.id))!.disposition).toBe('allocated')
+        expect((await store.getExpectation(T, e1.id))!.status).toBe('settled')
+        expect((await store.getExpectation(T, e2.id))!.status).toBe('settled')
+
+        // Suffix 1 is released and can be reused once settled.
+        const e3 = await store.transaction((tx) =>
+          tx.insertExpectation({
+            tenantId: T,
+            reference: 'FP-3',
+            account: ACCOUNT,
+            amount: usdc('30'),
+            fingerprintSuffix: 'allocate',
+          }),
+        )
+        expect(e3.fingerprintSuffix).toBe(1n)
+        expect(e3.amount.toString()).toBe('30.0000001')
+
+        // Amending amount sets full amount and clears suffix.
+        const amended = await store.transaction((tx) =>
+          tx.amendExpectation(T, e3.id, { amount: usdc('31') }, 'clear suffix'),
+        )
+        expect(amended.amount.toString()).toBe('31.0000000')
+        expect(amended.fingerprintSuffix).toBeNull()
+      })
+    })
+
+    describe('internal transfers and replay read-only (#187, #188)', () => {
+      it('pairs internal transfers even when either wallet has open expectations, and replay leaves tables unchanged', async () => {
+        await store.transaction(async (tx) => {
+          await tx.insertEntity({ tenantId: T, id: 'ent-a', name: 'A' })
+          await tx.insertEntity({ tenantId: T, id: 'ent-b', name: 'B' })
+          await tx.assignAccountEntity({ tenantId: T, network: 'testnet', account: ACCOUNT, entityId: 'ent-a' })
+          await tx.assignAccountEntity({ tenantId: T, network: 'testnet', account: OTHER_ACCOUNT, entityId: 'ent-b' })
+          await tx.insertExpectation({ tenantId: T, reference: 'OPEN-B', account: OTHER_ACCOUNT, amount: usdc('77'), direction: 'credit' })
+          await tx.insertExpectation({ tenantId: T, reference: 'OPEN-A', account: ACCOUNT, amount: usdc('77'), direction: 'debit' })
+        })
+
+        const hash = 'f'.repeat(64)
+        await store.transaction((tx) =>
+          tx.insertMovements([
+            movement({ account: ACCOUNT, direction: 'debit', counterparty: OTHER_ACCOUNT, amount: usdc('500'), txHash: hash, operationId: 'op-1' }),
+            movement({ account: OTHER_ACCOUNT, direction: 'credit', counterparty: ACCOUNT, amount: usdc('500'), txHash: hash, operationId: 'op-1' }),
+            movement({ account: ACCOUNT, direction: 'debit', counterparty: OTHER_ACCOUNT, amount: usdc('500'), txHash: hash, operationId: 'op-2' }),
+            movement({ account: OTHER_ACCOUNT, direction: 'credit', counterparty: ACCOUNT, amount: usdc('500'), txHash: hash, operationId: 'op-2' }),
+          ]),
+        )
+
+        const rep = await reconcile({ store, tenantId: T })
+        expect(rep.errors).toEqual([])
+        expect(rep.ignored).toBe(2)
+        expect(await store.listInternalTransferLinks({ tenantId: T, txHash: hash })).toHaveLength(2)
+        expect((await pairInternalTransfers({ store, tenantId: T })).paired).toBe(0)
+        expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+
+        const beforeMovements = await store.listMovements({ tenantId: T })
+        const beforeDecisions = await store.listDecisions({ tenantId: T })
+        const beforeEvents = await store.listEvents({ tenantId: T })
+        const beforeEntries = await store.listJournalEntries({ tenantId: T })
+        const replayReport = await replayDecisions({ store, tenantId: T, options: { threshold: 0.5 } })
+        expect(replayReport.replayed).toBe(4)
+        expect(await store.listMovements({ tenantId: T })).toEqual(beforeMovements)
+        expect(await store.listDecisions({ tenantId: T })).toEqual(beforeDecisions)
+        expect(await store.listEvents({ tenantId: T })).toEqual(beforeEvents)
+        expect(await store.listJournalEntries({ tenantId: T })).toEqual(beforeEntries)
+      })
+    })
+
+    describe('batch resolve safety (#189)', () => {
+      it('rolls back atomic batches on error, allows exact retries including partial, and refuses stale exceptions', async () => {
+        const inv1 = await store.transaction((tx) =>
+          tx.insertExpectation({ tenantId: T, reference: 'BR-1', account: ACCOUNT, amount: usdc('60') }),
+        )
+        const inv2 = await store.transaction((tx) =>
+          tx.insertExpectation({ tenantId: T, reference: 'BR-2', account: ACCOUNT, amount: usdc('40') }),
+        )
+        const m = await record({ amount: usdc('100'), memo: null })
+        await reconcile({ store, tenantId: T })
+        const ex1 = (await store.listExceptions({ tenantId: T, movementId: m.id, status: 'open' }))[0]!
+
+        // Atomic batch with a bad row changes nothing.
+        const badAtomic = await decideExceptions({
+          store,
+          tenantId: T,
+          mode: 'atomic',
+          decisions: [
+            { exceptionId: ex1.id, decision: { action: 'apply', allocations: [{ reference: inv1.reference, amount: '60' }], note: 'part' } },
+            { exceptionId: 'missing-ex', decision: { action: 'close', note: 'bad' } },
+          ],
+        })
+        expect(badAtomic.errors).toBe(1)
+        expect((await store.getMovement(T, m.id))!.disposition).toBe('exception')
+
+        // Partial apply commits 60 and leaves 40 open on a new exception.
+        const partial = await decideExceptions({
+          store,
+          tenantId: T,
+          mode: 'row',
+          decisions: [
+            { exceptionId: ex1.id, decision: { action: 'apply', allocations: [{ reference: inv1.reference, amount: '60' }], note: 'part' } },
+          ],
+        })
+        expect(partial.errors).toBe(0)
+        expect((await store.getMovement(T, m.id))!.disposition).toBe('partial')
+
+        // Exact retry of the partial apply succeeds with alreadyApplied: true.
+        const retry = await decideExceptions({
+          store,
+          tenantId: T,
+          mode: 'row',
+          decisions: [
+            { exceptionId: ex1.id, decision: { action: 'apply', allocations: [{ reference: inv1.reference, amount: '60' }], note: 'part' } },
+          ],
+        })
+        expect(retry.errors).toBe(0)
+        expect(retry.results[0]!.result?.alreadyApplied).toBe(true)
+
+        // Stale screen: ignoring through already-resolved ex1 is refused with exception_not_open.
+        const stale = await decideExceptions({
+          store,
+          tenantId: T,
+          mode: 'row',
+          decisions: [
+            { exceptionId: ex1.id, decision: { action: 'ignore', note: 'stale' } },
+          ],
+        })
+        expect(stale.errors).toBe(1)
+        expect(stale.results[0]!.error?.detail).toContain('exception_not_open')
+
+        // Different amounts through ex1 are refused with exception_not_open.
+        const diff = await decideExceptions({
+          store,
+          tenantId: T,
+          mode: 'row',
+          decisions: [
+            { exceptionId: ex1.id, decision: { action: 'apply', allocations: [{ reference: inv1.reference, amount: '10' }, { reference: inv2.reference, amount: '90' }], note: 'diff' } },
+          ],
+        })
+        expect(diff.errors).toBe(1)
+        expect(diff.results[0]!.error?.detail).toContain('exception_not_open')
+        expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+      })
     })
   })
 }

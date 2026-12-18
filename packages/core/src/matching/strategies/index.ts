@@ -10,8 +10,9 @@ import { memoNearMissStrategy } from './memo-near-miss.js'
 import { memoTextStrategy } from './memo-text.js'
 import { memoTruncatedStrategy } from './memo-truncated.js'
 import { muxedIdStrategy } from './muxed-id.js'
+import { roundedAmountStrategy } from './rounded-amount.js'
 
-export { exactAmountStrategy, fingerprintAmountStrategy, knownPayerStrategy, memoContainedStrategy, memoCrossTypeStrategy, memoHashStrategy, memoIdStrategy, memoNearMissStrategy, memoTextStrategy, memoTruncatedStrategy, muxedIdStrategy }
+export { exactAmountStrategy, fingerprintAmountStrategy, knownPayerStrategy, memoContainedStrategy, memoCrossTypeStrategy, memoHashStrategy, memoIdStrategy, memoNearMissStrategy, memoTextStrategy, memoTruncatedStrategy, muxedIdStrategy, roundedAmountStrategy }
 
 /**
  * The default strategies, strongest first. The ordering and scores are
@@ -28,6 +29,7 @@ export const DEFAULT_STRATEGIES: readonly MatchStrategy[] = [
   memoTruncatedStrategy,
   fingerprintAmountStrategy,
   exactAmountStrategy,
+  roundedAmountStrategy,
   memoNearMissStrategy,
   knownPayerStrategy,
 ]

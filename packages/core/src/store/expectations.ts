@@ -13,9 +13,20 @@ export function expectationMatches(input: NewExpectation, existing: Expectation)
     const bk = Object.keys(b).sort()
     return ak.length === bk.length && ak.every((key, i) => key === bk[i] && a[key] === b[key])
   }
+  const expectedRaw =
+    typeof input.fingerprintSuffix === 'bigint'
+      ? input.amount.raw + input.fingerprintSuffix
+      : input.fingerprintSuffix === 'allocate' && existing.fingerprintSuffix !== null
+        ? input.amount.raw + existing.fingerprintSuffix
+        : input.amount.raw
+  const sameFingerprint =
+    input.fingerprintSuffix === 'allocate'
+      ? existing.fingerprintSuffix !== null
+      : (input.fingerprintSuffix ?? null) === existing.fingerprintSuffix
   return input.tenantId === existing.tenantId && input.reference === existing.reference &&
     input.account === existing.account && (input.direction ?? 'credit') === existing.direction &&
-    input.amount.asset === existing.amount.asset && input.amount.raw === existing.amount.raw && input.amount.decimals === existing.amount.decimals &&
+    input.amount.asset === existing.amount.asset && expectedRaw === existing.amount.raw && input.amount.decimals === existing.amount.decimals &&
+    sameFingerprint &&
     (input.muxedId === 'issue' || (input.muxedId ?? null) === existing.muxedId) && sameMemo &&
     payers.length === existing.payers.length && payers.every((payer, i) => payer === existing.payers[i]) &&
     dateValue(input.dueAt) === dateValue(existing.dueAt) &&

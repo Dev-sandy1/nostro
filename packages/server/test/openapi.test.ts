@@ -169,6 +169,21 @@ describe('the OpenAPI document', () => {
     expect(ignored.statusCode).toBe(200)
     expect(ignored.json().journalEntry.kind).toBe('reclass')
 
+    // Batch resolve endpoint (#189)
+    const fpExp = await call('POST', '/v1/expectations', '/v1/expectations', {
+      reference: 'INV-FP-OPENAPI', account: A, amount: '12', fingerprint: true,
+    })
+    expect(fpExp.statusCode).toBe(201)
+    expect(fpExp.json().fingerprintSuffix).toBe('1')
+    expect(fpExp.json().amount).toBe('12.0000001')
+
+    const batchRes = await call('POST', '/v1/exceptions/resolve', '/v1/exceptions/resolve', {
+      mode: 'row',
+      decisions: [{ exceptionId: debit, decision: { action: 'ignore', note: 'paid a supplier' } }],
+    })
+    expect(batchRes.statusCode).toBe(200)
+    expect(batchRes.json()).toMatchObject({ mode: 'row', applied: 1, errors: 0 })
+
     // And every documented error, in the shape documented.
     expect((await call('GET', '/v1/movements', '/v1/movements', undefined, false)).statusCode).toBe(401)
     expect((await call('GET', '/v1/movements?limit=0', '/v1/movements')).statusCode).toBe(400)

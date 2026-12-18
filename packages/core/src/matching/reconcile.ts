@@ -32,7 +32,8 @@ import type { Store, StoreTx } from '../store/index.js'
 import { sumAmounts } from '../store/index.js'
 import type { DecideOptions } from './engine.js'
 import { decide } from './engine.js'
-import { snapshotDecision } from './decisions.js'
+import { snapshotDecision, snapshotSpecialDecision } from './decisions.js'
+import { DEFAULT_STRATEGIES } from './strategies/index.js'
 import type { Candidate } from './types.js'
 import { normalizeReference } from './reference.js'
 
@@ -104,6 +105,29 @@ type Outcome = 'allocated' | 'partial' | 'ignored' | 'skipped' | ExceptionCode
 
 const INTERNAL_TRANSFER_REASON = 'internal transfer between watched accounts'
 
+async function isAimedAtExpectation(tx: StoreTx, movement: Movement, options: DecideOptions): Promise<boolean> {
+  const candidates = await candidatesFor(tx, movement)
+  if (candidates.length === 0) return false
+  if (decide(movement, candidates, options).outcome === 'allocate') return true
+  const strategies = options.strategies ?? DEFAULT_STRATEGIES
+  for (const candidate of candidates) {
+    for (const strategy of strategies) {
+      const signals = strategy.evaluate(movement, candidate, candidates)
+      if (signals !== null) {
+        const list = Array.isArray(signals) ? signals : [signals]
+        if (list.some((s) => s.family === 'identifier')) return true
+      }
+    }
+  }
+  return false
+}
+
+async function hasPersonDecision(tx: StoreTx, tenantId: string, movement: Movement): Promise<boolean> {
+  if (movement.disposition !== 'exception') return false
+  const exceptions = await tx.listExceptions({ tenantId, movementId: movement.id })
+  return exceptions.some((e) => e.status !== 'open') || !exceptions.some((e) => e.status === 'open')
+}
+
 async function recogniseInternalTransfer(
   tx: StoreTx,
   movement: Movement,
@@ -111,34 +135,65 @@ async function recogniseInternalTransfer(
 ): Promise<number | null> {
   if (movement.txHash === null || movement.kind !== 'transfer') return null
   const tenantId = movement.tenantId
-  if ((await candidatesFor(tx, movement)).length > 0) return null
+  if (await isAimedAtExpectation(tx, movement, options)) return null
   if ((await tx.listAllocations({ tenantId, movementId: movement.id })).length > 0) return null
+  if ((await tx.listRefundLinks({ tenantId, movementIds: [movement.id] })).length > 0) return null
   if ((await tx.listInternalTransferLinks({ tenantId, movementIds: [movement.id] })).length > 0) return null
+  if (await hasPersonDecision(tx, tenantId, movement)) return null
   const partners = (await tx.listMovements({ tenantId, txHash: movement.txHash })).filter(
     (m) =>
       m.id !== movement.id &&
       m.kind === 'transfer' &&
-      (m.disposition === 'pending' || m.disposition === 'ignored' || m.disposition === 'exception') &&
+      (m.disposition === 'pending' || m.disposition === 'exception') &&
       m.network === movement.network &&
       m.account === movement.counterparty &&
       m.counterparty === movement.account &&
       m.direction !== movement.direction &&
       m.amount.asset === movement.amount.asset &&
       m.amount.decimals === movement.amount.decimals &&
-      m.amount.equals(movement.amount),
+      m.amount.equals(movement.amount) &&
+      (movement.operationId === null || m.operationId === null || m.operationId === movement.operationId),
   )
   if (partners.length !== 1) return null
   const partner = partners[0]!
-  if ((await candidatesFor(tx, partner)).length > 0) return null
+  if (await isAimedAtExpectation(tx, partner, options)) return null
   if ((await tx.listAllocations({ tenantId, movementId: partner.id })).length > 0) return null
+  if ((await tx.listRefundLinks({ tenantId, movementIds: [partner.id] })).length > 0) return null
   if ((await tx.listInternalTransferLinks({ tenantId, movementIds: [partner.id] })).length > 0) return null
+  if (await hasPersonDecision(tx, tenantId, partner)) return null
 
+  const sameEntity = movement.entityId === partner.entityId
   await tx.linkInternalTransfer({
     tenantId,
     network: movement.network,
     txHash: movement.txHash,
     movementIds: [movement.id, partner.id],
-    sameEntity: movement.entityId === partner.entityId,
+    sameEntity,
+  })
+  const decidedAt = new Date()
+  await tx.recordDecision({
+    tenantId,
+    movementId: movement.id,
+    decidedAt,
+    snapshot: snapshotSpecialDecision(
+      movement,
+      { outcome: 'internal_transfer', partnerMovementId: partner.id, txHash: movement.txHash, sameEntity },
+      { partnerMovementId: partner.id, txHash: movement.txHash, sameEntity },
+      options,
+      decidedAt,
+    ),
+  })
+  await tx.recordDecision({
+    tenantId,
+    movementId: partner.id,
+    decidedAt,
+    snapshot: snapshotSpecialDecision(
+      partner,
+      { outcome: 'internal_transfer', partnerMovementId: movement.id, txHash: movement.txHash, sameEntity },
+      { partnerMovementId: movement.id, txHash: movement.txHash, sameEntity },
+      options,
+      decidedAt,
+    ),
   })
   await tx.setDisposition(tenantId, movement.id, 'ignored', INTERNAL_TRANSFER_REASON)
   await tx.setDisposition(tenantId, partner.id, 'ignored', INTERNAL_TRANSFER_REASON)
@@ -226,7 +281,6 @@ async function decideOne(
         amount: decision.amount,
         strategy: decision.strategy,
         score: decision.score,
-        decision: snapshot,
       })
       if (decision.residual === null) {
         await tx.setDisposition(tenantId, id, 'allocated')
@@ -274,6 +328,69 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRep
     ...counts,
     journalEntries,
     exceptions,
+    errors,
+  }
+}
+
+export interface PairInternalTransfersOptions extends DecideOptions, PostOptions {
+  readonly store: Store
+  readonly tenantId: string
+  /** Movements in exception status to examine per call. Default 100. */
+  readonly limit?: number
+}
+
+export interface PairInternalTransfersReport {
+  readonly examined: number
+  readonly paired: number
+  readonly skipped: number
+  readonly journalEntries: number
+  readonly errors: readonly { readonly movementId: string; readonly error: Error }[]
+}
+
+/**
+ * Pair internal transfers that are already sitting in the exceptions queue.
+ * Never touches movements with an allocation, a refund link, or a decision by a person.
+ */
+export async function pairInternalTransfers(
+  options: PairInternalTransfersOptions,
+): Promise<PairInternalTransfersReport> {
+  const { store, tenantId } = options
+  const candidates = await store.listMovements({
+    tenantId,
+    disposition: 'exception',
+    limit: options.limit ?? 100,
+  })
+  let paired = 0
+  let skipped = 0
+  let journalEntries = 0
+  const errors: { movementId: string; error: Error }[] = []
+
+  for (const { id } of candidates) {
+    try {
+      const result = await store.transaction(async (tx) => {
+        const movement = await tx.getMovement(tenantId, id)
+        if (movement === null || movement.disposition !== 'exception') {
+          return { paired: false, posted: 0 }
+        }
+        const posted = await recogniseInternalTransfer(tx, movement, options)
+        return posted === null ? { paired: false, posted: 0 } : { paired: true, posted }
+      })
+      if (result.paired) {
+        paired++
+        journalEntries += result.posted
+      } else {
+        skipped++
+      }
+    } catch (err) {
+      errors.push({ movementId: id, error: err instanceof Error ? err : new Error(String(err)) })
+    }
+  }
+
+  return {
+    examined: candidates.length,
+    paired,
+    skipped,
+    journalEntries,
     errors,
   }
 }

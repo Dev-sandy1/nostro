@@ -208,10 +208,69 @@ export interface DecideExceptionOptions extends PostOptions {
   readonly decision: ExceptionDecision
 }
 
+async function alreadyAppliedReportTx(
+  tx: StoreTx,
+  tenantId: string,
+  exception: ExceptionRecord,
+  decision: ExceptionDecision,
+): Promise<ResolutionReport | null> {
+  if (decision.action === 'close') {
+    const wanted = decision.status ?? 'resolved'
+    if (exception.status === wanted && exception.resolutionNote === decision.note) {
+      const movement = exception.movementId === null ? null : await tx.getMovement(tenantId, exception.movementId)
+      return { movement, allocations: [], closed: [exception], opened: null, journalEntry: null, alreadyApplied: true }
+    }
+    return null
+  }
+  if (exception.movementId === null) return null
+  const movement = await tx.getMovement(tenantId, exception.movementId)
+  if (movement === null) return null
+  if (decision.action === 'ignore') {
+    if (
+      movement.disposition === 'ignored' &&
+      exception.status === 'dismissed' &&
+      movement.ignoredReason === decision.note &&
+      exception.resolutionNote === decision.note
+    ) {
+      return { movement, allocations: [], closed: [exception], opened: null, journalEntry: null, alreadyApplied: true }
+    }
+    return null
+  }
+  if (exception.status !== 'resolved') return null
+  if (movement.disposition !== 'allocated' && movement.disposition !== 'partial') return null
+  const allocations = await tx.listAllocations({ tenantId, movementId: movement.id })
+  const manualAllocs = allocations.filter((x) => x.strategy === 'manual')
+  if (manualAllocs.length !== decision.allocations.length) return null
+  const remaining = [...manualAllocs]
+  for (const a of decision.allocations) {
+    const expectation = await tx.getExpectationByReference(tenantId, a.reference)
+    if (expectation === null) return null
+    const idx = remaining.findIndex((x) => x.expectationId === expectation.id)
+    if (idx === -1) return null
+    const matched = remaining[idx]!
+    if (a.amount !== undefined) {
+      const wantedAmount = Money.parse(a.amount, movement.amount.asset, movement.amount.decimals)
+      if (!wantedAmount.equals(matched.amount)) return null
+    }
+    remaining.splice(idx, 1)
+  }
+  return { movement, allocations: manualAllocs, closed: [exception], opened: null, journalEntry: null, alreadyApplied: true }
+}
+
 async function decideExceptionTx(tx: StoreTx, options: Omit<DecideExceptionOptions, 'store'>): Promise<ResolutionReport> {
   const { tenantId, exceptionId, decision } = options
-  const exception = await tx.getException(tenantId, exceptionId)
+  let exception = await tx.getException(tenantId, exceptionId)
   if (exception === null) throw new NotFoundError('exception', exceptionId)
+  if (exception.movementId !== null) {
+    // Lock the movement first to match apply/ignore lock ordering, then re-read the exception.
+    await tx.getMovement(tenantId, exception.movementId)
+    exception = (await tx.getException(tenantId, exceptionId))!
+  }
+  if (exception.status !== 'open') {
+    const existing = await alreadyAppliedReportTx(tx, tenantId, exception, decision)
+    if (existing !== null) return existing
+    throw new ConstraintError('exception_not_open', `exception ${exception.id} is already ${exception.status}`)
+  }
 
   if (decision.action === 'close') {
     const closed = await closeExceptionTx(tx, { tenantId, exceptionId, status: decision.status ?? 'resolved', note: decision.note })
@@ -278,51 +337,11 @@ export interface BatchResolveReport {
 
 export const BATCH_DECISION_LIMIT = 200
 
-function asBatchError(err: unknown): { code: string; detail: string } {
+function asBatchError(err: unknown): { code: string; detail: string } | null {
   if (err instanceof NotFoundError) return { code: 'not_found', detail: `No ${err.entity} ${err.id}.` }
   if (err instanceof ConstraintError) return { code: 'resolution_refused', detail: err.message }
   if (err instanceof ValidationError || err instanceof PrecisionError) return { code: 'invalid_resolution', detail: err.message }
-  if (err instanceof Error) return { code: 'invalid_resolution', detail: err.message }
-  return { code: 'invalid_resolution', detail: 'unknown error' }
-}
-
-async function alreadyAppliedReport(store: Store, tenantId: string, item: BatchDecisionItem): Promise<ResolutionReport | null> {
-  const exception = await store.getException(tenantId, item.exceptionId)
-  if (exception === null) throw new NotFoundError('exception', item.exceptionId)
-  const d = item.decision
-  if (d.action === 'close') {
-    const wanted = d.status ?? 'resolved'
-    if (exception.status === wanted) {
-      const movement = exception.movementId === null ? null : await store.getMovement(tenantId, exception.movementId)
-      return { movement, allocations: [], closed: [exception], opened: null, journalEntry: null, alreadyApplied: true }
-    }
-    return null
-  }
-  if (exception.movementId === null) return null
-  const movement = await store.getMovement(tenantId, exception.movementId)
-  if (movement === null) return null
-  if (d.action === 'ignore') {
-    if (movement.disposition === 'ignored' && exception.status === 'dismissed') {
-      return { movement, allocations: [], closed: [exception], opened: null, journalEntry: null, alreadyApplied: true }
-    }
-    return null
-  }
-  if (movement.disposition === 'exception' || movement.disposition === 'partial') return null
-  const allocations = await store.listAllocations({ tenantId, movementId: movement.id })
-  for (const a of d.allocations) {
-    const expectation = await store.getExpectationByReference(tenantId, a.reference)
-    if (expectation === null) return null
-    const has = allocations.some((x) => x.expectationId === expectation.id)
-    if (!has) return null
-  }
-  const closed = exception.status === 'resolved' ? [exception] : []
-  return { movement, allocations, closed, opened: null, journalEntry: null, alreadyApplied: true }
-}
-
-async function decideOne(store: Store, options: Omit<DecideExceptionOptions, 'exceptionId' | 'decision'> & { item: BatchDecisionItem }): Promise<ResolutionReport> {
-  const existing = await alreadyAppliedReport(store, options.tenantId, options.item)
-  if (existing !== null) return existing
-  return decideException({ ...options, exceptionId: options.item.exceptionId, decision: options.item.decision })
+  return null
 }
 
 export async function decideExceptions(options: {
@@ -344,15 +363,20 @@ export async function decideExceptions(options: {
       await store.transaction(async (tx) => {
         for (let i = 0; i < decisions.length; i++) {
           const item = decisions[i]!
-          const existing = await alreadyAppliedReport({ getException: (t,id)=>tx.getException(t,id), getMovement:(t,id)=>tx.getMovement(t,id), listAllocations:(q)=>tx.listAllocations(q), getExpectationByReference:(t,r)=>tx.getExpectationByReference(t,r) } as Store, tenantId, item)
-          const result = existing ?? await decideExceptionTx(tx, { tenantId, exceptionId: item.exceptionId, decision: item.decision, ...(options.chart === undefined ? {} : { chart: options.chart }) })
+          const result = await decideExceptionTx(tx, {
+            tenantId,
+            exceptionId: item.exceptionId,
+            decision: item.decision,
+            ...(options.chart === undefined ? {} : { chart: options.chart }),
+          })
           results.push({ index: i, exceptionId: item.exceptionId, result })
         }
       })
     } catch (err) {
+      const error = asBatchError(err)
+      if (error === null) throw err
       const index = results.length
       const item = decisions[index]
-      const error = asBatchError(err)
       return { mode, applied: 0, errors: 1, results: item === undefined ? [] : [{ index, exceptionId: item.exceptionId, error }] }
     }
     return { mode, applied: results.length, errors: 0, results }
@@ -364,11 +388,19 @@ export async function decideExceptions(options: {
   for (let i = 0; i < decisions.length; i++) {
     const item = decisions[i]!
     try {
-      const result = await decideOne(store, { store, tenantId, item, ...(options.chart === undefined ? {} : { chart: options.chart }) })
+      const result = await decideException({
+        store,
+        tenantId,
+        exceptionId: item.exceptionId,
+        decision: item.decision,
+        ...(options.chart === undefined ? {} : { chart: options.chart }),
+      })
       results.push({ index: i, exceptionId: item.exceptionId, result })
       applied++
     } catch (err) {
-      results.push({ index: i, exceptionId: item.exceptionId, error: asBatchError(err) })
+      const error = asBatchError(err)
+      if (error === null) throw err
+      results.push({ index: i, exceptionId: item.exceptionId, error })
       errors++
     }
   }

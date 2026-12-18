@@ -611,4 +611,12 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
     `ALTER TABLE ${s}.events DROP CHECK events_type_check`,
     `ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}))`,
   ],
+
+  (s) => [
+    `DROP INDEX expectations_fingerprint ON ${s}.expectations`,
+    `ALTER TABLE ${s}.expectations DROP COLUMN open_fingerprint`,
+    `ALTER TABLE ${s}.expectations ADD COLUMN open_fingerprint ${MONEY}
+       GENERATED ALWAYS AS (CASE WHEN status IN ('open', 'partially_paid') THEN fingerprint_suffix END) STORED`,
+    `CREATE UNIQUE INDEX expectations_fingerprint ON ${s}.expectations (tenant_id, account, asset, open_fingerprint)`,
+  ],
 ]

@@ -19,7 +19,7 @@ Options:
   --threshold <n>     Proposed threshold (0-1)
   --margin <n>        Proposed margin (0-1)
   --strategy <name>   Proposed strategy; repeat or pass a comma-separated list
-  --limit <n>         Maximum decisions to replay (default 1000)
+  --limit <n>         Maximum decisions to replay (default: all)
 ${COMMON_HELP}`,
   options: {
     ...COMMON,
@@ -35,7 +35,7 @@ ${COMMON_HELP}`,
     const tenantId = tenant(args, io)
     const from = date(args, 'from')
     const to = date(args, 'to')
-    const limit = integer(args, 'limit', 1000, 1, 5000)
+    const limit = string(args, 'limit') === undefined ? undefined : integer(args, 'limit', 1000, 1, 5000)
     const threshold = numberOpt(args, 'threshold')
     const margin = numberOpt(args, 'margin')
     const strategyNames = strings(args, 'strategy').flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean)
@@ -62,7 +62,7 @@ ${COMMON_HELP}`,
         tenantId,
         ...(from ? { from } : {}),
         ...(to ? { to } : {}),
-        limit,
+        ...(limit === undefined ? {} : { limit }),
         options: {
           ...(threshold !== undefined ? { threshold } : {}),
           ...(margin !== undefined ? { margin } : {}),
@@ -71,9 +71,10 @@ ${COMMON_HELP}`,
       }),
     )
 
+    const changed = report.wouldSettle + report.wouldGoToPerson + report.wouldChangeExpectation + report.wouldChangeException + report.unreplayable
     if (flag(args, 'json')) {
       await write(io.stdout, json(report))
-      return report.wouldSettle + report.wouldGoToPerson + report.wouldChangeExpectation + report.unreplayable > 0 ? 1 : 0
+      return changed > 0 ? 1 : 0
     }
 
     const rows = [
@@ -87,9 +88,9 @@ ${COMMON_HELP}`,
       ]),
     ]
     let out = table(rows)
-    out += `Replayed ${report.replayed}: unchanged ${report.unchanged}, would settle ${report.wouldSettle}, would go to person ${report.wouldGoToPerson}, would change expectation ${report.wouldChangeExpectation}, unreplayable ${report.unreplayable}.\n`
+    out += `Replayed ${report.replayed}${report.truncated ? ' (truncated)' : ''}: unchanged ${report.unchanged}, would settle ${report.wouldSettle}, would go to person ${report.wouldGoToPerson}, would change expectation ${report.wouldChangeExpectation}, would change exception ${report.wouldChangeException}, unreplayable ${report.unreplayable}.\n`
     await write(io.stdout, out)
-    return report.wouldSettle + report.wouldGoToPerson + report.wouldChangeExpectation + report.unreplayable > 0 ? 1 : 0
+    return changed > 0 ? 1 : 0
   },
 }
 

@@ -33,9 +33,37 @@ export function sumAmounts(amounts: readonly Money[], like: Money): Money {
 
 const MUXED_ID_MAX = (1n << 64n) - 1n
 
+export const MAX_FINGERPRINT_SUFFIX = 9_999n
+
 export function issueMuxedId(max: bigint): bigint {
   if (max >= MUXED_ID_MAX) throw new ValidationError('muxedId', `muxed id ${max.toString()} cannot be increased past 2^64 - 1`)
   return max + 1n
+}
+
+/**
+ * Pick the lowest free sub-unit fingerprint suffix in [1, 9_999] on this
+ * account/asset, skipping suffixes already held by open or part-paid
+ * expectations and suffixes whose base+suffix sum equals another open amount.
+ */
+export function pickFingerprintSuffix(
+  baseRaw: bigint,
+  takenSuffixes: ReadonlySet<bigint>,
+  openAmounts: ReadonlySet<bigint>,
+): bigint {
+  for (let candidate = 1n; candidate <= MAX_FINGERPRINT_SUFFIX; candidate++) {
+    if (!takenSuffixes.has(candidate) && !openAmounts.has(baseRaw + candidate)) {
+      return candidate
+    }
+  }
+  throw new ConstraintError(
+    'expectation_fingerprint_unique',
+    'no free fingerprint suffix available between 1 and 9999 on this account and asset',
+  )
+}
+
+/** Return the stored invoiced amount: base + suffix when fingerprinted. */
+export function fingerprintedAmount(base: Money, suffix: bigint | null): Money {
+  return suffix === null ? base : Money.fromRaw(base.raw + suffix, base.asset, base.decimals)
 }
 
 /**
@@ -271,6 +299,8 @@ export function amendExpectationRecord(
           ? null
           : new Date(changes.expiresAt.getTime()),
     metadata: changes.metadata === undefined ? expectation.metadata : Object.freeze({ ...changes.metadata }),
+    // Amending the amount sets the full amount and clears any prior fingerprint suffix.
+    fingerprintSuffix: changes.amount !== undefined ? null : expectation.fingerprintSuffix,
     status,
     updatedAt: new Date(now.getTime()),
   })
