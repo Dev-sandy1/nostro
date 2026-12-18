@@ -9,6 +9,7 @@ or before the journal existed). Running either again posts nothing new.
 Every line has a role. The chart of accounts maps roles to account codes; pass your own to
 `reconcile({ chart })` or `postJournal({ chart })`.
 
+<<<<<<< HEAD
 | Role                    | Default account                   | Posted when                                                |
 | ----------------------- | --------------------------------- | ---------------------------------------------------------- |
 | `cash`                  | `assets:stellar:<network>:<G...>` | every movement on a wallet, for its full amount            |
@@ -28,6 +29,28 @@ Every line has a role. The chart of accounts maps roles to account codes; pass y
 | `due_from`              | `assets:due-from`                 | an intercompany payment                                    |
 | `in_transit`            | `assets:in-transit`               | an internal transfer within one entity                     |
 | `opening_balance`       | `equity:opening-balances`         | an account's opening balance                               |
+=======
+| Role                    | Default account                   | Posted when                                                               |
+| ----------------------- | --------------------------------- | ------------------------------------------------------------------------- |
+| `cash`                  | `assets:stellar:<network>:<G...>` | every movement on a wallet, for its full amount                           |
+| `issued`                | `liabilities:issued`              | instead of cash, when the watched account issues the asset                |
+| `receivable`            | `assets:receivable`               | an incoming payment is applied to an expectation                          |
+| `payable`               | `liabilities:payable`             | an outgoing payment is applied to a payout                                |
+| `customer_credit`       | `liabilities:customer-credit`     | overpaid, or paid twice: owed back to a known payer                       |
+| `unapplied`             | `liabilities:unapplied-receipts`  | money in that nobody has explained yet                                    |
+| `unexplained`           | `assets:suspense`                 | money out that nobody has explained yet                                   |
+| `network_fees`          | `expenses:network-fees`           | transaction fees                                                          |
+| `uncategorized_income`  | `income:uncategorized`            | an incoming movement deliberately ignored                                 |
+| `uncategorized_expense` | `expenses:uncategorized`          | an outgoing movement deliberately ignored                                 |
+| `conversion`            | `equity:conversion`               | one Horizon DEX or liquidity-pool trade leg, balanced in that leg's asset |
+| `deposit_clearing`      | `liabilities:deposits-received`   | a mint, against issued supply or wallet cash                              |
+| `redemption_payable`    | `liabilities:redemptions-payable` | a burn, against issued supply or wallet cash                              |
+| `clawback`              | `equity:clawback`                 | a clawback, against issued supply or wallet cash                          |
+| `due_to`                | `liabilities:due-to`              | an intercompany receipt                                                   |
+| `due_from`              | `assets:due-from`                 | an intercompany payment                                                   |
+| `in_transit`            | `assets:in-transit`               | an internal transfer within one entity                                    |
+| `opening_balance`       | `equity:opening-balances`         | an account's opening balance                                              |
+>>>>>>> c132a4b (fix(journal): book Horizon trade legs as conversions)
 
 Unexplained money out is a suspense _asset_, not a liability: it was usually exchanged for something
 (a DEX trade, a bill booked elsewhere), and sharing an account with unexplained receipts would let
@@ -79,6 +102,13 @@ Dr cash · Cr `in_transit`; the clearing account nets to zero. Both legs are `ig
 `internal transfer between watched accounts`, and `doctor` replays the same entity and transfer
 context so it does not report a stale journal.
 
+Horizon trade legs are booked independently: `:sold` and `:paid` debit `conversion` against cash;
+`:bought` and `:received` credit `conversion` against cash. Each entry balances in its own asset and
+does not wait for another leg or use the wallet address as an account code. A trade leg is not
+matched to an invoice; a person-applied leg stays as applied. The next `reconcile()` dismisses open
+`UNEXPECTED_DEBIT` / `UNEXPECTED_CREDIT` exceptions on older trade legs and reclasses their existing
+entries once, leaving the cash posting untouched.
+
 ## Examples
 
 | What happened                               | Entry                                                                                                  |
@@ -86,6 +116,11 @@ context so it does not report a stale journal.
 | 25 USDC paid INV-2 in full                  | Dr cash 25 · Cr receivable 25 (INV-2)                                                                  |
 | 10 USDC paid from Alpha to Beta             | Dr due from 10 · Cr cash 10; Dr cash 10 · Cr due to 10                                                 |
 | 10 USDC moved between two Alpha wallets     | Dr in transit 10 · Cr cash 10; Dr cash 10 · Cr in transit 10                                           |
+<<<<<<< HEAD
+=======
+| 10 USDC sold on the DEX                     | Dr conversion 10 · Cr cash 10                                                                          |
+| 10 USDC received from a DEX trade           | Dr cash 10 · Cr conversion 10                                                                          |
+>>>>>>> c132a4b (fix(journal): book Horizon trade legs as conversions)
 | 30 USDC paid INV-2 (25 owed)                | Dr cash 30 · Cr receivable 25 (INV-2) · Cr customer credit 5                                           |
 | 7 USDC arrived with no memo                 | Dr cash 7 · Cr unapplied 7                                                                             |
 | 0.00001 XLM network fee                     | Dr network fees · Cr cash                                                                              |
@@ -162,6 +197,7 @@ import {
 
 const october = await journalCsv({
   store,
+<<<<<<< HEAD
   tenantId: "acme",
   from: new Date("2026-10-01"),
   to: new Date("2026-11-01"),
@@ -174,6 +210,19 @@ for await (const line of journalBeancountRows({
   commodityMap,
 }))
   process.stdout.write(line);
+=======
+  tenantId: 'acme',
+  from: new Date('2026-10-01'),
+  to: new Date('2026-11-01'),
+})
+for await (const row of journalCsvRows({ store, tenantId: 'acme' })) process.stdout.write(row) // streams
+for await (const line of journalBeancountRows({
+  store,
+  tenantId: 'acme',
+  commodityMap,
+}))
+  process.stdout.write(line)
+>>>>>>> c132a4b (fix(journal): book Horizon trade legs as conversions)
 ```
 
 One row per journal line, RFC 4180 with CRLF line endings. Columns: `entry_id`, `seq`, `kind`,
@@ -357,6 +406,7 @@ import type { PostingRule } from "@nostro-labs/nostro";
 const rules: PostingRule[] = [
   // USDC receipts go to a dedicated USDC receivable account
   {
+<<<<<<< HEAD
     role: "receivable",
     asset: "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
     account_code: "assets:receivable-usdc",
@@ -375,6 +425,26 @@ const rules: PostingRule[] = [
     account_code: "assets:receivable-support",
   },
 ];
+=======
+    role: 'receivable',
+    asset: 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
+    account_code: 'assets:receivable-usdc',
+  },
+  // Payments from a known processor go to a clearing account
+  {
+    role: 'unapplied',
+    counterparty: 'GCLEAR...',
+    account_code: 'liabilities:clearing',
+  },
+  // Expectations with metadata department=support go to a dedicated account
+  {
+    role: 'receivable',
+    metadataKey: 'department',
+    metadataValue: 'support',
+    account_code: 'assets:receivable-support',
+  },
+]
+>>>>>>> c132a4b (fix(journal): book Horizon trade legs as conversions)
 
 await reconcile({ store, tenantId: "acme", rules });
 ```
@@ -436,10 +506,17 @@ import { trialBalance } from "@nostro-labs/nostro";
 
 const report = await trialBalance({
   store,
+<<<<<<< HEAD
   tenantId: "acme",
   asOf: new Date("2026-10-31T23:59:59Z"),
 });
 console.log(report.balanced); // true when every asset balances
+=======
+  tenantId: 'acme',
+  asOf: new Date('2026-10-31T23:59:59Z'),
+})
+console.log(report.balanced) // true when every asset balances
+>>>>>>> c132a4b (fix(journal): book Horizon trade legs as conversions)
 for (const line of report.lines) {
   console.log(line.account, line.asset, line.netBalance);
 }
@@ -493,10 +570,17 @@ import { resolveKind } from "@nostro-labs/nostro";
 import type { AccountKindMap } from "@nostro-labs/nostro";
 
 const kindMap: AccountKindMap = {
+<<<<<<< HEAD
   "1200-receivable": "asset",
   "4000-income": "income",
 };
 resolveKind("1200-receivable", kindMap); // → 'asset'
+=======
+  '1200-receivable': 'asset',
+  '4000-income': 'income',
+}
+resolveKind('1200-receivable', kindMap) // → 'asset'
+>>>>>>> c132a4b (fix(journal): book Horizon trade legs as conversions)
 ```
 
 A code with no recognisable prefix and no entry in the map throws a clear error.
@@ -508,9 +592,15 @@ import { balanceSheet } from "@nostro-labs/nostro";
 
 const bs = await balanceSheet({
   store,
+<<<<<<< HEAD
   tenantId: "acme",
   asOf: new Date("2026-10-31T23:59:59Z"),
 });
+=======
+  tenantId: 'acme',
+  asOf: new Date('2026-10-31T23:59:59Z'),
+})
+>>>>>>> c132a4b (fix(journal): book Horizon trade legs as conversions)
 for (const section of bs.sections) {
   console.log(section.kind, section.accounts);
 }
@@ -582,6 +672,7 @@ import {
 } from "@nostro-labs/nostro";
 
 const priceSource = new HorizonPriceSource({
+<<<<<<< HEAD
   url: "https://horizon.stellar.org",
 });
 await valueMovements({
@@ -590,6 +681,16 @@ await valueMovements({
   priceSource,
   reportingAsset: USDC,
 });
+=======
+  url: 'https://horizon.stellar.org',
+})
+await valueMovements({
+  store,
+  tenantId: 'acme',
+  priceSource,
+  reportingAsset: USDC,
+})
+>>>>>>> c132a4b (fix(journal): book Horizon trade legs as conversions)
 ```
 
 - **Price sources:** `PriceSource` interface provides `price(base, quote, timestamp)`. `HorizonPriceSource` fetches one-hour trade aggregations from Horizon. `MapPriceSource` uses an in-memory price map.
@@ -607,10 +708,17 @@ import { costBasis } from "@nostro-labs/nostro";
 
 const report = await costBasis({
   store,
+<<<<<<< HEAD
   tenantId: "acme",
   asset: NATIVE,
   method: "fifo",
 });
+=======
+  tenantId: 'acme',
+  asset: NATIVE,
+  method: 'fifo',
+})
+>>>>>>> c132a4b (fix(journal): book Horizon trade legs as conversions)
 ```
 
 - **Methods:** Supports FIFO (first-in, first-out) and LIFO (last-in, first-out).

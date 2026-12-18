@@ -126,6 +126,46 @@ async function candidatesFor(
 
 type Outcome = "allocated" | "partial" | "ignored" | "skipped" | ExceptionCode;
 
+
+function tradeLegReason(movement: Movement): string {
+  const trade = tradeLeg(movement)!;
+  return `Horizon trade ${trade.tradeId} (${trade.side} leg) recorded as a conversion.`;
+}
+
+async function reclassifyLegacyTrade(tx: StoreTx, tenantId: string, movementId: string, options: ReconcileOptions): Promise<number | null> {
+  const movement = await tx.getMovement(tenantId, movementId);
+  if (movement === null || movement.disposition !== "exception" || tradeLeg(movement) === null) return null;
+  if ((await tx.listAllocations({ tenantId, movementId })).length > 0) return null;
+  const reason = tradeLegReason(movement);
+  const exceptions = await tx.listExceptions({ tenantId, movementId, status: "open" });
+  const tradeExceptions = exceptions.filter((e) => e.code === "UNEXPECTED_DEBIT" || e.code === "UNEXPECTED_CREDIT");
+  if (tradeExceptions.length === 0) return null;
+  for (const exception of tradeExceptions) {
+    await tx.resolveException(tenantId, exception.id, { status: "dismissed", note: reason });
+  }
+  await tx.setDisposition(tenantId, movementId, "ignored", reason);
+  return Number((await postMovement(tx, tenantId, movementId, options)) !== null);
+}
+
+async function legacyTradeMovementIds(store: Store, tenantId: string, limit: number): Promise<string[]> {
+  const ids = new Set<string>();
+  for (const code of ["UNEXPECTED_DEBIT", "UNEXPECTED_CREDIT"] as const) {
+    let afterSeq = 0;
+    while (ids.size < limit) {
+      const page = await store.listExceptions({ tenantId, status: "open", code, afterSeq, limit: 100 });
+      if (page.length === 0) break;
+      afterSeq = page[page.length - 1]!.seq;
+      const movements = await store.listMovements({ tenantId, ids: page.flatMap((exception) => (exception.movementId === null ? [] : [exception.movementId])) });
+      const allocated = new Set((await store.listAllocations({ tenantId, movementIds: movements.map((movement) => movement.id) })).map((allocation) => allocation.movementId));
+      for (const movement of movements) {
+        if (movement.disposition === "exception" && tradeLeg(movement) !== null && !allocated.has(movement.id)) ids.add(movement.id);
+      }
+    }
+    if (ids.size >= limit) break;
+  }
+  return [...ids].slice(0, limit);
+}
+
 const INTERNAL_TRANSFER_REASON = "internal transfer between watched accounts";
 
 async function recogniseInternalTransfer(
@@ -133,7 +173,7 @@ async function recogniseInternalTransfer(
   movement: Movement,
   options: ReconcileOptions,
 ): Promise<number | null> {
-  if (movement.txHash === null || movement.kind !== "transfer") return null;
+  if (movement.txHash === null || movement.kind !== "transfer" || tradeLeg(movement) !== null) return null;
   const tenantId = movement.tenantId;
   if ((await candidatesFor(tx, movement)).length > 0) return null;
   if (
@@ -155,6 +195,7 @@ async function recogniseInternalTransfer(
     (m) =>
       m.id !== movement.id &&
       m.kind === "transfer" &&
+      tradeLeg(m) === null &&
       (m.disposition === "pending" ||
         m.disposition === "ignored" ||
         m.disposition === "exception") &&
@@ -256,6 +297,18 @@ async function decideOne(
   const movement = await tx.getMovement(tenantId, id);
   if (movement === null || movement.disposition !== "pending") return "skipped";
 
+  const trade = tradeLeg(movement);
+  const alreadyAllocated = trade !== null && (await tx.listAllocations({ tenantId, movementId: id })).length > 0;
+  if (trade !== null && !alreadyAllocated) {
+    const reason = tradeLegReason(movement);
+    const candidates = await candidatesFor(tx, movement, cache);
+    const decision = { outcome: "ignore" as const, reason };
+    const decidedAt = new Date();
+    await tx.recordDecision({ tenantId, movementId: id, decidedAt, snapshot: snapshotDecision(movement, candidates, decision, options, decidedAt) });
+    await tx.setDisposition(tenantId, id, "ignored", reason);
+    return "ignored";
+  }
+
   if (
     movement.direction === "debit" &&
     movement.kind === "transfer" &&
@@ -344,6 +397,7 @@ export async function reconcile(
   });
   const counts = { allocated: 0, partial: 0, ignored: 0, skipped: 0 };
   let journalEntries = 0;
+  let processed = 0;
   const exceptions: Partial<Record<ExceptionCode, number>> = {};
   const errors: { movementId: string; error: Error }[] = [];
 
@@ -365,8 +419,21 @@ export async function reconcile(
     }
   }
 
+  const legacyTradeIds = await legacyTradeMovementIds(store, tenantId, options.limit ?? 100);
+  for (const id of legacyTradeIds) {
+    try {
+      const posted = await store.transaction((tx) => reclassifyLegacyTrade(tx, tenantId, id, options));
+      if (posted === null) continue;
+      counts.ignored++;
+      processed++;
+      journalEntries += posted;
+    } catch (err) {
+      errors.push({ movementId: id, error: err instanceof Error ? err : new Error(String(err)) });
+    }
+  }
+
   return {
-    processed: pending.length - counts.skipped - errors.length,
+    processed,
     ...counts,
     journalEntries,
     exceptions,
