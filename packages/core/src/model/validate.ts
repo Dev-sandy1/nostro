@@ -164,7 +164,9 @@ export function assertValidNewAccountEntity(a: NewAccountEntity): void {
   text("entityId", a.entityId, 100);
 }
 
-export function assertValidNewInternalTransferLink(link: NewInternalTransferLink): void {
+export function assertValidNewInternalTransferLink(
+  link: NewInternalTransferLink,
+): void {
   text("tenantId", link.tenantId);
   text("network", link.network);
   if (!HEX32_RE.test(link.txHash)) {
@@ -176,7 +178,10 @@ export function assertValidNewInternalTransferLink(link: NewInternalTransferLink
     link.movementIds.some((id) => typeof id !== "string" || id.trim() === "") ||
     link.movementIds[0] === link.movementIds[1]
   ) {
-    throw new ValidationError("movementIds", "must name two different movements");
+    throw new ValidationError(
+      "movementIds",
+      "must name two different movements",
+    );
   }
   if (typeof link.sameEntity !== "boolean") {
     throw new ValidationError("sameEntity", "must be a boolean");
@@ -256,11 +261,21 @@ export function assertValidNewAccountOpening(o: NewAccountOpening): void {
       throw new ValidationError(`balances[${i}].amount`, "must be positive");
     }
     if (assets.has(line.amount.asset)) {
-      throw new ValidationError(`balances[${i}].amount`, `duplicate asset ${line.amount.asset}`);
+      throw new ValidationError(
+        `balances[${i}].amount`,
+        `duplicate asset ${line.amount.asset}`,
+      );
     }
     assets.add(line.amount.asset);
-    if (line.lastModifiedLedger != null && (!Number.isSafeInteger(line.lastModifiedLedger) || line.lastModifiedLedger < 1)) {
-      throw new ValidationError(`balances[${i}].lastModifiedLedger`, "must be a positive integer or null");
+    if (
+      line.lastModifiedLedger != null &&
+      (!Number.isSafeInteger(line.lastModifiedLedger) ||
+        line.lastModifiedLedger < 1)
+    ) {
+      throw new ValidationError(
+        `balances[${i}].lastModifiedLedger`,
+        "must be a positive integer or null",
+      );
     }
   });
 }
@@ -271,7 +286,7 @@ export function assertValidNewExpectation(e: NewExpectation): void {
   account("account", e.account);
   if (e.direction !== undefined) direction("direction", e.direction);
   positive("amount", e.amount);
-  if (e.muxedId != null && e.muxedId !== 'issue') uint64("muxedId", e.muxedId);
+  if (e.muxedId != null && e.muxedId !== "issue") uint64("muxedId", e.muxedId);
   if (e.memo != null) assertValidMemo("memo", e.memo);
   e.payers?.forEach((p, i) => classicAccount(`payers[${i}]`, p));
   if (e.dueAt != null) date("dueAt", e.dueAt);
@@ -286,23 +301,48 @@ export function assertValidNewExpectation(e: NewExpectation): void {
   }
 }
 
-export function assertValidExpectationChanges(c: import('./types.js').ExpectationChanges): void {
-  let any = false
-  if (c.amount !== undefined) { any = true; positive('amount', c.amount) }
-  if (c.muxedId !== undefined) { any = true; if (c.muxedId != null) uint64('muxedId', c.muxedId) }
-  if (c.memo !== undefined) { any = true; if (c.memo != null) assertValidMemo('memo', c.memo) }
-  if (c.payers !== undefined) { any = true; c.payers.forEach((p, i) => classicAccount(`payers[${i}]`, p)) }
-  if (c.dueAt !== undefined) { any = true; if (c.dueAt != null) date('dueAt', c.dueAt) }
-  if (c.expiresAt !== undefined) { any = true; if (c.expiresAt != null) date('expiresAt', c.expiresAt) }
+export function assertValidExpectationChanges(
+  c: import("./types.js").ExpectationChanges,
+): void {
+  let any = false;
+  if (c.amount !== undefined) {
+    any = true;
+    positive("amount", c.amount);
+  }
+  if (c.muxedId !== undefined) {
+    any = true;
+    if (c.muxedId != null) uint64("muxedId", c.muxedId);
+  }
+  if (c.memo !== undefined) {
+    any = true;
+    if (c.memo != null) assertValidMemo("memo", c.memo);
+  }
+  if (c.payers !== undefined) {
+    any = true;
+    c.payers.forEach((p, i) => classicAccount(`payers[${i}]`, p));
+  }
+  if (c.dueAt !== undefined) {
+    any = true;
+    if (c.dueAt != null) date("dueAt", c.dueAt);
+  }
+  if (c.expiresAt !== undefined) {
+    any = true;
+    if (c.expiresAt != null) date("expiresAt", c.expiresAt);
+  }
   if (c.metadata !== undefined) {
-    any = true
+    any = true;
     for (const [k, v] of Object.entries(c.metadata)) {
-      if (typeof v !== 'string') throw new ValidationError(`metadata.${k}`, 'must be a string')
-      assertStorableText('metadata', k)
-      assertStorableText(`metadata.${k}`, v)
+      if (typeof v !== "string")
+        throw new ValidationError(`metadata.${k}`, "must be a string");
+      assertStorableText("metadata", k);
+      assertStorableText(`metadata.${k}`, v);
     }
   }
-  if (!any) throw new ValidationError('changes', 'must include at least one field to change')
+  if (!any)
+    throw new ValidationError(
+      "changes",
+      "must include at least one field to change",
+    );
 }
 
 export function assertValidNewAllocation(a: NewAllocation): void {
@@ -348,10 +388,44 @@ export function assertValidNewJournalEntry(e: NewJournalEntry): void {
   text("description", e.description, 500);
   if (e.effectiveAt !== undefined) date("effectiveAt", e.effectiveAt);
   if (e.movementId != null) text("movementId", e.movementId);
-  if ((e.movementId == null) !== (e.postingNo == null)) {
+  if (e.expectationId != null) text("expectationId", e.expectationId);
+  if (e.reversesEntryId != null) text("reversesEntryId", e.reversesEntryId);
+  const hasMovement = e.movementId != null;
+  const hasExpectation = e.expectationId != null;
+  if (hasMovement && hasExpectation) {
+    throw new ValidationError(
+      "expectationId",
+      "cannot be combined with movementId",
+    );
+  }
+  if (
+    e.kind === "accrual" &&
+    (!hasExpectation || hasMovement || e.postingNo == null)
+  ) {
+    throw new ValidationError(
+      "expectationId",
+      "an accrual needs an expectationId and postingNo",
+    );
+  }
+  if (e.kind !== "accrual" && hasExpectation) {
+    throw new ValidationError(
+      "expectationId",
+      "is only allowed for accrual entries",
+    );
+  }
+  if (
+    e.reversesEntryId != null &&
+    (e.kind !== "manual" || hasMovement || hasExpectation)
+  ) {
+    throw new ValidationError(
+      "reversesEntryId",
+      "is only allowed for manual entries",
+    );
+  }
+  if ((hasMovement || hasExpectation) !== (e.postingNo != null)) {
     throw new ValidationError(
       "postingNo",
-      "is required with a movementId, and only then",
+      "is required with a movementId or accrual expectationId, and only then",
     );
   }
   if (

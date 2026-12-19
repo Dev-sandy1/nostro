@@ -9,72 +9,92 @@
  * Append new migrations; never edit one that has shipped.
  */
 
-const SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/
+const SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 
 /** Quote a schema name after checking it is a plain identifier. */
 export function quoteSchema(schema: string): string {
   if (!SCHEMA_RE.test(schema)) {
-    throw new Error(`Invalid schema name ${JSON.stringify(schema)}: use lowercase letters, digits and _.`)
+    throw new Error(
+      `Invalid schema name ${JSON.stringify(schema)}: use lowercase letters, digits and _.`,
+    );
   }
-  return `"${schema}"`
+  return `"${schema}"`;
 }
 
-const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(', ')
+const list = (values: readonly string[]) =>
+  values.map((v) => `'${v}'`).join(", ");
 
-const KINDS = list(['transfer', 'mint', 'burn', 'clawback', 'fee'])
-const DIRECTIONS = list(['credit', 'debit'])
-const DISPOSITIONS = list(['pending', 'allocated', 'partial', 'exception', 'ignored'])
-const MEMO_TYPES = list(['text', 'id', 'hash', 'return'])
-const EXPECTATION_STATUSES = list(['open', 'partially_paid', 'settled', 'cancelled'])
-const EXCEPTION_STATUSES = list(['open', 'resolved', 'dismissed'])
+const KINDS = list(["transfer", "mint", "burn", "clawback", "fee"]);
+const DIRECTIONS = list(["credit", "debit"]);
+const DISPOSITIONS = list([
+  "pending",
+  "allocated",
+  "partial",
+  "exception",
+  "ignored",
+]);
+const MEMO_TYPES = list(["text", "id", "hash", "return"]);
+const EXPECTATION_STATUSES = list([
+  "open",
+  "partially_paid",
+  "settled",
+  "cancelled",
+]);
+const EXCEPTION_STATUSES = list(["open", "resolved", "dismissed"]);
 const LINE_ROLES = list([
-  'cash',
-  'issued',
-  'receivable',
-  'payable',
-  'unapplied',
-  'customer_credit',
-  'unexplained',
-  'network_fees',
-  'uncategorized_income',
-  'uncategorized_expense',
-  'conversion',
-])
-const ENTRY_KINDS = list(['initial', 'reclass', 'correction'])
-const MANUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual'])
-const BALANCE_ROLES = list(['cash', 'issued'])
+  "cash",
+  "issued",
+  "receivable",
+  "payable",
+  "unapplied",
+  "customer_credit",
+  "unexplained",
+  "network_fees",
+  "uncategorized_income",
+  "uncategorized_expense",
+  "conversion",
+]);
+const ENTRY_KINDS = list(["initial", "reclass", "correction"]);
+const MANUAL_ENTRY_KINDS = list([
+  "initial",
+  "reclass",
+  "correction",
+  "conversion",
+  "manual",
+]);
+const BALANCE_ROLES = list(["cash", "issued"]);
 
 /** Every table whose rows belong to one tenant. `migrations` is deliberately global. */
 export const TENANT_TABLES = [
-  'movements',
-  'expectations',
-  'allocations',
-  'exceptions',
-  'cursors',
-  'journal_entries',
-  'journal_lines',
-  'events',
-  'journal_period_actions',
-  'expectation_reference_index',
-  'exports',
-  'export_batches',
-  'accrual_modes',
-  'event_prune_state',
-  'movement_valuations',
-  'refund_links',
-  'webhook_delivery_attempts',
-  'webhook_rewinds',
-  'account_openings',
-  'entities',
-  'account_entities',
-  'internal_transfer_links',
-  'api_keys',
-  'watched_accounts',
-  'sync_state',
-] as const
+  "movements",
+  "expectations",
+  "allocations",
+  "exceptions",
+  "cursors",
+  "journal_entries",
+  "journal_lines",
+  "events",
+  "journal_period_actions",
+  "expectation_reference_index",
+  "exports",
+  "export_batches",
+  "accrual_modes",
+  "event_prune_state",
+  "movement_valuations",
+  "refund_links",
+  "webhook_delivery_attempts",
+  "webhook_rewinds",
+  "account_openings",
+  "entities",
+  "account_entities",
+  "internal_transfer_links",
+  "api_keys",
+  "watched_accounts",
+  "sync_state",
+] as const;
 
-export const RLS_TENANT_SETTING = 'nostro.tenant'
-export const RLS_BYPASS_SETTING = 'nostro.migrate_bypass'
+export const RLS_TENANT_SETTING = "nostro.tenant";
+export const RLS_BYPASS_SETTING = "nostro.migrate_bypass";
 
 /** Idempotent RLS policy statements, also used to retarget a custom tenant setting. */
 export function rlsPolicySql(
@@ -83,9 +103,13 @@ export function rlsPolicySql(
   tables: readonly string[] = TENANT_TABLES,
 ): string {
   if (!/^[a-z_][a-z0-9_.]*$/.test(setting)) {
-    throw new Error(`Invalid tenant setting ${JSON.stringify(setting)}: use lowercase letters, digits, _ and .`)
+    throw new Error(
+      `Invalid tenant setting ${JSON.stringify(setting)}: use lowercase letters, digits, _ and .`,
+    );
   }
-  return tables.map((table) => `
+  return tables
+    .map(
+      (table) => `
     ALTER TABLE ${schema}.${table} ENABLE ROW LEVEL SECURITY;
     ALTER TABLE ${schema}.${table} FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS ${table}_tenant ON ${schema}.${table};
@@ -102,63 +126,81 @@ export function rlsPolicySql(
     CREATE POLICY ${table}_owner ON ${schema}.${table} FOR ALL
       USING (pg_has_role(current_user, (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = '${schema}.${table}'::regclass), 'USAGE'))
       WITH CHECK (pg_has_role(current_user, (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = '${schema}.${table}'::regclass), 'USAGE'));
-  `).join('\n')
+  `,
+    )
+    .join("\n");
 }
 const CURRENT_LINE_ROLES = list([
-  'cash',
-  'issued',
-  'receivable',
-  'payable',
-  'unapplied',
-  'customer_credit',
-  'unexplained',
-  'network_fees',
-  'uncategorized_income',
-  'uncategorized_expense',
-  'conversion',
-  'refund_clearing',
-  'deposit_clearing',
-  'redemption_payable',
-  'clawback',
-  'due_to',
-  'due_from',
-  'in_transit',
-  'opening_balance',
-  'other',
-])
-const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+  "cash",
+  "issued",
+  "receivable",
+  "payable",
+  "unapplied",
+  "customer_credit",
+  "unexplained",
+  "network_fees",
+  "uncategorized_income",
+  "uncategorized_expense",
+  "conversion",
+  "refund_clearing",
+  "deposit_clearing",
+  "redemption_payable",
+  "clawback",
+  "due_to",
+  "due_from",
+  "in_transit",
+  "opening_balance",
+  "other",
+]);
+const CURRENT_ENTRY_KINDS = list([
+  "initial",
+  "reclass",
+  "correction",
+  "conversion",
+  "manual",
+  "opening",
+]);
+const ACCRUAL_ENTRY_KINDS = list([
+  "initial",
+  "reclass",
+  "correction",
+  "conversion",
+  "manual",
+  "opening",
+  "accrual",
+]);
 const EVENT_TYPES = list([
-  'movement.decided',
-  'expectation.partially_paid',
-  'expectation.settled',
-  'expectation.cancelled',
-  'expectation.amended',
-  'exception.opened',
-  'exception.resolved',
-  'exception.dismissed',
-  'expectation.created',
-  'movement.recorded',
-  'journal.posted',
-])
+  "movement.decided",
+  "expectation.partially_paid",
+  "expectation.settled",
+  "expectation.cancelled",
+  "expectation.amended",
+  "exception.opened",
+  "exception.resolved",
+  "exception.dismissed",
+  "expectation.created",
+  "movement.recorded",
+  "journal.posted",
+]);
 const EXCEPTION_CODES = list([
-  'UNMATCHED_NO_CANDIDATE',
-  'AMBIGUOUS_MATCH',
-  'WRONG_ASSET',
-  'OVERPAYMENT',
-  'DUPLICATE_PAYMENT',
-  'PARTIAL_UNRESOLVED',
-  'LATE_BEYOND_WINDOW',
-  'EXPECTATION_EXPIRED',
-  'MEMO_MISSING',
-  'MEMO_MALFORMED',
-  'MEMO_TRUNCATED',
-  'UNEXPECTED_CREDIT',
-  'UNEXPECTED_DEBIT',
-  'REFUND_UNLINKED',
-  'BALANCE_ATTESTATION_FAILED',
-  'SOURCE_GAP_DETECTED',
-  'ENRICHMENT_MISSING',
-])
+  "UNMATCHED_NO_CANDIDATE",
+  "AMBIGUOUS_MATCH",
+  "WRONG_ASSET",
+  "OVERPAYMENT",
+  "DUPLICATE_PAYMENT",
+  "PARTIAL_UNRESOLVED",
+  "LATE_BEYOND_WINDOW",
+  "EXPECTATION_EXPIRED",
+  "MEMO_MISSING",
+  "MEMO_MALFORMED",
+  "MEMO_TRUNCATED",
+  "UNEXPECTED_CREDIT",
+  "UNEXPECTED_DEBIT",
+  "REFUND_UNLINKED",
+  "BALANCE_ATTESTATION_FAILED",
+  "SOURCE_GAP_DETECTED",
+  "ENRICHMENT_MISSING",
+]);
 
 /** Each migration is a function of the quoted schema name. */
 export const MIGRATIONS: readonly ((s: string) => string)[] = [
@@ -777,7 +819,12 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
 
   // Row-level security is available in the schema. Applications opt in by
   // setting the tenant GUC; the migration bypass is set only by migrate().
-  (s) => rlsPolicySql(s, RLS_TENANT_SETTING, TENANT_TABLES.filter((table) => table !== 'export_batches')),
+  (s) =>
+    rlsPolicySql(
+      s,
+      RLS_TENANT_SETTING,
+      TENANT_TABLES.filter((table) => table !== "export_batches"),
+    ),
   // 19: the engine decision behind every automatic allocation and every other
   // decided disposition, for audit and read-only replay.
   (s) => `
@@ -834,7 +881,7 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
       END LOOP;
     END $do$;
     ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}));
-  `,  // Numbered export batches. Each mark from `exports` becomes batch 0.
+  `, // Numbered export batches. Each mark from `exports` becomes batch 0.
   (s) => `
     CREATE TABLE IF NOT EXISTS ${s}.export_batches (
       tenant_id   text NOT NULL,
@@ -853,7 +900,51 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     INSERT INTO ${s}.export_batches (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
       SELECT tenant_id, destination, 0, '', 1, last_seq, NULL, 0, '{}', '', last_exported_at FROM ${s}.exports
       ON CONFLICT DO NOTHING;
-    ${rlsPolicySql(s, RLS_TENANT_SETTING, ['export_batches'])}
+    ${rlsPolicySql(s, RLS_TENANT_SETTING, ["export_batches"])}
   `,
-
-]
+  (s) => `
+    ALTER TABLE ${s}.journal_entries ADD COLUMN expectation_id text REFERENCES ${s}.expectations (id);
+    DO $do$
+    DECLARE c text;
+    BEGIN
+      FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = '${s}.journal_entries'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%movement_id IS NULL%'
+      LOOP
+        EXECUTE format('ALTER TABLE ${s}.journal_entries DROP CONSTRAINT %I', c);
+      END LOOP;
+    END $do$;
+    ALTER TABLE ${s}.journal_entries
+      ADD CONSTRAINT journal_entries_posting_pair_check CHECK (
+        (movement_id IS NOT NULL AND expectation_id IS NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NOT NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NULL AND posting_no IS NULL)
+      );
+    ALTER TABLE ${s}.journal_entries DROP CONSTRAINT journal_entries_kind_check;
+    ALTER TABLE ${s}.journal_entries ADD CONSTRAINT journal_entries_kind_check CHECK (kind IN (${ACCRUAL_ENTRY_KINDS}));
+    ALTER TABLE ${s}.journal_entries DISABLE TRIGGER journal_entries_append_only;
+    CREATE TEMP TABLE legacy_accrual_entries AS
+      SELECT grouped.id, grouped.expectation_id,
+             row_number() OVER (PARTITION BY grouped.tenant_id, grouped.expectation_id ORDER BY grouped.seq) AS posting_no
+        FROM (
+          SELECT e.id, e.tenant_id, e.seq, min(l.expectation_id) AS expectation_id
+            FROM ${s}.journal_entries e
+            JOIN ${s}.journal_lines l ON l.entry_id = e.id
+           WHERE e.kind = 'manual'
+             AND e.description LIKE 'Accrual for expectation %'
+             AND l.expectation_id IS NOT NULL
+           GROUP BY e.id, e.tenant_id, e.seq
+        ) grouped;
+    UPDATE ${s}.journal_entries e
+       SET expectation_id = legacy.expectation_id, posting_no = legacy.posting_no, kind = 'accrual'
+      FROM legacy_accrual_entries legacy
+     WHERE e.id = legacy.id;
+    DROP TABLE legacy_accrual_entries;
+    ALTER TABLE ${s}.journal_entries ENABLE TRIGGER journal_entries_append_only;
+    CREATE UNIQUE INDEX journal_entries_expectation_posting_unique
+      ON ${s}.journal_entries (tenant_id, expectation_id, posting_no) WHERE expectation_id IS NOT NULL;
+    CREATE INDEX journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq) WHERE expectation_id IS NOT NULL;
+  `,
+];

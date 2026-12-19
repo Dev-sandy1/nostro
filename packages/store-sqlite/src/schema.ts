@@ -8,70 +8,104 @@
  * Append new migrations; never edit one that has shipped.
  */
 
-const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(', ')
+const list = (values: readonly string[]) =>
+  values.map((v) => `'${v}'`).join(", ");
 
-const KINDS = list(['transfer', 'mint', 'burn', 'clawback', 'fee'])
-const DIRECTIONS = list(['credit', 'debit'])
-const DISPOSITIONS = list(['pending', 'allocated', 'partial', 'exception', 'ignored'])
-const MEMO_TYPES = list(['text', 'id', 'hash', 'return'])
-const EXPECTATION_STATUSES = list(['open', 'partially_paid', 'settled', 'cancelled'])
-const EXCEPTION_STATUSES = list(['open', 'resolved', 'dismissed'])
+const KINDS = list(["transfer", "mint", "burn", "clawback", "fee"]);
+const DIRECTIONS = list(["credit", "debit"]);
+const DISPOSITIONS = list([
+  "pending",
+  "allocated",
+  "partial",
+  "exception",
+  "ignored",
+]);
+const MEMO_TYPES = list(["text", "id", "hash", "return"]);
+const EXPECTATION_STATUSES = list([
+  "open",
+  "partially_paid",
+  "settled",
+  "cancelled",
+]);
+const EXCEPTION_STATUSES = list(["open", "resolved", "dismissed"]);
 const LINE_ROLES = list([
-  'cash',
-  'issued',
-  'receivable',
-  'payable',
-  'unapplied',
-  'customer_credit',
-  'unexplained',
-  'network_fees',
-  'uncategorized_income',
-  'uncategorized_expense',
-  'conversion',
-])
-const ENTRY_KINDS = list(['initial', 'reclass', 'correction'])
-const MANUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual'])
+  "cash",
+  "issued",
+  "receivable",
+  "payable",
+  "unapplied",
+  "customer_credit",
+  "unexplained",
+  "network_fees",
+  "uncategorized_income",
+  "uncategorized_expense",
+  "conversion",
+]);
+const ENTRY_KINDS = list(["initial", "reclass", "correction"]);
+const MANUAL_ENTRY_KINDS = list([
+  "initial",
+  "reclass",
+  "correction",
+  "conversion",
+  "manual",
+]);
 const CURRENT_LINE_ROLES = list([
-  'cash',
-  'issued',
-  'receivable',
-  'payable',
-  'unapplied',
-  'customer_credit',
-  'unexplained',
-  'network_fees',
-  'uncategorized_income',
-  'uncategorized_expense',
-  'conversion',
-  'refund_clearing',
-  'deposit_clearing',
-  'redemption_payable',
-  'clawback',
-  'due_to',
-  'due_from',
-  'in_transit',
-  'opening_balance',
-  'other',
-])
-const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+  "cash",
+  "issued",
+  "receivable",
+  "payable",
+  "unapplied",
+  "customer_credit",
+  "unexplained",
+  "network_fees",
+  "uncategorized_income",
+  "uncategorized_expense",
+  "conversion",
+  "refund_clearing",
+  "deposit_clearing",
+  "redemption_payable",
+  "clawback",
+  "due_to",
+  "due_from",
+  "in_transit",
+  "opening_balance",
+  "other",
+]);
+const CURRENT_ENTRY_KINDS = list([
+  "initial",
+  "reclass",
+  "correction",
+  "conversion",
+  "manual",
+  "opening",
+]);
+const ACCRUAL_ENTRY_KINDS = list([
+  "initial",
+  "reclass",
+  "correction",
+  "conversion",
+  "manual",
+  "opening",
+  "accrual",
+]);
 const EVENT_TYPES = [
-  'movement.decided',
-  'expectation.partially_paid',
-  'expectation.settled',
-  'expectation.cancelled',
-  'expectation.amended',
-  'exception.opened',
-  'exception.resolved',
-  'exception.dismissed',
-  'expectation.created',
-  'movement.recorded',
-  'journal.posted',
-]
+  "movement.decided",
+  "expectation.partially_paid",
+  "expectation.settled",
+  "expectation.cancelled",
+  "expectation.amended",
+  "exception.opened",
+  "exception.resolved",
+  "exception.dismissed",
+  "expectation.created",
+  "movement.recorded",
+  "journal.posted",
+];
 const appendOnly = (table: string) => `
     CREATE TRIGGER ${table}_no_update BEFORE UPDATE ON ${table}
       BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
     CREATE TRIGGER ${table}_no_delete BEFORE DELETE ON ${table}
-      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;`
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;`;
 const journalChecks = (entry: string) => `
       SELECT CASE
         WHEN (SELECT count(*) FROM journal_lines WHERE entry_id = ${entry}) < 2
@@ -110,30 +144,30 @@ const journalChecks = (entry: string) => `
               WHERE m.id = (SELECT movement_id FROM journal_entries WHERE id = ${entry}))
           )
           THEN RAISE(ABORT, 'cash leg does not match the movement')
-      END;`
+      END;`;
 const EXCEPTION_CODES = list([
-  'UNMATCHED_NO_CANDIDATE',
-  'AMBIGUOUS_MATCH',
-  'WRONG_ASSET',
-  'OVERPAYMENT',
-  'DUPLICATE_PAYMENT',
-  'PARTIAL_UNRESOLVED',
-  'LATE_BEYOND_WINDOW',
-  'EXPECTATION_EXPIRED',
-  'MEMO_MISSING',
-  'MEMO_MALFORMED',
-  'MEMO_TRUNCATED',
-  'UNEXPECTED_CREDIT',
-  'UNEXPECTED_DEBIT',
-  'REFUND_UNLINKED',
-  'BALANCE_ATTESTATION_FAILED',
-  'SOURCE_GAP_DETECTED',
-  'ENRICHMENT_MISSING',
-])
+  "UNMATCHED_NO_CANDIDATE",
+  "AMBIGUOUS_MATCH",
+  "WRONG_ASSET",
+  "OVERPAYMENT",
+  "DUPLICATE_PAYMENT",
+  "PARTIAL_UNRESOLVED",
+  "LATE_BEYOND_WINDOW",
+  "EXPECTATION_EXPIRED",
+  "MEMO_MISSING",
+  "MEMO_MALFORMED",
+  "MEMO_TRUNCATED",
+  "UNEXPECTED_CREDIT",
+  "UNEXPECTED_DEBIT",
+  "REFUND_UNLINKED",
+  "BALANCE_ATTESTATION_FAILED",
+  "SOURCE_GAP_DETECTED",
+  "ENRICHMENT_MISSING",
+]);
 
 /** A positive integer in decimal text, no sign, no leading zero. */
 const positive = (column: string) =>
-  `CHECK (typeof(${column}) = 'text' AND ${column} GLOB '[1-9]*' AND ${column} NOT GLOB '*[^0-9]*')`
+  `CHECK (typeof(${column}) = 'text' AND ${column} GLOB '[1-9]*' AND ${column} NOT GLOB '*[^0-9]*')`;
 
 export const MIGRATIONS: readonly string[] = [
   `
@@ -150,7 +184,7 @@ export const MIGRATIONS: readonly string[] = [
       kind           TEXT NOT NULL CHECK (kind IN (${KINDS})),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive('amount')},
+      amount         TEXT NOT NULL ${positive("amount")},
       counterparty   TEXT,
       muxed_id       TEXT,
       memo_type      TEXT CHECK (memo_type IN (${MEMO_TYPES})),
@@ -179,7 +213,7 @@ export const MIGRATIONS: readonly string[] = [
       direction     TEXT NOT NULL CHECK (direction IN (${DIRECTIONS})),
       asset         TEXT NOT NULL,
       decimals      INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount        TEXT NOT NULL ${positive('amount')},
+      amount        TEXT NOT NULL ${positive("amount")},
       muxed_id      TEXT,
       memo_type     TEXT CHECK (memo_type IN (${MEMO_TYPES})),
       memo_value    TEXT,
@@ -205,7 +239,7 @@ export const MIGRATIONS: readonly string[] = [
       expectation_id TEXT NOT NULL REFERENCES expectations (id),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL,
-      amount         TEXT NOT NULL ${positive('amount')},
+      amount         TEXT NOT NULL ${positive("amount")},
       strategy       TEXT NOT NULL,
       score          REAL CHECK (score BETWEEN 0 AND 1),
       created_at     INTEGER NOT NULL,
@@ -273,14 +307,14 @@ export const MIGRATIONS: readonly string[] = [
       side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive('amount')},
+      amount         TEXT NOT NULL ${positive("amount")},
       expectation_id TEXT REFERENCES expectations (id),
       exception_id   TEXT REFERENCES exceptions (id),
       PRIMARY KEY (entry_id, line_no)
     );
     CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
-    ${appendOnly('journal_entries')}
-    ${appendOnly('journal_lines')}
+    ${appendOnly("journal_entries")}
+    ${appendOnly("journal_lines")}
   `,
   // 3: look up a movement's entries without scanning the tenant's whole
   // journal. Without it SQLite answers through the (tenant_id, effective_at)
@@ -362,7 +396,7 @@ PRIMARY KEY (tenant_id, destination)
       active        INTEGER NOT NULL DEFAULT 0
     );
   `,
-`
+  `
     CREATE TABLE exceptions_new (
       seq             INTEGER PRIMARY KEY AUTOINCREMENT,
       id              TEXT NOT NULL UNIQUE,
@@ -395,7 +429,7 @@ PRIMARY KEY (tenant_id, destination)
       side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive('amount')},
+      amount         TEXT NOT NULL ${positive("amount")},
       expectation_id TEXT REFERENCES expectations (id),
       exception_id   TEXT REFERENCES exceptions_new (id),
       PRIMARY KEY (entry_id, line_no)
@@ -411,7 +445,7 @@ PRIMARY KEY (tenant_id, destination)
     CREATE UNIQUE INDEX exceptions_expiry_once ON exceptions (tenant_id, expectation_id)
       WHERE code = 'EXPECTATION_EXPIRED' AND expectation_id IS NOT NULL;
     CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
-    ${appendOnly('journal_lines')}
+    ${appendOnly("journal_lines")}
 
     CREATE TABLE events_new (
       seq        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -489,7 +523,7 @@ PRIMARY KEY (tenant_id, destination)
     ALTER TABLE journal_entries_new RENAME TO journal_entries;
     CREATE INDEX journal_entries_effective ON journal_entries (tenant_id, effective_at);
     CREATE INDEX journal_entries_movement ON journal_entries (tenant_id, movement_id, seq);
-    ${appendOnly('journal_entries')}
+    ${appendOnly("journal_entries")}
     CREATE TABLE journal_lines (
       entry_id TEXT NOT NULL REFERENCES journal_entries(id),
       line_no INTEGER NOT NULL CHECK (line_no >= 1), tenant_id TEXT NOT NULL,
@@ -497,14 +531,14 @@ PRIMARY KEY (tenant_id, destination)
       role TEXT NOT NULL CHECK (role IN (${LINE_ROLES}, 'other')),
       side TEXT NOT NULL CHECK (side IN ('debit','credit')),
       asset TEXT NOT NULL, decimals INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount TEXT NOT NULL ${positive('amount')},
+      amount TEXT NOT NULL ${positive("amount")},
       expectation_id TEXT REFERENCES expectations(id), exception_id TEXT REFERENCES exceptions(id),
       PRIMARY KEY(entry_id,line_no)
     );
     INSERT INTO journal_lines SELECT * FROM saved_journal_lines;
     DROP TABLE saved_journal_lines;
     CREATE INDEX journal_lines_account ON journal_lines(tenant_id,account,asset);
-    ${appendOnly('journal_lines')}
+    ${appendOnly("journal_lines")}
 
     CREATE TABLE IF NOT EXISTS movement_valuations (
       tenant_id        TEXT NOT NULL,
@@ -526,23 +560,23 @@ PRIMARY KEY (tenant_id, destination)
       seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, tenant_id TEXT NOT NULL,
       credit_movement_id TEXT NOT NULL REFERENCES movements(id), refund_movement_id TEXT NOT NULL UNIQUE REFERENCES movements(id),
       asset TEXT NOT NULL, decimals INTEGER NOT NULL CHECK(decimals BETWEEN 0 AND 38),
-      amount TEXT NOT NULL ${positive('amount')}, residual_amount TEXT NOT NULL, created_at INTEGER NOT NULL
+      amount TEXT NOT NULL ${positive("amount")}, residual_amount TEXT NOT NULL, created_at INTEGER NOT NULL
     );
     CREATE INDEX refund_credit ON refund_links(tenant_id,credit_movement_id,seq);
     CREATE INDEX IF NOT EXISTS movements_transaction ON movements(tenant_id,account,tx_hash);
-    ${appendOnly('refund_links')}
+    ${appendOnly("refund_links")}
     CREATE TABLE journal_lines_refunds (
       entry_id TEXT NOT NULL REFERENCES journal_entries(id), line_no INTEGER NOT NULL CHECK(line_no>=1),
       tenant_id TEXT NOT NULL, account TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN (${LINE_ROLES},'other','refund_clearing')),
       side TEXT NOT NULL CHECK(side IN ('debit','credit')), asset TEXT NOT NULL, decimals INTEGER NOT NULL CHECK(decimals BETWEEN 0 AND 38),
-      amount TEXT NOT NULL ${positive('amount')}, expectation_id TEXT REFERENCES expectations(id), exception_id TEXT REFERENCES exceptions(id),
+      amount TEXT NOT NULL ${positive("amount")}, expectation_id TEXT REFERENCES expectations(id), exception_id TEXT REFERENCES exceptions(id),
       PRIMARY KEY(entry_id,line_no)
     );
     INSERT INTO journal_lines_refunds SELECT * FROM journal_lines;
     DROP TABLE journal_lines;
     ALTER TABLE journal_lines_refunds RENAME TO journal_lines;
     CREATE INDEX journal_lines_account ON journal_lines(tenant_id,account,asset);
-    ${appendOnly('journal_lines')}
+    ${appendOnly("journal_lines")}
   `,
 
   // 14: webhook delivery observability and replay audit. Separate from the
@@ -635,7 +669,7 @@ PRIMARY KEY (tenant_id, destination)
     ALTER TABLE journal_entries_current RENAME TO journal_entries;
     CREATE INDEX journal_entries_effective ON journal_entries (tenant_id, effective_at);
     CREATE INDEX journal_entries_movement ON journal_entries (tenant_id, movement_id, seq);
-    ${appendOnly('journal_entries')}
+    ${appendOnly("journal_entries")}
     CREATE TABLE journal_lines (
       entry_id       TEXT NOT NULL REFERENCES journal_entries (id),
       line_no        INTEGER NOT NULL CHECK (line_no >= 1),
@@ -645,7 +679,7 @@ PRIMARY KEY (tenant_id, destination)
       side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive('amount')},
+      amount         TEXT NOT NULL ${positive("amount")},
       expectation_id TEXT REFERENCES expectations (id),
       exception_id   TEXT REFERENCES exceptions (id),
       PRIMARY KEY (entry_id, line_no)
@@ -653,7 +687,7 @@ PRIMARY KEY (tenant_id, destination)
     INSERT INTO journal_lines SELECT * FROM saved_journal_lines;
     DROP TABLE saved_journal_lines;
     CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
-    ${appendOnly('journal_lines')}
+    ${appendOnly("journal_lines")}
   `,
   `
     CREATE TABLE account_openings (
@@ -763,7 +797,7 @@ PRIMARY KEY (tenant_id, destination)
       side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive('amount')},
+      amount         TEXT NOT NULL ${positive("amount")},
       expectation_id TEXT REFERENCES expectations (id),
       exception_id   TEXT REFERENCES exceptions (id),
       entity_id      TEXT,
@@ -775,15 +809,15 @@ PRIMARY KEY (tenant_id, destination)
     DROP TABLE saved_journal_lines;
     CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
     CREATE INDEX journal_lines_entity ON journal_lines (tenant_id, entity_id, entry_id);
-    ${appendOnly('journal_lines')}
+    ${appendOnly("journal_lines")}
     CREATE TRIGGER journal_entries_checked AFTER INSERT ON journal_entries
     BEGIN
-      ${journalChecks('NEW.id')}
+      ${journalChecks("NEW.id")}
     END;
     CREATE TRIGGER journal_lines_checked AFTER INSERT ON journal_lines
       WHEN EXISTS (SELECT 1 FROM journal_entries WHERE id = NEW.entry_id)
     BEGIN
-      ${journalChecks('NEW.entry_id')}
+      ${journalChecks("NEW.entry_id")}
     END;
   `,
   `
@@ -808,7 +842,7 @@ PRIMARY KEY (tenant_id, destination)
       direction         TEXT NOT NULL CHECK (direction IN (${DIRECTIONS})),
       asset             TEXT NOT NULL,
       decimals          INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount            TEXT NOT NULL ${positive('amount')},
+      amount            TEXT NOT NULL ${positive("amount")},
       memo_type         TEXT CHECK (memo_type IN (${MEMO_TYPES})),
       memo_value        TEXT,
       memo_text         BLOB,
@@ -862,7 +896,7 @@ PRIMARY KEY (tenant_id, destination)
     UPDATE sqlite_sequence
        SET seq = max(seq, (SELECT coalesce(max(pruned_through), 0) FROM event_prune_state))
      WHERE name = 'events';
-  `,  // Numbered export batches. Each mark from `exports` becomes batch 0.
+  `, // Numbered export batches. Each mark from `exports` becomes batch 0.
   `
     CREATE TABLE IF NOT EXISTS export_batches (
       tenant_id   TEXT NOT NULL,
@@ -884,4 +918,86 @@ PRIMARY KEY (tenant_id, destination)
         FROM exports;
   `,
 
-]
+  // Accrual entries belong to an expectation and have their own posting sequence.
+  `
+    CREATE TABLE saved_journal_lines AS SELECT * FROM journal_lines;
+    DROP TABLE journal_lines;
+    CREATE TABLE journal_entries_accrual (
+      seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+      id            TEXT NOT NULL UNIQUE,
+      tenant_id     TEXT NOT NULL,
+      movement_id   TEXT REFERENCES movements (id),
+      expectation_id TEXT REFERENCES expectations (id),
+      posting_no    INTEGER CHECK (posting_no >= 1),
+      kind          TEXT NOT NULL CHECK (kind IN (${ACCRUAL_ENTRY_KINDS})),
+      effective_at  INTEGER NOT NULL,
+      posted_at     INTEGER NOT NULL,
+      description   TEXT NOT NULL,
+      CHECK (
+        (movement_id IS NOT NULL AND expectation_id IS NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NOT NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NULL AND posting_no IS NULL)
+      ),
+      UNIQUE (movement_id, posting_no),
+      UNIQUE (tenant_id, expectation_id, posting_no)
+    );
+    INSERT INTO journal_entries_accrual (seq, id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description)
+      SELECT seq, id, tenant_id, movement_id, NULL, posting_no, kind, effective_at, posted_at, description
+      FROM journal_entries;
+    DROP TABLE journal_entries;
+    ALTER TABLE journal_entries_accrual RENAME TO journal_entries;
+    CREATE INDEX journal_entries_effective ON journal_entries (tenant_id, effective_at);
+    CREATE INDEX journal_entries_movement ON journal_entries (tenant_id, movement_id, seq);
+    CREATE INDEX journal_entries_expectation ON journal_entries (tenant_id, expectation_id, seq);
+    CREATE TABLE journal_lines (
+      entry_id       TEXT NOT NULL REFERENCES journal_entries (id) DEFERRABLE INITIALLY DEFERRED,
+      line_no        INTEGER NOT NULL CHECK (line_no >= 1),
+      tenant_id      TEXT NOT NULL,
+      account        TEXT NOT NULL,
+      role           TEXT NOT NULL CHECK (role IN (${CURRENT_LINE_ROLES})),
+      side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
+      asset          TEXT NOT NULL,
+      decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
+      amount         TEXT NOT NULL ${positive("amount")},
+      expectation_id TEXT REFERENCES expectations (id),
+      exception_id   TEXT REFERENCES exceptions (id),
+      entity_id      TEXT,
+      PRIMARY KEY (entry_id, line_no)
+    );
+    INSERT INTO journal_lines (entry_id, line_no, tenant_id, account, role, side, asset, decimals, amount, expectation_id, exception_id, entity_id)
+      SELECT entry_id, line_no, tenant_id, account, role, side, asset, decimals, amount, expectation_id, exception_id, entity_id
+      FROM saved_journal_lines;
+    CREATE TEMP TABLE legacy_accrual_entries AS
+      SELECT grouped.id, grouped.expectation_id,
+             row_number() OVER (PARTITION BY grouped.tenant_id, grouped.expectation_id ORDER BY grouped.seq) AS posting_no
+        FROM (
+          SELECT e.id, e.tenant_id, e.seq, min(l.expectation_id) AS expectation_id
+            FROM journal_entries e
+            JOIN saved_journal_lines l ON l.entry_id = e.id
+           WHERE e.kind = 'manual'
+             AND e.description LIKE 'Accrual for expectation %'
+             AND l.expectation_id IS NOT NULL
+           GROUP BY e.id, e.tenant_id, e.seq
+        ) grouped;
+    UPDATE journal_entries
+       SET expectation_id = (SELECT expectation_id FROM legacy_accrual_entries WHERE id = journal_entries.id),
+           posting_no = (SELECT posting_no FROM legacy_accrual_entries WHERE id = journal_entries.id),
+           kind = 'accrual'
+     WHERE id IN (SELECT id FROM legacy_accrual_entries);
+    DROP TABLE legacy_accrual_entries;
+    DROP TABLE saved_journal_lines;
+    ${appendOnly("journal_entries")}
+    CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
+    CREATE INDEX journal_lines_entity ON journal_lines (tenant_id, entity_id, entry_id);
+    ${appendOnly("journal_lines")}
+    CREATE TRIGGER journal_entries_checked AFTER INSERT ON journal_entries
+    BEGIN
+      ${journalChecks("NEW.id")}
+    END;
+    CREATE TRIGGER journal_lines_checked AFTER INSERT ON journal_lines
+      WHEN EXISTS (SELECT 1 FROM journal_entries WHERE id = NEW.entry_id)
+    BEGIN
+      ${journalChecks("NEW.entry_id")}
+    END;
+  `,
+];

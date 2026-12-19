@@ -1,99 +1,147 @@
-const DB_RE = /^[A-Za-z0-9_$]{1,64}$/
+const DB_RE = /^[A-Za-z0-9_$]{1,64}$/;
 
 export function quoteSchema(schema: string): string {
   if (!DB_RE.test(schema)) {
-    throw new Error(`Invalid database name ${JSON.stringify(schema)}: use letters, digits, _ and $.`)
+    throw new Error(
+      `Invalid database name ${JSON.stringify(schema)}: use letters, digits, _ and $.`,
+    );
   }
-  return `\`${schema}\``
+  return `\`${schema}\``;
 }
 
-const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(', ')
+const list = (values: readonly string[]) =>
+  values.map((v) => `'${v}'`).join(", ");
 
-const KINDS = list(['transfer', 'mint', 'burn', 'clawback', 'fee'])
-const DIRECTIONS = list(['credit', 'debit'])
-const DISPOSITIONS = list(['pending', 'allocated', 'partial', 'exception', 'ignored'])
-const MEMO_TYPES = list(['text', 'id', 'hash', 'return'])
-const EXPECTATION_STATUSES = list(['open', 'partially_paid', 'settled', 'cancelled'])
-const EXCEPTION_STATUSES = list(['open', 'resolved', 'dismissed'])
+const KINDS = list(["transfer", "mint", "burn", "clawback", "fee"]);
+const DIRECTIONS = list(["credit", "debit"]);
+const DISPOSITIONS = list([
+  "pending",
+  "allocated",
+  "partial",
+  "exception",
+  "ignored",
+]);
+const MEMO_TYPES = list(["text", "id", "hash", "return"]);
+const EXPECTATION_STATUSES = list([
+  "open",
+  "partially_paid",
+  "settled",
+  "cancelled",
+]);
+const EXCEPTION_STATUSES = list(["open", "resolved", "dismissed"]);
 const LINE_ROLES = list([
-  'cash',
-  'issued',
-  'receivable',
-  'payable',
-  'unapplied',
-  'customer_credit',
-  'unexplained',
-  'network_fees',
-  'uncategorized_income',
-  'uncategorized_expense',
-  'conversion',
-])
-const ENTRY_KINDS = list(['initial', 'reclass', 'correction'])
-const MANUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual'])
+  "cash",
+  "issued",
+  "receivable",
+  "payable",
+  "unapplied",
+  "customer_credit",
+  "unexplained",
+  "network_fees",
+  "uncategorized_income",
+  "uncategorized_expense",
+  "conversion",
+]);
+const ENTRY_KINDS = list(["initial", "reclass", "correction"]);
+const MANUAL_ENTRY_KINDS = list([
+  "initial",
+  "reclass",
+  "correction",
+  "conversion",
+  "manual",
+]);
 const CURRENT_LINE_ROLES = list([
-  'cash',
-  'issued',
-  'receivable',
-  'payable',
-  'unapplied',
-  'customer_credit',
-  'unexplained',
-  'network_fees',
-  'uncategorized_income',
-  'uncategorized_expense',
-  'conversion',
-  'refund_clearing',
-  'deposit_clearing',
-  'redemption_payable',
-  'clawback',
-  'due_to',
-  'due_from',
-  'in_transit',
-  'opening_balance',
-  'other',
-])
-const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+  "cash",
+  "issued",
+  "receivable",
+  "payable",
+  "unapplied",
+  "customer_credit",
+  "unexplained",
+  "network_fees",
+  "uncategorized_income",
+  "uncategorized_expense",
+  "conversion",
+  "refund_clearing",
+  "deposit_clearing",
+  "redemption_payable",
+  "clawback",
+  "due_to",
+  "due_from",
+  "in_transit",
+  "opening_balance",
+  "other",
+]);
+const CURRENT_ENTRY_KINDS = list([
+  "initial",
+  "reclass",
+  "correction",
+  "conversion",
+  "manual",
+  "opening",
+]);
+const ACCRUAL_ENTRY_KINDS = list([
+  "initial",
+  "reclass",
+  "correction",
+  "conversion",
+  "manual",
+  "opening",
+  "accrual",
+]);
 const EVENT_TYPES = list([
-  'movement.decided',
-  'expectation.partially_paid',
-  'expectation.settled',
-  'expectation.cancelled',
-  'expectation.amended',
-  'exception.opened',
-  'exception.resolved',
-  'exception.dismissed',
-  'expectation.created',
-  'movement.recorded',
-  'journal.posted',
-])
+  "movement.decided",
+  "expectation.partially_paid",
+  "expectation.settled",
+  "expectation.cancelled",
+  "expectation.amended",
+  "exception.opened",
+  "exception.resolved",
+  "exception.dismissed",
+  "expectation.created",
+  "movement.recorded",
+  "journal.posted",
+]);
 const EXCEPTION_CODES = list([
-  'UNMATCHED_NO_CANDIDATE',
-  'AMBIGUOUS_MATCH',
-  'WRONG_ASSET',
-  'OVERPAYMENT',
-  'DUPLICATE_PAYMENT',
-  'PARTIAL_UNRESOLVED',
-  'LATE_BEYOND_WINDOW',
-  'EXPECTATION_EXPIRED',
-  'MEMO_MISSING',
-  'MEMO_MALFORMED',
-  'MEMO_TRUNCATED',
-  'UNEXPECTED_CREDIT',
-  'UNEXPECTED_DEBIT',
-  'REFUND_UNLINKED',
-  'BALANCE_ATTESTATION_FAILED',
-  'SOURCE_GAP_DETECTED',
-  'ENRICHMENT_MISSING',
-])
+  "UNMATCHED_NO_CANDIDATE",
+  "AMBIGUOUS_MATCH",
+  "WRONG_ASSET",
+  "OVERPAYMENT",
+  "DUPLICATE_PAYMENT",
+  "PARTIAL_UNRESOLVED",
+  "LATE_BEYOND_WINDOW",
+  "EXPECTATION_EXPIRED",
+  "MEMO_MISSING",
+  "MEMO_MALFORMED",
+  "MEMO_TRUNCATED",
+  "UNEXPECTED_CREDIT",
+  "UNEXPECTED_DEBIT",
+  "REFUND_UNLINKED",
+  "BALANCE_ATTESTATION_FAILED",
+  "SOURCE_GAP_DETECTED",
+  "ENRICHMENT_MISSING",
+]);
 
-const ENGINE = ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin ROW_FORMAT=DYNAMIC'
-const T = 'VARCHAR(191)'
-const TIME = 'DATETIME(6)'
-const MONEY = 'DECIMAL(40, 0)'
+const ENGINE =
+  " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin ROW_FORMAT=DYNAMIC";
+const T = "VARCHAR(191)";
+const TIME = "DATETIME(6)";
+const MONEY = "DECIMAL(40, 0)";
 
-const appendOnly = (s: string, table: string, message: string, guard = ''): string[] => {
-  const condition = guard === '' ? '' : `  IF ${guard} THEN\n    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${message}';\n  END IF;`
-  const body = condition === '' ? `  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${message}';` : condition
+const appendOnly = (
+  s: string,
+  table: string,
+  message: string,
+  guard = "",
+): string[] => {
+  const condition =
+    guard === ""
+      ? ""
+      : `  IF ${guard} THEN\n    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${message}';\n  END IF;`;
+  const body =
+    condition === ""
+      ? `  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${message}';`
+      : condition;
   return [
     `CREATE TRIGGER ${table}_append_only_u BEFORE UPDATE ON ${s}.${table}
        FOR EACH ROW BEGIN
@@ -103,8 +151,8 @@ const appendOnly = (s: string, table: string, message: string, guard = ''): stri
        FOR EACH ROW BEGIN
      ${body}
        END`,
-  ]
-}
+  ];
+};
 
 export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
   (s) => [
@@ -253,8 +301,8 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        PRIMARY KEY (entry_id, line_no)
      )${ENGINE}`,
     `CREATE INDEX journal_lines_account ON ${s}.journal_lines (tenant_id, account, asset)`,
-    ...appendOnly(s, 'journal_entries', 'the journal is append-only'),
-    ...appendOnly(s, 'journal_lines', 'the journal is append-only'),
+    ...appendOnly(s, "journal_entries", "the journal is append-only"),
+    ...appendOnly(s, "journal_lines", "the journal is append-only"),
   ],
 
   (s) => [
@@ -268,7 +316,7 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        created_at ${TIME} NOT NULL
      )${ENGINE}`,
     `CREATE INDEX events_tenant ON ${s}.events (tenant_id, seq)`,
-    ...appendOnly(s, 'events', 'the event log is append-only'),
+    ...appendOnly(s, "events", "the event log is append-only"),
   ],
 
   (s) => [
@@ -286,7 +334,11 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        )
      )${ENGINE}`,
     `CREATE INDEX journal_period_actions_tenant ON ${s}.journal_period_actions (tenant_id, seq)`,
-    ...appendOnly(s, 'journal_period_actions', 'journal period actions are append-only'),
+    ...appendOnly(
+      s,
+      "journal_period_actions",
+      "journal period actions are append-only",
+    ),
   ],
 
   (s) => [
@@ -563,11 +615,11 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        last_error_at   ${TIME},
         PRIMARY KEY (tenant_id, network, source, account)
       )${ENGINE}`,
-   ],
+  ],
 
-   (s) => [
-     `ALTER TABLE ${s}.allocations ADD COLUMN decision LONGTEXT`,
-     `CREATE TABLE IF NOT EXISTS ${s}.decisions (
+  (s) => [
+    `ALTER TABLE ${s}.allocations ADD COLUMN decision LONGTEXT`,
+    `CREATE TABLE IF NOT EXISTS ${s}.decisions (
         seq         BIGINT NOT NULL AUTO_INCREMENT UNIQUE KEY,
         tenant_id   ${T} NOT NULL,
         movement_id ${T} NOT NULL REFERENCES ${s}.movements (id),
@@ -575,8 +627,8 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
         snapshot    LONGTEXT NOT NULL,
         CONSTRAINT decisions_unique UNIQUE (tenant_id, movement_id)
       )${ENGINE}`,
-     `CREATE INDEX decisions_range ON ${s}.decisions (tenant_id, decided_at, seq)`,
-     `CREATE TABLE IF NOT EXISTS ${s}.schedules (
+    `CREATE INDEX decisions_range ON ${s}.decisions (tenant_id, decided_at, seq)`,
+    `CREATE TABLE IF NOT EXISTS ${s}.schedules (
         id                ${T} PRIMARY KEY,
         tenant_id         ${T} NOT NULL,
         reference_pattern ${T} NOT NULL,
@@ -596,8 +648,8 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
         created_at        ${TIME} NOT NULL,
         updated_at        ${TIME} NOT NULL
       )${ENGINE}`,
-     `CREATE INDEX schedules_tenant ON ${s}.schedules (tenant_id, ended_at, start_at)`,
-   ],
+    `CREATE INDEX schedules_tenant ON ${s}.schedules (tenant_id, ended_at, start_at)`,
+  ],
 
   (s) => [
     `CREATE INDEX movements_tx_hash ON ${s}.movements (tenant_id, tx_hash)`,
@@ -610,7 +662,7 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
   (s) => [
     `ALTER TABLE ${s}.events DROP CHECK events_type_check`,
     `ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}))`,
-  ],  // Numbered export batches. Each mark from `exports` becomes batch 0.
+  ], // Numbered export batches. Each mark from `exports` becomes batch 0.
   (s) => [
     `CREATE TABLE IF NOT EXISTS ${s}.export_batches (
        tenant_id   ${T} NOT NULL,
@@ -629,5 +681,37 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
     `INSERT IGNORE INTO ${s}.export_batches (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
        SELECT tenant_id, destination, 0, '', 1, last_seq, NULL, 0, '{}', '', last_exported_at FROM ${s}.exports`,
   ],
-
-]
+  (s) => [
+    `ALTER TABLE ${s}.journal_entries
+       ADD COLUMN expectation_id ${T} REFERENCES ${s}.expectations (id) AFTER movement_id,
+       DROP CHECK journal_entries_posting_pair_check,
+       ADD CONSTRAINT journal_entries_posting_pair_check CHECK (
+         (movement_id IS NOT NULL AND expectation_id IS NULL AND posting_no IS NOT NULL) OR
+         (movement_id IS NULL AND expectation_id IS NOT NULL AND posting_no IS NOT NULL) OR
+         (movement_id IS NULL AND expectation_id IS NULL AND posting_no IS NULL)
+       ),
+       DROP CHECK journal_entries_kind_check,
+       ADD CONSTRAINT journal_entries_kind_check CHECK (kind IN (${ACCRUAL_ENTRY_KINDS})),
+       ADD CONSTRAINT journal_entries_expectation_posting_unique UNIQUE (tenant_id, expectation_id, posting_no)`,
+    `DROP TRIGGER ${s}.journal_entries_append_only_u`,
+    `DROP TRIGGER ${s}.journal_entries_append_only_d`,
+    `CREATE TEMPORARY TABLE legacy_accrual_entries AS
+       SELECT grouped.id, grouped.expectation_id,
+            ROW_NUMBER() OVER (PARTITION BY grouped.tenant_id, grouped.expectation_id ORDER BY grouped.seq) AS posting_no
+        FROM (
+          SELECT e.id, e.tenant_id, e.seq, MIN(l.expectation_id) AS expectation_id
+           FROM ${s}.journal_entries e
+           JOIN ${s}.journal_lines l ON l.entry_id = e.id
+          WHERE e.kind = 'manual'
+            AND e.description LIKE 'Accrual for expectation %'
+            AND l.expectation_id IS NOT NULL
+          GROUP BY e.id, e.tenant_id, e.seq
+        ) grouped`,
+    `UPDATE ${s}.journal_entries e
+       JOIN legacy_accrual_entries legacy ON legacy.id = e.id
+        SET e.expectation_id = legacy.expectation_id, e.posting_no = legacy.posting_no, e.kind = 'accrual'`,
+    `DROP TEMPORARY TABLE legacy_accrual_entries`,
+    ...appendOnly(s, "journal_entries", "the journal is append-only"),
+    `CREATE INDEX journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq)`,
+  ],
+];

@@ -8,10 +8,10 @@
  * date is an ISO 8601 string. Nothing is a float, and nothing is rounded.
  * Tenant ids are left out: whoever is asking already knows which tenant.
  */
-import type { RefundLink } from '../store/store.js'
-import type { Schedule } from './types.js'
-import type { AssetId } from '../money/index.js'
-import { moneyFromJson } from '../money/money.js'
+import type { RefundLink } from "../store/store.js";
+import type { Schedule } from "./types.js";
+import type { AssetId } from "../money/index.js";
+import { moneyFromJson } from "../money/money.js";
 import type {
   Allocation,
   DecisionSnapshot,
@@ -31,117 +31,120 @@ import type {
   Movement,
   MovementKind,
   Side,
-} from './types.js'
+} from "./types.js";
 
 export interface MemoJson {
-  readonly type: Memo['type']
+  readonly type: Memo["type"];
   /** Text as sent; an id as a decimal string; a hash as hex. */
-  readonly value: string
+  readonly value: string;
 }
 
 export interface MovementJson {
-  readonly id: string
-  readonly seq: number
-  readonly network: string
-  readonly source: string
-  readonly externalId: string
-  readonly revision: number
-  readonly account: string
-  readonly entityId: string | null
-  readonly direction: Direction
-  readonly kind: MovementKind
-  readonly amount: string
-  readonly asset: AssetId
-  readonly counterparty: string | null
-  readonly muxedId: string | null
-  readonly memo: MemoJson | null
-  readonly ledger: number
-  readonly txHash: string | null
-  readonly operationId: string | null
-  readonly occurredAt: string
-  readonly enrichment: Enrichment
-  readonly disposition: Disposition
-  readonly ignoredReason: string | null
-  readonly createdAt: string
+  readonly id: string;
+  readonly seq: number;
+  readonly network: string;
+  readonly source: string;
+  readonly externalId: string;
+  readonly revision: number;
+  readonly account: string;
+  readonly entityId: string | null;
+  readonly direction: Direction;
+  readonly kind: MovementKind;
+  readonly amount: string;
+  readonly asset: AssetId;
+  readonly counterparty: string | null;
+  readonly muxedId: string | null;
+  readonly memo: MemoJson | null;
+  readonly ledger: number;
+  readonly txHash: string | null;
+  readonly operationId: string | null;
+  readonly occurredAt: string;
+  readonly enrichment: Enrichment;
+  readonly disposition: Disposition;
+  readonly ignoredReason: string | null;
+  readonly createdAt: string;
 }
 
 export interface ExpectationJson {
-  readonly id: string
-  readonly seq: number
-  readonly reference: string
-  readonly account: string
-  readonly direction: Direction
-  readonly amount: string
-  readonly asset: AssetId
-  readonly muxedId: string | null
-  readonly memo: MemoJson | null
-  readonly payers: readonly string[]
-  readonly dueAt: string | null
-  readonly expiresAt: string | null
-  readonly status: ExpectationStatus
-  readonly cancelReason: string | null
-  readonly metadata: Readonly<Record<string, string>>
-  readonly createdAt: string
-  readonly updatedAt: string
+  readonly id: string;
+  readonly seq: number;
+  readonly reference: string;
+  readonly account: string;
+  readonly direction: Direction;
+  readonly amount: string;
+  readonly asset: AssetId;
+  readonly muxedId: string | null;
+  readonly memo: MemoJson | null;
+  readonly payers: readonly string[];
+  readonly dueAt: string | null;
+  readonly expiresAt: string | null;
+  readonly status: ExpectationStatus;
+  readonly cancelReason: string | null;
+  readonly metadata: Readonly<Record<string, string>>;
+  readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
 export interface AllocationJson {
-  readonly id: string
-  readonly movementId: string
-  readonly expectationId: string
-  readonly amount: string
-  readonly asset: AssetId
-  readonly strategy: string
-  readonly score: number | null
+  readonly id: string;
+  readonly movementId: string;
+  readonly expectationId: string;
+  readonly amount: string;
+  readonly asset: AssetId;
+  readonly strategy: string;
+  readonly score: number | null;
   /** Why the engine made this allocation; null for manual or migrated rows. */
-  readonly decision: DecisionSnapshot | null
-  readonly createdAt: string
+  readonly decision: DecisionSnapshot | null;
+  readonly createdAt: string;
 }
 
 export interface ExceptionJson {
-  readonly id: string
-  readonly seq: number
-  readonly code: ExceptionCode
-  readonly status: ExceptionStatus
-  readonly movementId: string | null
-  readonly expectationId: string | null
-  readonly account: string | null
-  readonly amount: string | null
-  readonly asset: AssetId | null
-  readonly detail: string
-  readonly evidence: Json
-  readonly openedAt: string
-  readonly resolvedAt: string | null
-  readonly resolutionNote: string | null
+  readonly id: string;
+  readonly seq: number;
+  readonly code: ExceptionCode;
+  readonly status: ExceptionStatus;
+  readonly movementId: string | null;
+  readonly expectationId: string | null;
+  readonly account: string | null;
+  readonly amount: string | null;
+  readonly asset: AssetId | null;
+  readonly detail: string;
+  readonly evidence: Json;
+  readonly openedAt: string;
+  readonly resolvedAt: string | null;
+  readonly resolutionNote: string | null;
 }
 
 export interface JournalLineJson {
-  readonly account: string
-  readonly entityId: string | null
-  readonly role: LineRole
-  readonly side: Side
-  readonly amount: string
-  readonly asset: AssetId
-  readonly expectationId: string | null
-  readonly exceptionId: string | null
+  readonly account: string;
+  readonly entityId: string | null;
+  readonly role: LineRole;
+  readonly side: Side;
+  readonly amount: string;
+  readonly asset: AssetId;
+  readonly expectationId: string | null;
+  readonly exceptionId: string | null;
 }
 
 export interface JournalEntryJson {
-  readonly id: string
-  readonly seq: number
-  readonly movementId: string | null
-  readonly postingNo: number | null
-  readonly kind: JournalEntryKind
-  readonly effectiveAt: string
-  readonly postedAt: string
-  readonly description: string
-  readonly lines: readonly JournalLineJson[]
+  readonly id: string;
+  readonly seq: number;
+  readonly movementId: string | null;
+  readonly expectationId: string | null;
+  readonly reversesEntryId: string | null;
+  readonly postingNo: number | null;
+  readonly kind: JournalEntryKind;
+  readonly effectiveAt: string;
+  readonly postedAt: string;
+  readonly description: string;
+  readonly lines: readonly JournalLineJson[];
 }
 
-const iso = (d: Date | null): string | null => (d === null ? null : d.toISOString())
+const iso = (d: Date | null): string | null =>
+  d === null ? null : d.toISOString();
 
 export function memoJson(memo: Memo | null): MemoJson | null {
-  return memo === null ? null : { type: memo.type, value: String(memo.value) }
+  return memo === null ? null : { type: memo.type, value: String(memo.value) };
 }
 
 export function movementJson(m: Movement): MovementJson {
@@ -169,7 +172,7 @@ export function movementJson(m: Movement): MovementJson {
     disposition: m.disposition,
     ignoredReason: m.ignoredReason,
     createdAt: m.createdAt.toISOString(),
-  }
+  };
 }
 
 export function expectationJson(e: Expectation): ExpectationJson {
@@ -191,7 +194,7 @@ export function expectationJson(e: Expectation): ExpectationJson {
     metadata: { ...e.metadata },
     createdAt: e.createdAt.toISOString(),
     updatedAt: e.updatedAt.toISOString(),
-  }
+  };
 }
 
 export function allocationJson(a: Allocation): AllocationJson {
@@ -205,7 +208,7 @@ export function allocationJson(a: Allocation): AllocationJson {
     score: a.score,
     decision: a.decision ?? null,
     createdAt: a.createdAt.toISOString(),
-  }
+  };
 }
 
 export function exceptionJson(x: ExceptionRecord): ExceptionJson {
@@ -224,7 +227,7 @@ export function exceptionJson(x: ExceptionRecord): ExceptionJson {
     openedAt: x.openedAt.toISOString(),
     resolvedAt: iso(x.resolvedAt),
     resolutionNote: x.resolutionNote,
-  }
+  };
 }
 
 export function journalEntryJson(j: JournalEntry): JournalEntryJson {
@@ -232,6 +235,8 @@ export function journalEntryJson(j: JournalEntry): JournalEntryJson {
     id: j.id,
     seq: j.seq,
     movementId: j.movementId,
+    expectationId: j.expectationId,
+    reversesEntryId: j.reversesEntryId,
     postingNo: j.postingNo,
     kind: j.kind,
     effectiveAt: j.effectiveAt.toISOString(),
@@ -247,24 +252,24 @@ export function journalEntryJson(j: JournalEntry): JournalEntryJson {
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
     })),
-  }
+  };
 }
 
 export interface ScheduleJson {
-  id: string
-  referencePattern: string
-  account: string
-  direction: Schedule['direction']
-  amount: string
-  asset: string
-  memo: MemoJson | null
-  payers: readonly string[]
-  cadence: Schedule['cadence']
-  startAt: string
-  endAt: string | null
-  endedAt: string | null
-  createdAt: string
-  updatedAt: string
+  id: string;
+  referencePattern: string;
+  account: string;
+  direction: Schedule["direction"];
+  amount: string;
+  asset: string;
+  memo: MemoJson | null;
+  payers: readonly string[];
+  cadence: Schedule["cadence"];
+  startAt: string;
+  endAt: string | null;
+  endedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export function scheduleJson(s: Schedule): ScheduleJson {
@@ -283,27 +288,28 @@ export function scheduleJson(s: Schedule): ScheduleJson {
     endedAt: iso(s.endedAt),
     createdAt: s.createdAt.toISOString(),
     updatedAt: s.updatedAt.toISOString(),
-  }
+  };
 }
 
 // ---- Parse-back: JSON wire format to domain records -----------------------
 
 /** A memo's id value is a decimal string on the wire, a bigint in the domain. */
 export function memoFromJson(j: MemoJson | null): Memo | null {
-  if (j === null) return null
+  if (j === null) return null;
   switch (j.type) {
-    case 'text':
-      return { type: 'text', value: j.value }
-    case 'id':
-      return { type: 'id', value: BigInt(j.value) }
-    case 'hash':
-      return { type: 'hash', value: j.value }
-    case 'return':
-      return { type: 'return', value: j.value }
+    case "text":
+      return { type: "text", value: j.value };
+    case "id":
+      return { type: "id", value: BigInt(j.value) };
+    case "hash":
+      return { type: "hash", value: j.value };
+    case "return":
+      return { type: "return", value: j.value };
   }
 }
 
-const dateOrNull = (value: string | null): Date | null => (value === null ? null : new Date(value))
+const dateOrNull = (value: string | null): Date | null =>
+  value === null ? null : new Date(value);
 
 /**
  * The inverse of the `*Json` functions above. Amounts come back as exact
@@ -311,7 +317,7 @@ const dateOrNull = (value: string | null): Date | null => (value === null ? null
  * from the wire by design; a caller that knows its tenant may pass it as the
  * optional second argument.
  */
-export function movementFromJson(j: MovementJson, tenantId = ''): Movement {
+export function movementFromJson(j: MovementJson, tenantId = ""): Movement {
   return {
     id: j.id,
     tenantId,
@@ -336,10 +342,13 @@ export function movementFromJson(j: MovementJson, tenantId = ''): Movement {
     disposition: j.disposition,
     ignoredReason: j.ignoredReason,
     createdAt: new Date(j.createdAt),
-  }
+  };
 }
 
-export function expectationFromJson(j: ExpectationJson, tenantId = ''): Expectation {
+export function expectationFromJson(
+  j: ExpectationJson,
+  tenantId = "",
+): Expectation {
   return {
     id: j.id,
     tenantId,
@@ -359,10 +368,13 @@ export function expectationFromJson(j: ExpectationJson, tenantId = ''): Expectat
     fingerprintSuffix: null,
     createdAt: new Date(j.createdAt),
     updatedAt: new Date(j.updatedAt),
-  }
+  };
 }
 
-export function allocationFromJson(j: AllocationJson, tenantId = ''): Allocation {
+export function allocationFromJson(
+  j: AllocationJson,
+  tenantId = "",
+): Allocation {
   return {
     id: j.id,
     tenantId,
@@ -373,10 +385,13 @@ export function allocationFromJson(j: AllocationJson, tenantId = ''): Allocation
     score: j.score,
     decision: j.decision ?? null,
     createdAt: new Date(j.createdAt),
-  }
+  };
 }
 
-export function exceptionFromJson(j: ExceptionJson, tenantId = ''): ExceptionRecord {
+export function exceptionFromJson(
+  j: ExceptionJson,
+  tenantId = "",
+): ExceptionRecord {
   return {
     id: j.id,
     tenantId,
@@ -386,21 +401,29 @@ export function exceptionFromJson(j: ExceptionJson, tenantId = ''): ExceptionRec
     movementId: j.movementId,
     expectationId: j.expectationId,
     account: j.account,
-    amount: j.amount === null || j.asset === null ? null : moneyFromJson(j.amount, j.asset),
+    amount:
+      j.amount === null || j.asset === null
+        ? null
+        : moneyFromJson(j.amount, j.asset),
     detail: j.detail,
     evidence: j.evidence,
     openedAt: new Date(j.openedAt),
     resolvedAt: dateOrNull(j.resolvedAt),
     resolutionNote: j.resolutionNote,
-  }
+  };
 }
 
-export function journalEntryFromJson(j: JournalEntryJson, tenantId = ''): JournalEntry {
+export function journalEntryFromJson(
+  j: JournalEntryJson,
+  tenantId = "",
+): JournalEntry {
   return {
     id: j.id,
     tenantId,
     seq: j.seq,
     movementId: j.movementId,
+    expectationId: j.expectationId,
+    reversesEntryId: j.reversesEntryId,
     postingNo: j.postingNo,
     kind: j.kind,
     effectiveAt: new Date(j.effectiveAt),
@@ -415,10 +438,10 @@ export function journalEntryFromJson(j: JournalEntryJson, tenantId = ''): Journa
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
     })),
-  }
+  };
 }
 
-export function scheduleFromJson(j: ScheduleJson, tenantId = ''): Schedule {
+export function scheduleFromJson(j: ScheduleJson, tenantId = ""): Schedule {
   return {
     id: j.id,
     tenantId,
@@ -434,10 +457,17 @@ export function scheduleFromJson(j: ScheduleJson, tenantId = ''): Schedule {
     endedAt: dateOrNull(j.endedAt),
     createdAt: new Date(j.createdAt),
     updatedAt: new Date(j.updatedAt),
-  }
+  };
 }
 
 export function refundLinkJson(link: RefundLink) {
-  return {id:link.id,creditMovementId:link.creditMovementId,refundMovementId:link.refundMovementId,
-    asset:link.amount.asset,amount:link.amount.toString(),residualAmount:link.residualAmount.toString(),createdAt:link.createdAt.toISOString()}
+  return {
+    id: link.id,
+    creditMovementId: link.creditMovementId,
+    refundMovementId: link.refundMovementId,
+    asset: link.amount.asset,
+    amount: link.amount.toString(),
+    residualAmount: link.residualAmount.toString(),
+    createdAt: link.createdAt.toISOString(),
+  };
 }
