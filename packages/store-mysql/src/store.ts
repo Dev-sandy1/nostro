@@ -51,6 +51,7 @@ import type {
   NewException,
   NewExpectation,
   NewJournalEntry,
+  NewJournalLine,
   NewMovement,
   NewDeliveryAttempt,
   NewOutboxEvent,
@@ -385,6 +386,7 @@ class MysqlReader implements StoreReader {
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `movement_id = ${p}`, q.movementId)
       .add((p) => `expectation_id = ${p}`, q.expectationId)
+      .add((p) => `reverses_entry_id = ${p}`, q.reversesEntryId)
       .in((p) => `movement_id IN (${p})`, q.movementIds)
       .in((p) => `expectation_id IN (${p})`, q.expectationIds);
     return (
@@ -2046,6 +2048,16 @@ class MysqlTx extends MysqlReader implements StoreTx {
     return allocation;
   }
 
+  private async dimensionsFor(
+    tenantId: string,
+    line: NewJournalLine,
+  ): Promise<Record<string, string> | null> {
+    if (line.dimensions != null) return { ...line.dimensions };
+    if (line.expectationId == null) return null;
+    const expectation = await this.getExpectation(tenantId, line.expectationId);
+    return expectation === null ? null : { ...expectation.metadata };
+  }
+
   async postJournalEntry(n: NewJournalEntry): Promise<JournalEntry> {
     assertValidNewJournalEntry(n);
     const period = await this.lockJournalPeriod(n.tenantId);
@@ -2053,6 +2065,31 @@ class MysqlTx extends MysqlReader implements StoreTx {
       n.movementId == null
         ? null
         : await this.lockMovement(n.tenantId, n.movementId);
+    if (n.reversesEntryId != null) {
+      const [target] = await this.listJournalEntries({
+        tenantId: n.tenantId,
+        entryId: n.reversesEntryId,
+      });
+      if (target === undefined)
+        throw new NotFoundError("journal entry", n.reversesEntryId);
+      if (target.kind !== "manual" || target.reversesEntryId !== null)
+        throw new ValidationError(
+          "reversesEntryId",
+          "only unreversed manual entries can be reversed",
+        );
+      if (
+        (
+          await this.listJournalEntries({
+            tenantId: n.tenantId,
+            reversesEntryId: n.reversesEntryId,
+          })
+        ).length > 0
+      )
+        throw new ConstraintError(
+          "journal_already_reversed",
+          `journal entry ${target.id} has already been reversed`,
+        );
+    }
     const existing =
       movement !== null
         ? await this.listJournalEntries({
@@ -2105,8 +2142,8 @@ class MysqlTx extends MysqlReader implements StoreTx {
     const entryId = this.ids();
     await this.run(
       `INSERT INTO ${this.s}.journal_entries (
-         id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description, reverses_entry_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entryId,
         n.tenantId,
@@ -2117,9 +2154,10 @@ class MysqlTx extends MysqlReader implements StoreTx {
         entryToPost.effectiveAt,
         now,
         n.description,
+        n.reversesEntryId ?? null,
       ],
     );
-    const lineRows = n.lines.map((line, index) => [
+    const lineRows = await Promise.all(n.lines.map(async (line, index) => [
       entryId,
       n.tenantId,
       index + 1,
@@ -2132,11 +2170,12 @@ class MysqlTx extends MysqlReader implements StoreTx {
       line.amount.raw.toString(),
       line.expectationId ?? null,
       line.exceptionId ?? null,
-    ]);
+      JSON.stringify(await this.dimensionsFor(n.tenantId, line)),
+    ]));
     const linesInsert = valuesSql(lineRows);
     await this.run(
       `INSERT INTO ${this.s}.journal_lines (
-         entry_id, tenant_id, line_no, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id
+         entry_id, tenant_id, line_no, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions
         ) VALUES ${linesInsert.sql}`,
       linesInsert.params,
     );

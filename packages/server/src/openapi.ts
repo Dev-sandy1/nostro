@@ -3,7 +3,7 @@
  * server validates requests with. Served at `GET /v1/openapi.json`.
  */
 import { readFileSync } from 'node:fs'
-import { accountParams, batchResolveBody, components, createRoundBody, expectationBody, postJournalBody, query, ref, removeAccountQuery, replayBody, resolveBody } from './schemas.js'
+import { accountParams, batchResolveBody, components, createRoundBody, expectationBody, postJournalBody, query, reverseJournalBody, ref, removeAccountQuery, replayBody, resolveBody } from './schemas.js'
 import { ROUTE_SCOPES } from './scopes.js'
 
 /** This package's version, which is the API's. */
@@ -460,6 +460,21 @@ export function buildOpenApi() {
           },
         },
       },
+      '/v1/journal/{id}/reverse': {
+        post: {
+          operationId: 'reverseManualJournalEntry',
+          summary: 'Reverse a manual journal entry once',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', minLength: 1 } }],
+          requestBody: { required: true, content: { 'application/json': { schema: reverseJournalBody } } },
+          responses: {
+            '201': ok('JournalEntry', 'Reversal posted'),
+            '404': problem('No such entry in this tenant (`not_found`).'),
+            '409': problem('The entry has already been reversed (`journal_already_reversed`).'),
+            '422': problem('Only an unreversed manual entry can be reversed (`invalid_request`).'),
+            ...errors,
+          },
+        },
+      },
       '/v1/journal.csv': {
         get: {
           operationId: 'exportJournal',
@@ -478,6 +493,7 @@ export function buildOpenApi() {
           parameters: [
             { name: 'asOf', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Balance as of this instant; omit for all-time.' },
             { name: 'entityId', in: 'query', required: false, schema: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Only lines belonging to this entity.' },
+            { name: 'by', in: 'query', required: false, schema: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Split every account by this stored dimension.' },
           ],
           responses: { '200': ok('TrialBalanceReport'), ...errors },
         },

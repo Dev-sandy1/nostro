@@ -441,6 +441,18 @@ export function assertValidNewJournalEntry(e: NewJournalEntry): void {
   e.lines.forEach((line, i) => {
     text(`lines[${i}].account`, line.account);
     if (line.entityId != null) text(`lines[${i}].entityId`, line.entityId, 100);
+    if (line.dimensions != null) {
+      if (typeof line.dimensions !== "object" || Array.isArray(line.dimensions)) {
+        throw new ValidationError(
+          `lines[${i}].dimensions`,
+          "must be an object of string keys and values",
+        );
+      }
+      for (const [key, value] of Object.entries(line.dimensions)) {
+        text(`lines[${i}].dimensions.${key}`, key, 1024);
+        text(`lines[${i}].dimensions.${key}`, value, 1024);
+      }
+    }
     if (!LINE_ROLES.includes(line.role)) {
       throw new ValidationError(
         `lines[${i}].role`,

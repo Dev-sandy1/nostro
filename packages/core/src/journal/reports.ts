@@ -86,6 +86,8 @@ const linesFor = (entry: JournalEntry, entityId?: string) =>
 export interface TrialBalanceLine {
   /** Account code. */
   readonly account: string
+  /** Dimension value when trialBalance is called with `by` (issue #217). */
+  readonly dimension?: string | null
   /** Asset id (e.g. "native", "USDC:GA5Z…"). */
   readonly asset: string
   readonly decimals: number
@@ -117,21 +119,24 @@ export interface TrialBalanceOptions {
    * Omit for a balance that includes everything posted so far.
    */
   readonly asOf?: Date
+  /** Split each account by this stored dimension key (issue #217). */
+  readonly by?: string
 }
 
 export async function trialBalance(options: TrialBalanceOptions): Promise<TrialBalanceReport> {
-  const { store, tenantId, asOf, entityId } = options
+  const { store, tenantId, asOf, entityId, by } = options
 
   // key: `account\0asset/decimals`
-  interface Slot { totalDebits: bigint; totalCredits: bigint; account: string; asset: string; decimals: number }
+  interface Slot { totalDebits: bigint; totalCredits: bigint; account: string; asset: string; decimals: number; dimension: string | null }
   const slots = new Map<string, Slot>()
 
   for await (const entry of scanEntries(store, tenantId, asOf, entityId)) {
     for (const line of linesFor(entry, entityId)) {
-      const key = `${line.account}\0${line.amount.asset}/${line.amount.decimals}`
+      const dimension = by === undefined ? null : (line.dimensions?.[by] ?? null)
+      const key = `${line.account}\0${line.amount.asset}/${line.amount.decimals}\0${dimension ?? ''}`
       let slot = slots.get(key)
       if (slot === undefined) {
-        slot = { totalDebits: 0n, totalCredits: 0n, account: line.account, asset: line.amount.asset, decimals: line.amount.decimals }
+        slot = { totalDebits: 0n, totalCredits: 0n, account: line.account, asset: line.amount.asset, decimals: line.amount.decimals, dimension }
         slots.set(key, slot)
       }
       if (line.side === 'debit') slot.totalDebits += line.amount.raw
@@ -144,12 +149,12 @@ export async function trialBalance(options: TrialBalanceOptions): Promise<TrialB
 
   for (const slot of slots.values()) {
     const netBalance = slot.totalDebits - slot.totalCredits
-    lines.push({ account: slot.account, asset: slot.asset, decimals: slot.decimals, totalDebits: slot.totalDebits, totalCredits: slot.totalCredits, netBalance })
+    lines.push({ account: slot.account, ...(by === undefined ? {} : { dimension: slot.dimension }), asset: slot.asset, decimals: slot.decimals, totalDebits: slot.totalDebits, totalCredits: slot.totalCredits, netBalance })
     const assetKey = slot.asset
     assetNetMap.set(assetKey, (assetNetMap.get(assetKey) ?? 0n) + netBalance)
   }
 
-  lines.sort((a, b) => a.account.localeCompare(b.account) || a.asset.localeCompare(b.asset))
+  lines.sort((a, b) => a.account.localeCompare(b.account) || a.asset.localeCompare(b.asset) || ((a.dimension ?? '').localeCompare(b.dimension ?? '')))
 
   const assetTotals = [...assetNetMap.entries()]
     .map(([asset, net]) => ({ asset, net }))

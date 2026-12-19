@@ -2,9 +2,11 @@
  * `nostro journal <subcommand> [options]`
  *
  * Supported subcommands:
- *   post   Post a manual journal entry that cannot touch cash (issue #61)
+ *   post     Post a manual journal entry that cannot touch cash (issue #61)
+ *   reverse  Reverse a manual entry exactly once (issue #216)
+ *   show     Print the lines of an entry and any link to its reversal
  */
-import { LINE_ROLES, Money, NATIVE, parseAsset, postManualEntry } from '@nostro-labs/nostro'
+import { LINE_ROLES, Money, NATIVE, parseAsset, postManualEntry, reverseManualEntry } from '@nostro-labs/nostro'
 import type { NewJournalLine, Side, LineRole } from '@nostro-labs/nostro'
 import { COMMON, UsageError, date, flag, positionals, string, strings, tenant } from '../args.js'
 import type { Command } from '../command.js'
@@ -29,23 +31,50 @@ function parseLine(spec: string): NewJournalLine {
   return { account, role, side, amount }
 }
 
+function entryJson(entry: any) {
+  return {
+    id: entry.id,
+    seq: entry.seq,
+    tenantId: entry.tenantId,
+    movementId: entry.movementId,
+    postingNo: entry.postingNo,
+    reversesEntryId: entry.reversesEntryId,
+    kind: entry.kind,
+    effectiveAt: entry.effectiveAt.toISOString(),
+    postedAt: entry.postedAt.toISOString(),
+    description: entry.description,
+    lines: entry.lines.map((l: any) => ({
+      account: l.account,
+      entityId: l.entityId,
+      role: l.role,
+      side: l.side,
+      amount: l.amount.toString(),
+      asset: l.amount.asset,
+      dimensions: l.dimensions ?? null,
+    })),
+  }
+}
+
 export const journalCommand: Command = {
   name: 'journal',
-  summary: 'Post manual journal entries',
-  usage: '<post> [options]',
-  help: `Post manual entries to the double-entry journal.
+  summary: 'Post, reverse and show manual journal entries',
+  usage: '<post|reverse|show> [options]',
+  help: `Manual entries append to the double-entry journal.
 
 Subcommands:
-  post   Post a manual journal entry that cannot touch cash.
+  post              Post a manual journal entry.
+  reverse <id>      Reverse a manual entry once; --reason is required.
+  show <id>         Print an entry's lines and any link to its reversal.
 
 Options:
-  --description <text>   Summary of the manual entry (required)
-  --reason <why>         Why this entry is posted (required)
+  --description <text>   Summary of the manual entry (post, required)
+  --reason <why>         Why this entry is posted or reversed (required)
   --note <text>          Additional audit note
   --posted-by <name>     Author or operator posting this entry
   --effective-at <date>  Effective accounting date (default: now)
+  --entity <id>          Apply this entity to all lines of a manual entry
   --line <spec>          account:role:side:amount[:asset] (repeat for each line)
-  --lines-json <json>    Lines as a JSON array
+  --lines-json <json>    Lines as a JSON array; each line may carry entityId
 ${COMMON_HELP}`,
   options: {
     ...COMMON,
@@ -53,33 +82,73 @@ ${COMMON_HELP}`,
     reason: { type: 'string' },
     note: { type: 'string' },
     'posted-by': { type: 'string' },
-    movement: { type: 'string' },
     'effective-at': { type: 'string' },
+    entity: { type: 'string' },
     line: { type: 'string', multiple: true },
     'lines-json': { type: 'string' },
   },
   async run(args, io) {
-    const [sub] = positionals(args, 1)
+    const [sub, id] = positionals(args, 2)
     const tenantId = tenant(args, io)
     const isJson = flag(args, 'json')
+    const reason = string(args, 'reason') ?? string(args, 'note')
+
+    if (sub === 'reverse') {
+      if (id === undefined || id.trim() === '') throw new UsageError('journal reverse requires an entry id.')
+      if (reason === undefined || reason.trim() === '') throw new UsageError('journal reverse requires --reason <text>.')
+      const note = string(args, 'note')
+      const postedBy = string(args, 'posted-by')
+      const effectiveAt = date(args, 'effective-at')
+      return withStore(args, io, async (store) => {
+        const entry = await reverseManualEntry({
+          store,
+          tenantId,
+          entryId: id,
+          reason,
+          ...(note !== undefined ? { note } : {}),
+          ...(postedBy !== undefined ? { postedBy } : {}),
+          ...(effectiveAt !== undefined ? { effectiveAt } : {}),
+        })
+        if (isJson) await write(io.stdout, json(entryJson(entry)))
+        else await write(io.stdout, `Reversed ${id} with ${entry.id}.\n`)
+        return 0
+      })
+    }
+
+    if (sub === 'show') {
+      if (id === undefined || id.trim() === '') throw new UsageError('journal show requires an entry id.')
+      return withStore(args, io, async (store) => {
+        const [entry] = await store.listJournalEntries({ tenantId, entryId: id })
+        if (entry === undefined) throw new UsageError(`Unknown journal entry ${id}.`)
+        const reversal = (await store.listJournalEntries({ tenantId, reversesEntryId: id }))[0] ?? null
+        if (isJson) {
+          await write(io.stdout, json({ ...entryJson(entry), reversal: reversal === null ? null : entryJson(reversal) }))
+        } else {
+          await write(io.stdout, `Entry ${entry.id} (${entry.kind}, seq ${entry.seq})\n`)
+          for (const [i, line] of entry.lines.entries()) {
+            await write(io.stdout, `  ${i + 1}. ${line.side} ${line.amount.toString()} ${line.account}${line.entityId ? ` [${line.entityId}]` : ''}\n`)
+          }
+          if (reversal !== null) await write(io.stdout, `Reversed by ${reversal.id}.\n`)
+        }
+        return 0
+      })
+    }
 
     if (sub !== 'post') {
-      throw new UsageError(`Unknown journal subcommand ${JSON.stringify(sub)}. Use "post".`)
+      throw new UsageError(`Unknown journal subcommand ${JSON.stringify(sub)}. Use post, reverse or show.`)
     }
 
     const description = string(args, 'description')
     if (description === undefined || description.trim() === '') {
       throw new UsageError('journal post requires --description <text>.')
     }
-
-    const reason = string(args, 'reason') ?? string(args, 'note')
     if (reason === undefined || reason.trim() === '') {
       throw new UsageError('journal post requires --reason <why>.')
     }
 
     const note = string(args, 'note')
     const postedBy = string(args, 'posted-by')
-    const movementId = string(args, 'movement')
+    const entityId = string(args, 'entity')
     const effectiveAt = date(args, 'effective-at')
 
     const lines: NewJournalLine[] = []
@@ -95,6 +164,7 @@ ${COMMON_HELP}`,
             role: item.role,
             side: item.side,
             amount: Money.parse(String(item.amount), asset),
+            entityId: item.entityId ?? null,
             expectationId: item.expectationId ?? null,
             exceptionId: item.exceptionId ?? null,
           })
@@ -121,36 +191,12 @@ ${COMMON_HELP}`,
         reason,
         ...(note !== undefined ? { note } : {}),
         ...(postedBy !== undefined ? { postedBy } : {}),
-        ...(movementId !== undefined ? { movementId } : {}),
+        ...(entityId !== undefined ? { entityId } : {}),
         ...(effectiveAt !== undefined ? { effectiveAt } : {}),
         lines,
       })
-
-      if (isJson) {
-        await write(
-          io.stdout,
-          json({
-            id: entry.id,
-            seq: entry.seq,
-            tenantId: entry.tenantId,
-            movementId: entry.movementId,
-            postingNo: entry.postingNo,
-            kind: entry.kind,
-            effectiveAt: entry.effectiveAt.toISOString(),
-            postedAt: entry.postedAt.toISOString(),
-            description: entry.description,
-            lines: entry.lines.map((l) => ({
-              account: l.account,
-              role: l.role,
-              side: l.side,
-              amount: l.amount.toString(),
-              asset: l.amount.asset,
-            })),
-          }),
-        )
-      } else {
-        await write(io.stdout, `Posted manual entry ${entry.id} (seq ${entry.seq}).\n`)
-      }
+      if (isJson) await write(io.stdout, json(entryJson(entry)))
+      else await write(io.stdout, `Posted manual entry ${entry.id} (seq ${entry.seq}).\n`)
       return 0
     })
   },

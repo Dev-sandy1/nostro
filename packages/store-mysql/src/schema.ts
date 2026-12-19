@@ -714,4 +714,10 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
     ...appendOnly(s, "journal_entries", "the journal is append-only"),
     `CREATE INDEX journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq)`,
   ],
+  // Reversal links and frozen dimension snapshots (issues #216, #217).
+  (s) => [
+    `ALTER TABLE ${s}.journal_entries ADD COLUMN reverses_entry_id ${T} NULL REFERENCES ${s}.journal_entries (id)`,
+    `ALTER TABLE ${s}.journal_entries ADD CONSTRAINT journal_entries_reversal UNIQUE (tenant_id, reverses_entry_id)`,
+    `ALTER TABLE ${s}.journal_lines ADD COLUMN dimensions JSON NULL`,
+  ],
 ];

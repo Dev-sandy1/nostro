@@ -41,6 +41,7 @@ import type {
   OpenApiDocument,
   PagingParams,
   PostJournalEntryBody,
+  ReverseJournalEntryBody,
   Query,
   ReplayDecisionsParams,
   ReplayWebhookBody,
@@ -118,6 +119,7 @@ export interface NostroClient {
   replayWebhook(consumer: string, body: ReplayWebhookBody): Promise<Rewind>
   listJournalEntries(params?: ListJournalEntriesParams): PageIterable<JournalEntryJson>
   postManualJournalEntry(body: PostJournalEntryBody): Promise<JournalEntryJson>
+  reverseManualJournalEntry(id: string, body: ReverseJournalEntryBody): Promise<JournalEntryJson>
   exportJournal(params?: JournalCsvParams): Promise<string>
   trialBalance(params?: TrialBalanceParams): Promise<TrialBalanceReport>
   accountLedger(params: AccountLedgerParams): Promise<AccountLedgerReport>
@@ -351,6 +353,10 @@ class Client implements NostroClient {
 
   postManualJournalEntry(body: PostJournalEntryBody): Promise<JournalEntryJson> {
     return this.request({ method: 'POST', path: '/v1/journal', body })
+  }
+
+  reverseManualJournalEntry(id: string, body: ReverseJournalEntryBody): Promise<JournalEntryJson> {
+    return this.request({ method: 'POST', path: `/v1/journal/${encodeURIComponent(id)}/reverse`, body })
   }
 
   exportJournal(params: JournalCsvParams = {}): Promise<string> {

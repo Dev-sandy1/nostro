@@ -1766,17 +1766,23 @@ class MemoryTx extends MemoryReader implements StoreTx {
       postedAt: now,
       description: n.description,
       lines: Object.freeze(
-        n.lines.map((l) =>
-          Object.freeze({
+        n.lines.map((l) => {
+          const dimensions =
+            l.dimensions ??
+            (l.expectationId == null
+              ? null
+              : { ...this.expectation(n.tenantId, l.expectationId).metadata });
+          return Object.freeze({
             account: l.account,
             entityId: l.entityId ?? movement?.entityId ?? null,
+            dimensions: dimensions === null ? null : Object.freeze({ ...dimensions }),
             role: l.role,
             side: l.side,
             amount: l.amount,
             expectationId: l.expectationId ?? null,
             exceptionId: l.exceptionId ?? null,
-          }),
-        ),
+          });
+        }),
       ),
     });
     this.draft.journal.set(entry.id, entry);

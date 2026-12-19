@@ -1000,4 +1000,10 @@ PRIMARY KEY (tenant_id, destination)
       ${journalChecks("NEW.entry_id")}
     END;
   `,
+  // Reversal links and frozen dimension snapshots (issues #216, #217).
+  `
+    ALTER TABLE journal_entries ADD COLUMN reverses_entry_id TEXT REFERENCES journal_entries (id);
+    CREATE UNIQUE INDEX journal_entries_reversal ON journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
+    ALTER TABLE journal_lines ADD COLUMN dimensions TEXT;
+  `,
 ];

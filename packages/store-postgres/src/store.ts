@@ -68,6 +68,7 @@ import type {
   NewException,
   NewExpectation,
   NewJournalEntry,
+  NewJournalLine,
   NewMovement,
   NewDeliveryAttempt,
   NewOutboxEvent,
@@ -482,6 +483,7 @@ class PgReader implements StoreReader {
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `movement_id = ${p}`, q.movementId)
       .add((p) => `expectation_id = ${p}`, q.expectationId)
+      .add((p) => `reverses_entry_id = ${p}`, q.reversesEntryId)
       .add(
         (p) => `movement_id = ANY(${p}::text[])`,
         q.movementIds === undefined ? undefined : [...q.movementIds],
@@ -2114,6 +2116,16 @@ class PgTx extends PgReader implements StoreTx {
     return toDecisionRecord(row!);
   }
 
+  private async dimensionsFor(
+    tenantId: string,
+    line: NewJournalLine,
+  ): Promise<Record<string, string> | null> {
+    if (line.dimensions != null) return { ...line.dimensions };
+    if (line.expectationId == null) return null;
+    const expectation = await this.getExpectation(tenantId, line.expectationId);
+    return expectation === null ? null : { ...expectation.metadata };
+  }
+
   async postJournalEntry(n: NewJournalEntry): Promise<JournalEntry> {
     assertValidNewJournalEntry(n);
     const period = await this.lockJournalPeriod(n.tenantId);
@@ -2123,6 +2135,31 @@ class PgTx extends PgReader implements StoreTx {
       n.movementId == null
         ? null
         : await this.lockMovement(n.tenantId, n.movementId);
+    if (n.reversesEntryId != null) {
+      const [target] = await this.listJournalEntries({
+        tenantId: n.tenantId,
+        entryId: n.reversesEntryId,
+      });
+      if (target === undefined)
+        throw new NotFoundError("journal entry", n.reversesEntryId);
+      if (target.kind !== "manual" || target.reversesEntryId !== null)
+        throw new ValidationError(
+          "reversesEntryId",
+          "only unreversed manual entries can be reversed",
+        );
+      if (
+        (
+          await this.listJournalEntries({
+            tenantId: n.tenantId,
+            reversesEntryId: n.reversesEntryId,
+          })
+        ).length > 0
+      )
+        throw new ConstraintError(
+          "journal_already_reversed",
+          `journal entry ${target.id} has already been reversed`,
+        );
+    }
     const existing =
       movement !== null
         ? await this.listJournalEntries({
@@ -2174,8 +2211,8 @@ class PgTx extends PgReader implements StoreTx {
     }
     const [entry] = await this.run<JournalEntryRow>(
       `INSERT INTO ${this.s}.journal_entries (
-         id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+         id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description, reverses_entry_id
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
       [
         this.ids(),
         n.tenantId,
@@ -2186,9 +2223,10 @@ class PgTx extends PgReader implements StoreTx {
         entryToPost.effectiveAt,
         now,
         n.description,
+        n.reversesEntryId ?? null,
       ],
     );
-    const lineRows = n.lines.map((line, index) => ({
+    const lineRows = await Promise.all(n.lines.map(async (line, index) => ({
       line_no: index + 1,
       account: line.account,
       entity_id: line.entityId ?? movement?.entityId ?? null,
@@ -2199,16 +2237,17 @@ class PgTx extends PgReader implements StoreTx {
       amount: line.amount.raw.toString(),
       expectation_id: line.expectationId ?? null,
       exception_id: line.exceptionId ?? null,
-    }));
+      dimensions: await this.dimensionsFor(n.tenantId, line),
+    })));
     const lines = await this.run<JournalLineRow>(
       `INSERT INTO ${this.s}.journal_lines (
-         entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id
+         entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions
        )
        SELECT $1, x.line_no, $2, x.account, x.entity_id, x.role, x.side, x.asset, x.decimals,
-              x.amount, x.expectation_id, x.exception_id
+              x.amount, x.expectation_id, x.exception_id, x.dimensions
          FROM jsonb_to_recordset($3::jsonb) AS x(
            line_no integer, account text, entity_id text, role text, side text, asset text, decimals integer,
-           amount numeric, expectation_id text, exception_id text
+           amount numeric, expectation_id text, exception_id text, dimensions jsonb
          )
         ORDER BY x.line_no
        RETURNING *`,

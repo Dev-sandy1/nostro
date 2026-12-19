@@ -104,7 +104,16 @@ export const query = {
   journalCsv: {
     type: 'object',
     additionalProperties: false,
-    properties: { ...range, entityId: { type: 'string', minLength: 1, maxLength: 100 } },
+    properties: {
+      ...range,
+      entityId: { type: 'string', minLength: 1, maxLength: 100 },
+      dimension: {
+        anyOf: [
+          { type: 'string', minLength: 1, maxLength: 100 },
+          { type: 'array', items: { type: 'string', minLength: 1, maxLength: 100 } },
+        ],
+      },
+    },
   },
   decisionReplay: {
     type: 'object',
@@ -302,6 +311,19 @@ export const manualJournalLine = {
     side: { enum: ['debit', 'credit'] },
     amount: { type: 'string', pattern: AMOUNT, description: 'A decimal string, never a JSON number; never rounded.' },
     asset: { type: 'string', minLength: 1, description: '`native` (the default) or `CODE:ISSUER`.' },
+    entityId: { type: 'string', minLength: 1, maxLength: 100, description: 'The entity this line belongs to.' },
+  },
+} as const
+
+export const reverseJournalBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['reason'],
+  properties: {
+    reason: { type: 'string', minLength: 1 },
+    note: { type: 'string' },
+    postedBy: { type: 'string' },
+    effectiveAt: { type: 'string', format: 'date-time' },
   },
 } as const
 
@@ -394,6 +416,7 @@ export const components = {
   AmendExpectationBody: amendExpectationBody,
   ReplayBody: replayBody,
   PostJournalBody: postJournalBody,
+  ReverseJournalBody: reverseJournalBody,
   Memo: record({ type: { enum: ['text', 'id', 'hash', 'return'] }, value: str }),
   Movement: record({
     id: str,

@@ -15,6 +15,17 @@ import { JournalRounder } from './round.js'
 export const journalCsvCell = csvCell
 export const journalCsvRow = csvRow
 
+/** Dimension columns must not shadow a fixed CSV column. */
+export function assertDimensionColumns(dimensions: readonly string[]): void {
+  const fixed = new Set<string>(JOURNAL_CSV_COLUMNS)
+  for (const name of dimensions) {
+    if (typeof name !== 'string' || name.trim() === '') throw new Error('Dimension names must be non-empty strings.')
+    if (fixed.has(name)) throw new Error(`Dimension ${JSON.stringify(name)} is already a CSV column.`)
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`Dimension ${JSON.stringify(name)} is not a valid column name.`)
+  }
+  if (new Set(dimensions).size !== dimensions.length) throw new Error('Dimension names must be unique.')
+}
+
 export const JOURNAL_CSV_COLUMNS = [
   'entry_id',
   'seq',
@@ -140,6 +151,7 @@ async function* chunks(entries: AsyncGenerator<JournalEntry>, size: number): Asy
 export async function* journalCsvRows(options: JournalCsvOptions): AsyncGenerator<string> {
   const { store, tenantId } = options
   const dimColumnNames = options.dimensions ?? []
+  assertDimensionColumns(dimColumnNames)
   const allColumns = [...JOURNAL_CSV_COLUMNS, ...dimColumnNames]
   yield journalCsvRow(allColumns.map((c) => c))
 
@@ -165,7 +177,8 @@ export async function* journalCsvRows(options: JournalCsvOptions): AsyncGenerato
         const amount = line.amount.toString()
         const dimCells: string[] = []
         for (const dim of dimColumnNames) {
-          const metadata = (expectationId === null ? undefined : expectationMetadatas.get(expectationId)) ?? {}
+          const frozen = line.dimensions ?? null
+          const metadata = frozen ?? (expectationId === null ? undefined : expectationMetadatas.get(expectationId)) ?? {}
           const val = metadata[dim] ?? ''
           dimCells.push(journalCsvCell(val, true))
         }

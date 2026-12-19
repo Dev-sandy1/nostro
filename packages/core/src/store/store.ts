@@ -617,6 +617,7 @@ export type ConstraintName =
   | "internal_transfer_invalid"
   | "internal_transfer_duplicate"
   | "journal_manual_slot"
+  | "journal_already_reversed"
   | "journal_unbalanced"
   | "journal_posting_conflict"
   | "journal_cash_mismatch"

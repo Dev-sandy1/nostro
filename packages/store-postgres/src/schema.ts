@@ -947,4 +947,10 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
       ON ${s}.journal_entries (tenant_id, expectation_id, posting_no) WHERE expectation_id IS NOT NULL;
     CREATE INDEX journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq) WHERE expectation_id IS NOT NULL;
   `,
+  // Reversal links and frozen dimension snapshots (issues #216, #217).
+  (s) => `
+    ALTER TABLE ${s}.journal_entries ADD COLUMN reverses_entry_id text REFERENCES ${s}.journal_entries (id);
+    CREATE UNIQUE INDEX journal_entries_reversal ON ${s}.journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
+    ALTER TABLE ${s}.journal_lines ADD COLUMN dimensions jsonb;
+  `,
 ];

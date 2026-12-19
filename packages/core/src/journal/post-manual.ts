@@ -20,6 +20,8 @@ export interface PostManualEntryOptions {
   readonly reason?: string;
   readonly postedBy?: string | null;
   readonly movementId?: string | null;
+  /** Default entity for every line; a line's own entityId wins. (issue #216) */
+  readonly entityId?: string | null;
 }
 
 export interface ReverseManualEntryOptions {
@@ -85,6 +87,20 @@ export async function postManualEntry(
         "movementId",
         "manual entries cannot name a movement",
       );
+    const postedLines = lines.map((line) => ({
+      ...line,
+      ...(line.entityId === undefined && options.entityId != null
+        ? { entityId: options.entityId }
+        : {}),
+    }));
+    if (options.entityId != null) {
+      const entity = await tx.getEntity(tenantId, options.entityId);
+      if (entity === null)
+        throw new ValidationError(
+          "entityId",
+          `unknown entity ${options.entityId}`,
+        );
+    }
     return tx.postJournalEntry({
       tenantId,
       movementId: movementId ?? null,
@@ -94,7 +110,7 @@ export async function postManualEntry(
         ? { effectiveAt: options.effectiveAt }
         : {}),
       description: desc,
-      lines,
+      lines: postedLines,
     });
   });
 }
@@ -141,6 +157,7 @@ export async function reverseManualEntry(
       amount: l.amount,
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
+      dimensions: l.dimensions ?? null,
     }));
 
     const desc = `Reversal of ${entryId}: ${target.description}`;

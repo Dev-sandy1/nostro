@@ -490,6 +490,7 @@ const toJournalEntry = (r: Row, lines: readonly Row[]): JournalEntry =>
     seq: r.seq as number,
     movementId: r.movement_id as string | null,
     expectationId: r.expectation_id as string | null,
+    reversesEntryId: (r.reverses_entry_id as string | null) ?? null,
     postingNo: r.posting_no as number | null,
     kind: r.kind as JournalEntry["kind"],
     effectiveAt: date(r.effective_at)!,
@@ -500,6 +501,9 @@ const toJournalEntry = (r: Row, lines: readonly Row[]): JournalEntry =>
         Object.freeze({
           account: l.account as string,
           entityId: (l.entity_id as string | null) ?? null,
+          dimensions: l.dimensions === null || l.dimensions === undefined
+            ? null
+            : JSON.parse(l.dimensions as string),
           role: l.role as JournalEntry["lines"][number]["role"],
           side: l.side as JournalEntry["lines"][number]["side"],
           amount: money(l.amount, l.asset, l.decimals),
@@ -708,6 +712,7 @@ class SqliteReader implements StoreReader {
       .add("tenant_id = ?", q.tenantId)
       .add("movement_id = ?", q.movementId)
       .add("expectation_id = ?", q.expectationId)
+      .add("reverses_entry_id = ?", q.reversesEntryId)
       .in("movement_id", q.movementIds)
       .add("expectation_id = ?", q.expectationId)
       .in("expectation_id", q.expectationIds);
@@ -2039,6 +2044,31 @@ class SqliteTx extends SqliteReader implements StoreTx {
     // Transactions are serialised, so no other poster can append between this read and the insert.
     const movement =
       n.movementId == null ? null : this.movement(n.tenantId, n.movementId);
+    if (n.reversesEntryId != null) {
+      const [target] = await this.listJournalEntries({
+        tenantId: n.tenantId,
+        entryId: n.reversesEntryId,
+      });
+      if (target === undefined)
+        throw new NotFoundError("journal entry", n.reversesEntryId);
+      if (target.kind !== "manual" || target.reversesEntryId !== null)
+        throw new ValidationError(
+          "reversesEntryId",
+          "only unreversed manual entries can be reversed",
+        );
+      if (
+        (
+          await this.listJournalEntries({
+            tenantId: n.tenantId,
+            reversesEntryId: n.reversesEntryId,
+          })
+        ).length > 0
+      )
+        throw new ConstraintError(
+          "journal_already_reversed",
+          `journal entry ${target.id} has already been reversed`,
+        );
+    }
     const existing =
       movement !== null
         ? await this.listJournalEntries({
@@ -2091,12 +2121,18 @@ class SqliteTx extends SqliteReader implements StoreTx {
             l.amount.raw.toString(),
             l.expectationId ?? null,
             l.exceptionId ?? null,
+            JSON.stringify(
+              l.dimensions ??
+                (l.expectationId == null
+                  ? null
+                  : this.expectation(n.tenantId, l.expectationId).metadata),
+            ),
           ],
         )!,
     );
     const entry = this.one(
-      `INSERT INTO journal_entries (id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      `INSERT INTO journal_entries (id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description, reverses_entry_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
       [
         entryId,
         n.tenantId,
@@ -2107,6 +2143,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
         entryToPost.effectiveAt.getTime(),
         nowMs,
         n.description,
+        n.reversesEntryId ?? null,
       ],
     )!;
     const created = toJournalEntry(entry, lines);

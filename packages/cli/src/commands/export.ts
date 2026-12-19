@@ -8,6 +8,7 @@ import {
   XERO_HEADER,
   XERO_LINE_LIMIT,
   allocationCsvRows,
+  assertDimensionColumns,
   exceptionCsvRows,
   expectationCsvRows,
   journalBeancountRows,
@@ -40,6 +41,7 @@ const JOURNAL_ONLY_OPTIONS = [
   'asset',
   'currency',
   'entity',
+  'dimension',
   'account-map',
   'commodity-map',
   'tax-rate',
@@ -288,6 +290,8 @@ Options:
                       quickbooks, xero: export only this asset's lines
   --currency <code>   ofx: ISO 4217 code for CURDEF; required unless the asset code is one
   --entity <id>       Only lines belonging to this entity
+  --dimension <key>   Add a CSV column for this dimension (repeatable); also written
+                      as Beancount metadata. A fixed column name is refused.
   --output <file>     Write to this file; it must not exist, unless --force. A long
                       quickbooks or xero export is split into <file>-1, <file>-2, ...
   --force             Overwrite --output (and every split file) if it exists
@@ -323,6 +327,7 @@ Dates are 2026-10-31 (midnight UTC) or an instant with its offset, 2026-10-31T17
     asset: { type: 'string' },
     currency: { type: 'string' },
     entity: { type: 'string' },
+    dimension: { type: 'string', multiple: true },
     output: { type: 'string' },
     force: { type: 'boolean' },
     'include-memo': { type: 'boolean' },
@@ -371,6 +376,8 @@ Dates are 2026-10-31 (midnight UTC) or an instant with its offset, 2026-10-31T17
     const ofxCurrency = string(args, 'currency')
     const ofxNetwork = string(args, 'network')
     const entityArg = string(args, 'entity')
+    const dimensions = strings(args, 'dimension')
+    if (dimensions.length > 0) assertDimensionColumns(dimensions)
     if (format === 'ofx') {
       if (ofxAccount === undefined) throw new UsageError('--format ofx requires --account <G...>.')
       if (assetArg === undefined) throw new UsageError('--format ofx requires --asset <id>.')
@@ -431,6 +438,7 @@ Dates are 2026-10-31 (midnight UTC) or an instant with its offset, 2026-10-31T17
           ...(from === undefined ? {} : { from }),
           ...(to === undefined ? {} : { to }),
           ...(entityArg === undefined ? {} : { entityId: entityArg }),
+          ...(dimensions.length === 0 ? {} : { dimensions }),
         }),
       )
       if (output === undefined) {
@@ -474,6 +482,7 @@ Dates are 2026-10-31 (midnight UTC) or an instant with its offset, 2026-10-31T17
           ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }),
           ...(entityId === undefined ? {} : { entityId }),
           ...(decimals === undefined ? {} : { decimals }),
+          ...(dimensions.length === 0 ? {} : { dimensions }),
         }
         if (format === 'quickbooks' || format === 'xero') {
           const options = { ...base, accountMap: accountMap!, ...(assetId === undefined ? {} : { asset: assetId }) }

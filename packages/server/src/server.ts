@@ -44,6 +44,7 @@ import {
   expectationMatches,
   parseAsset,
   postManualEntry,
+  reverseManualEntry,
   replayDecisions,
   resolutionJson,
   rewindConsumer,
@@ -54,7 +55,7 @@ import type { Authenticate, Principal } from './auth.js'
 import { ROUTE_SCOPES } from './scopes.js'
 import { buildOpenApi } from './openapi.js'
 import { HttpProblem } from './problem.js'
-import { UINT64, accountBody, accountParams, amendExpectationBody, batchResolveBody, cancelExpectationBody, consumerParams, createRoundBody, expectationBody, idParams, postJournalBody, query, removeAccountQuery, replayBody, resolveBody, scheduleBody } from './schemas.js'
+import { UINT64, accountBody, accountParams, amendExpectationBody, batchResolveBody, cancelExpectationBody, consumerParams, createRoundBody, expectationBody, idParams, postJournalBody, query, reverseJournalBody, removeAccountQuery, replayBody, resolveBody, scheduleBody } from './schemas.js'
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -861,7 +862,37 @@ export function createServer(options: ServerOptions): FastifyInstance {
         },
       )
 
-      v1.get<{ Querystring: { from?: string; to?: string; entityId?: string } }>(
+      v1.post<{ Params: { id: string }; Body: { reason: string; note?: string; postedBy?: string; effectiveAt?: string } }>(
+        '/journal/:id/reverse',
+        { schema: { params: idParams, body: reverseJournalBody } },
+        async ({ tenantId, params, body }, reply) => {
+          try {
+            const entry = await reverseManualEntry({
+              store,
+              tenantId,
+              entryId: params.id,
+              reason: body.reason,
+              ...(body.note !== undefined ? { note: body.note } : {}),
+              ...(body.postedBy !== undefined ? { postedBy: body.postedBy } : {}),
+              ...(body.effectiveAt !== undefined ? { effectiveAt: new Date(body.effectiveAt) } : {}),
+            })
+            reply.status(201)
+            return journalEntryJson(entry)
+          } catch (err) {
+            if (err instanceof NotFoundError) throw new HttpProblem(404, 'not_found', err.message)
+            if (err instanceof ConstraintError && err.constraint === 'journal_already_reversed') {
+              throw new HttpProblem(409, 'journal_already_reversed', err.message)
+            }
+            if (err instanceof ValidationError || err instanceof PrecisionError || err instanceof InvalidAssetError) {
+              throw new HttpProblem(422, 'invalid_request', err.message)
+            }
+            if (err instanceof ConstraintError) throw new HttpProblem(422, 'invalid_request', err.message)
+            throw err
+          }
+        },
+      )
+
+      v1.get<{ Querystring: { from?: string; to?: string; entityId?: string; dimension?: string | string[] } }>(
         '/journal.csv',
         { schema: { querystring: query.journalCsv } },
         async ({ tenantId, query: q }, reply) => {
@@ -872,6 +903,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
             ...(effectiveFrom === undefined ? {} : { from: effectiveFrom }),
             ...(effectiveBefore === undefined ? {} : { to: effectiveBefore }),
             ...entityFilter(q),
+            ...(q.dimension === undefined ? {} : { dimensions: Array.isArray(q.dimension) ? q.dimension : [q.dimension] }),
           })
           return reply
             .type('text/csv; charset=utf-8')
@@ -882,7 +914,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
 
       // ---- Reports (issue #56, #57) ----------------------------------------
 
-      v1.get<{ Querystring: { asOf?: string; entityId?: string } }>(
+      v1.get<{ Querystring: { asOf?: string; entityId?: string; by?: string } }>(
         '/reports/trial-balance',
         {
           schema: {
@@ -892,18 +924,20 @@ export function createServer(options: ServerOptions): FastifyInstance {
               properties: {
                 asOf: { type: 'string', format: 'date-time' },
                 entityId: { type: 'string', minLength: 1, maxLength: 100 },
+                by: { type: 'string', minLength: 1, maxLength: 100 },
               },
             },
           },
         },
         async ({ tenantId, query: q }) => {
           const asOf = q.asOf !== undefined ? new Date(q.asOf) : undefined
-          const report = await trialBalance({ store, tenantId, ...(asOf !== undefined ? { asOf } : {}), ...entityFilter(q) })
+          const report = await trialBalance({ store, tenantId, ...(asOf !== undefined ? { asOf } : {}), ...(q.by === undefined ? {} : { by: q.by }), ...entityFilter(q) })
           return {
             balanced: report.balanced,
             assetTotals: report.assetTotals.map((t) => ({ asset: t.asset, net: t.net.toString() })),
             lines: report.lines.map((l) => ({
               account: l.account,
+              ...(q.by === undefined ? {} : { dimension: l.dimension ?? '' }),
               asset: l.asset,
               totalDebits: l.totalDebits.toString(),
               totalCredits: l.totalCredits.toString(),

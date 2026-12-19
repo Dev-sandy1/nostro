@@ -572,6 +572,8 @@ export const JOURNAL_ENTRY_KINDS: readonly JournalEntryKind[] = [
 export interface JournalLine {
   readonly account: string;
   readonly entityId?: string | null;
+  /** A copy of the linked expectation's metadata at posting time (issue #217). */
+  readonly dimensions?: Readonly<Record<string, string>> | null;
   readonly role: LineRole;
   readonly side: Side;
   /** Always positive; the direction lives in `side`. */
@@ -609,6 +611,8 @@ export interface JournalEntry {
 export interface NewJournalLine {
   readonly account: string;
   readonly entityId?: string | null;
+  /** Copied from the linked expectation at posting time; stores may fill it in. */
+  readonly dimensions?: Readonly<Record<string, string>> | null;
   readonly role: LineRole;
   readonly side: Side;
   readonly amount: Money;

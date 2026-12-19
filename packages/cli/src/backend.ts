@@ -70,6 +70,7 @@ export interface JournalFilter {
   readonly from?: Date;
   readonly to?: Date;
   readonly entityId?: string;
+  readonly dimensions?: readonly string[];
 }
 
 export interface Backend {
@@ -280,6 +281,7 @@ class LocalBackend implements Backend {
       ...(filter.from === undefined ? {} : { from: filter.from }),
       ...(filter.to === undefined ? {} : { to: filter.to }),
       ...(filter.entityId === undefined ? {} : { entityId: filter.entityId }),
+      ...(filter.dimensions === undefined ? {} : { dimensions: filter.dimensions }),
     })) {
       text += row;
     }
@@ -468,6 +470,7 @@ class ApiBackend implements Backend {
       ...(filter.from === undefined ? {} : { from: filter.from.toISOString() }),
       ...(filter.to === undefined ? {} : { to: filter.to.toISOString() }),
       ...(filter.entityId === undefined ? {} : { entityId: filter.entityId }),
+      ...(filter.dimensions === undefined ? {} : { dimension: filter.dimensions }),
     });
   }
 
