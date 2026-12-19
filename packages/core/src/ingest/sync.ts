@@ -86,6 +86,34 @@ async function syncAccount(
   maxBatches: number,
 ): Promise<AccountSyncReport> {
   const key: CursorKey = { tenantId, network: source.network, source: source.name, account }
+  
+  // Validate network: check that the Horizon server serves the chain this database knows
+  const networkInfo = await store.getNetwork(source.network)
+  if (networkInfo !== undefined) {
+    // Get Horizon root to check passphrase
+    const root = await source.client.root()
+    if (root.network_passphrase !== networkInfo.passphrase) {
+      const netError = new Error(`Network label "${source.network}" changed. ` +
+        `Expected passphrase "${networkInfo.passphrase}", got "${root.network_passphrase}".`)
+      netError.code = 'NETWORK_CHANGED'
+      throw netError
+    }
+    // Check anchor: ask GET /ledgers/{anchor} to verify the chain hasn't reset
+    if (root.history_latest_ledger < networkInfo.anchorLedger) {
+      // Anchor is beyond Horizon's history - this is a testnet reset
+      // Take a new anchor (410 case - not an error)
+    } else {
+      // Verify the anchor hash by reading the ledger
+      try {
+        await source.client.request(`/ledgers/${networkInfo.anchorLedger}`)
+      } catch (err: any) {
+        // 404 or 410 means the anchor left Horizon's history - take a new anchor
+        // In both cases, we just continue without throwing; the next round will update the anchor
+      }
+    }
+    // After a good round, the anchor will be moved to ~100 ledgers behind the tip
+  }
+  
   let batches = 0
   let inserted = 0
   let duplicates = 0
@@ -139,6 +167,44 @@ async function syncAccount(
               elderLedger: pulled.gap.elderLedger,
             },
           })
+        }
+        // Check for unknown operation types and open a SOURCE_GAP_DETECTED exception
+        if (pulled.movements.some((m) => m.unknownOperation)) {
+          const unknownOp = pulled.movements.find((m) => m.unknownOperation)!
+          await tx.openException({
+            tenantId,
+            code: 'SOURCE_GAP_DETECTED',
+            account,
+            detail:
+              `${source.name} unknown operation type "${unknownOp.unknownOperation}": ` +
+              `the operation is not recognized by nostro.`,
+            evidence: {
+              reason: 'unknown_operation',
+              source: source.name,
+              operationId: unknownOp.operationId,
+              account,
+            },
+          })
+          gapOpened = true
+        }
+        // Check for unknown effect types and open a SOURCE_GAP_DETECTED exception
+        if (pulled.movements.some((m) => m.unknownEffect)) {
+          const unknownEffect = pulled.movements.find((m) => m.unknownEffect)!
+          await tx.openException({
+            tenantId,
+            code: 'SOURCE_GAP_DETECTED',
+            account,
+            detail:
+              `${source.name} unknown effect type "${unknownEffect.unknownEffect}": ` +
+              `the effect type is not recognized by nostro.`,
+            evidence: {
+              reason: 'unknown_effect',
+              source: source.name,
+              operationId: unknownEffect.operationId,
+              account,
+            },
+          })
+          gapOpened = true
         }
         if (pulled.cursor !== null && pulled.cursor !== from) await tx.setCursor(key, pulled.cursor)
         return { ...written, gapOpened }

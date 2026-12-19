@@ -192,6 +192,10 @@ export interface NewMovement {
   readonly operationId?: string | null
   readonly occurredAt: Date
   readonly enrichment?: Enrichment
+  /** Set when the operation type is unknown, to trigger a SOURCE_GAP_DETECTED exception. */
+  readonly unknownOperation?: string
+  /** Set when the effect type is unknown, to trigger a SOURCE_GAP_DETECTED exception. */
+  readonly unknownEffect?: string
 }
 
 export interface OpeningBalance {

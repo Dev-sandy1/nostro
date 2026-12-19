@@ -31,6 +31,7 @@ import { Money, NATIVE, asset, issuerOf, parseAsset } from '../../money/index.js
 import type { AssetId } from '../../money/index.js'
 import type { HorizonEffect, HorizonOperation, HorizonTransaction } from './records.js'
 import { ledgerOfToid, operationIdOf } from './records.js'
+import { isKnownEffect, isKnownOperation, isKnownMemoType } from './known-types.js'
 
 export interface NormalizeContext {
   readonly tenantId: string
@@ -50,7 +51,7 @@ function assetOf(type: string | undefined, code: string | undefined, issuer: str
   return asset(code, issuer)
 }
 
-function memoOf(tx: HorizonTransaction | undefined): Memo | null {
+function memoOf(tx: HorizonTransaction | undefined): Memo | { type: 'unknown'; value: string } | null {
   if (tx === undefined) return null
   switch (tx.memo_type) {
     case 'text':
@@ -60,8 +61,15 @@ function memoOf(tx: HorizonTransaction | undefined): Memo | null {
     case 'hash':
     case 'return':
       return { type: tx.memo_type, value: base64ToHex(tx.memo ?? '') }
-    default:
-      return null
+    default: {
+      const known = isKnownMemoType(tx.memo_type)
+      if (known && known.valid) {
+        // Known but not handled here - shouldn't happen
+        return null
+      }
+      // Unknown memo type: return a special marker so it doesn't look like an empty memo
+      return { type: 'unknown', value: base64ToHex(tx.memo ?? '') }
+    }
   }
 }
 
@@ -109,42 +117,55 @@ function describe(
   const credit = direction === 'credit'
   let kind: MovementKind = 'transfer'
   let counterparty: string | null = null
-  switch (op?.type) {
-    case 'payment':
-    case 'path_payment_strict_send':
-    case 'path_payment_strict_receive':
-      counterparty = address(credit ? op.from : op.to)
-      break
-    case 'create_account':
-      counterparty = address(credit ? op.funder : op.account)
-      break
-    case 'account_merge':
-      counterparty = address(credit ? op.account : op.into)
-      break
-    case 'clawback':
-      kind = 'clawback'
-      counterparty = address(credit ? op.from : op.source_account)
-      break
-    case 'clawback_claimable_balance':
-      kind = 'clawback'
-      break
-    case 'invoke_host_function': {
-      const changes = op.asset_balance_changes ?? []
-      const index = changes.findIndex(
-        (c, i) =>
-          !usedChanges.has(i) &&
-          assetOf(c.asset_type, c.asset_code, c.asset_issuer) === assetId &&
-          c.amount === amount &&
-          (credit ? c.to === account : c.from === account),
-      )
-      if (index !== -1) {
-        usedChanges.add(index)
-        const change = changes[index]!
-        kind = change.type
-        counterparty = address(credit ? change.from : change.to)
+  const opInfo = isKnownOperation(op?.type)
+  if (opInfo === undefined) {
+    // Unknown operation type: keep amount and memo, open a gap
+    return { kind: issuerAdjusted(kind, account, counterparty, direction, assetId, amount), counterparty: null, unknownOperation: op?.type ?? '' }
+  }
+  if (opInfo.hasSender) {
+    // Operation has a sender (counterparty)
+    switch (op.type) {
+      case 'payment':
+      case 'path_payment_strict_send':
+      case 'path_payment_strict_receive':
+        counterparty = address(credit ? op.from : op.to)
+        break
+      case 'create_account':
+        counterparty = address(credit ? op.funder : op.account)
+        break
+      case 'account_merge':
+        counterparty = address(credit ? op.account : op.into)
+        break
+      case 'clawback':
+        kind = 'clawback'
+        counterparty = address(credit ? op.from : op.source_account)
+        break
+      case 'invoke_host_function': {
+        const changes = op.asset_balance_changes ?? []
+        const index = changes.findIndex(
+          (c, i) =>
+            !usedChanges.has(i) &&
+            assetOf(c.asset_type, c.asset_code, c.asset_issuer) === assetId &&
+            c.amount === amount &&
+            (credit ? c.to === account : c.from === account),
+        )
+        if (index !== -1) {
+          usedChanges.add(index)
+          const change = changes[index]!
+          kind = change.type
+          counterparty = address(credit ? change.from : change.to)
+        }
+        break
       }
-      break
+      default:
+        // Known operation with sender but not in switch - no counterparty
+        counterparty = null
+        break
     }
+  } else {
+    // Operation has no sender (no_counterparty)
+    // known operations without sender: create_account, account_merge, set_options, change_trust, allow_trust
+    counterparty = null
   }
   return { kind: issuerAdjusted(kind, account, counterparty, direction, assetId), counterparty }
 }
@@ -173,6 +194,8 @@ export function normalizeEffects(
     const opId = operationIdOf(effect)
     const op = operations.get(opId)
     const tx = op?.transaction
+
+    // Base movement data common to all cases
     const base = {
       tenantId: ctx.tenantId,
       network: ctx.network,
@@ -184,19 +207,10 @@ export function normalizeEffects(
       txHash: op?.transaction_hash ?? null,
       operationId: opId,
       occurredAt: new Date(effect.created_at),
-      enrichment: op === undefined ? ('missing' as const) : ('complete' as const),
     }
-    const push = (
-      externalId: string,
-      direction: 'credit' | 'debit',
-      amount: Money,
-      described: Described,
-    ): void => {
-      if (amount.isZero()) return
-      out.push({ ...base, externalId, direction, amount, ...described })
-    }
-    const used = usedChanges.get(opId) ?? new Set<number>()
-    usedChanges.set(opId, used)
+
+    // Check if the operation type is known
+    const opInfo = isKnownOperation(op?.type)
 
     switch (effect.type) {
       case 'account_credited':
@@ -204,18 +218,32 @@ export function normalizeEffects(
         const direction = effect.type === 'account_credited' ? 'credit' : 'debit'
         const assetId = assetOf(effect.asset_type, effect.asset_code, effect.asset_issuer)
         const amount = effect.amount ?? '0'
-        push(
-          effect.id,
+        const described = describe(op, ctx.account, direction, assetId, amount, usedChanges.get(opId) ?? new Set<number>())
+        if (amount.isZero()) return
+        out.push({
+          ...base,
+          externalId: effect.id,
           direction,
-          Money.parse(amount, assetId),
-          describe(op, ctx.account, direction, assetId, amount, used),
-        )
+          amount: Money.parse(amount, assetId),
+          kind: described.kind,
+          counterparty: described.counterparty,
+          unknownOperation: opInfo === undefined ? op?.type ?? '' : undefined,
+        })
         break
       }
       case 'account_created': {
         if (creditedIn.has(opId)) break
         const amount = Money.parse(effect.starting_balance ?? '0', NATIVE)
-        push(effect.id, 'credit', amount, { kind: 'transfer', counterparty: address(op?.funder) })
+        if (amount.isZero()) return
+        out.push({
+          ...base,
+          externalId: effect.id,
+          direction: 'credit',
+          amount,
+          kind: 'transfer',
+          counterparty: address(op?.funder),
+          unknownOperation: opInfo === undefined ? op?.type ?? '' : undefined,
+        })
         break
       }
       case 'trade': {
@@ -223,26 +251,50 @@ export function normalizeEffects(
         const seller = address(effect.seller)
         const sold = assetOf(effect.sold_asset_type, effect.sold_asset_code, effect.sold_asset_issuer)
         const bought = assetOf(effect.bought_asset_type, effect.bought_asset_code, effect.bought_asset_issuer)
-        push(`${effect.id}:sold`, 'debit', Money.parse(effect.sold_amount ?? '0', sold), {
+        if (amount.isZero()) return
+        out.push({
+          ...base,
+          externalId: `${effect.id}:sold`,
+          direction: 'debit',
+          amount: Money.parse(effect.sold_amount ?? '0', sold),
           kind: 'transfer',
           counterparty: seller,
+          unknownOperation: opInfo === undefined ? op?.type ?? '' : undefined,
         })
-        push(`${effect.id}:bought`, 'credit', Money.parse(effect.bought_amount ?? '0', bought), {
+        if (amount.isZero()) return
+        out.push({
+          ...base,
+          externalId: `${effect.id}:bought`,
+          direction: 'credit',
+          amount: Money.parse(effect.bought_amount ?? '0', bought),
           kind: 'transfer',
           counterparty: seller,
+          unknownOperation: opInfo === undefined ? op?.type ?? '' : undefined,
         })
         break
       }
       case 'liquidity_pool_trade': {
         if (debitedIn.has(opId) || effect.sold === undefined || effect.bought === undefined) break
         // Pool perspective: the pool's `bought` is what the account paid.
-        push(`${effect.id}:paid`, 'debit', Money.parse(effect.bought.amount, parseAsset(effect.bought.asset)), {
+        if (amount.isZero()) return
+        out.push({
+          ...base,
+          externalId: `${effect.id}:paid`,
+          direction: 'debit',
+          amount: Money.parse(effect.bought.amount, parseAsset(effect.bought.asset)),
           kind: 'transfer',
           counterparty: null,
+          unknownOperation: opInfo === undefined ? op?.type ?? '' : undefined,
         })
-        push(`${effect.id}:received`, 'credit', Money.parse(effect.sold.amount, parseAsset(effect.sold.asset)), {
+        if (amount.isZero()) return
+        out.push({
+          ...base,
+          externalId: `${effect.id}:received`,
+          direction: 'credit',
+          amount: Money.parse(effect.sold.amount, parseAsset(effect.sold.asset)),
           kind: 'transfer',
           counterparty: null,
+          unknownOperation: opInfo === undefined ? op?.type ?? '' : undefined,
         })
         break
       }
@@ -250,18 +302,37 @@ export function normalizeEffects(
       case 'liquidity_pool_withdrew': {
         const deposit = effect.type === 'liquidity_pool_deposited'
         const reserves = (deposit ? effect.reserves_deposited : effect.reserves_received) ?? []
-        reserves.forEach((r, i) =>
-          push(`${effect.id}:${i}`, deposit ? 'debit' : 'credit', Money.parse(r.amount, parseAsset(r.asset)), {
+        reserves.forEach((r, i) => {
+          if (amount.isZero()) return
+          out.push({
+            ...base,
+            externalId: `${effect.id}:${i}`,
+            direction: deposit ? 'debit' : 'credit',
+            amount: Money.parse(r.amount, parseAsset(r.asset)),
             kind: 'transfer',
             counterparty: null,
-          }),
-        )
+            unknownOperation: opInfo === undefined ? op?.type ?? '' : undefined,
+          })
+        })
         break
       }
-      default:
-        // contract_credited/debited and all non-value effects (signers,
-        // trustlines, sponsorship, claimable balance bookkeeping, ...).
+      default: {
+        // Unknown effect type: record with enrichment 'missing' so the gap is detected
+        // Also set unknownEffect so the sync function can open a SOURCE_GAP_DETECTED exception
+        const effectInfo = isKnownEffect(effect.type)
+        out.push({
+          ...base,
+          externalId: effect.id,
+          direction: 'credit',
+          amount: Money.parse('0', NATIVE),
+          kind: 'transfer',
+          counterparty: null,
+          enrichment: 'missing' as const,
+          unknownEffect: effect.type,
+          unknownOperation: opInfo === undefined ? op?.type ?? '' : undefined,
+        })
         break
+      }
     }
   }
   return out

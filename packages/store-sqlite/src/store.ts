@@ -837,6 +837,19 @@ w.add('tenant_id = ?', query.tenantId)
     return row === undefined ? null : (row.value as string)
   }
 
+  async getNetwork(label: string): Promise<{ passphrase: string; anchorLedger: number; anchorHash: string } | undefined> {
+    const row = await this.one(
+      'SELECT passphrase, anchor_ledger, anchor_hash FROM networks WHERE label = ?',
+      [label],
+    )
+    if (row === undefined) return undefined
+    return {
+      passphrase: row.passphrase,
+      anchorLedger: Number(row.anchor_ledger),
+      anchorHash: row.anchor_hash,
+    }
+  }
+
   async findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null> {
     const row = this.one('SELECT * FROM api_keys WHERE digest = ?', [digest])
     return row === undefined ? null : toApiKey(row)

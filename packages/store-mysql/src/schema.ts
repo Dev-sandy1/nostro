@@ -130,6 +130,17 @@ const appendOnly = (s: string, table: string, message: string, guard = ''): stri
 
 export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
   (s) => [
+    `-- Migration 1: networks table for pinning each network label to a chain.
+    -- Stores the known passphrase, anchor ledger, and its hash for network validation.
+    CREATE TABLE IF NOT EXISTS ${s}.networks (
+      label          ${T} PRIMARY KEY,
+      passphrase     ${T} NOT NULL,
+      anchor_ledger  INT NOT NULL,
+      anchor_hash    ${T} NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS networks_label ON ${s}.networks (label);
+
+    `,
     `CREATE TABLE IF NOT EXISTS ${s}.movements (
        id             ${T} PRIMARY KEY,
        seq            BIGINT NOT NULL AUTO_INCREMENT UNIQUE KEY,

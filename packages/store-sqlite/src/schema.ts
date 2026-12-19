@@ -154,6 +154,18 @@ const positive = (column: string) =>
 
 export const MIGRATIONS: readonly string[] = [
   `
+    -- Migration 1: networks table for pinning each network label to a chain.
+    -- Stores the known passphrase, anchor ledger, and its hash for network validation.
+    CREATE TABLE IF NOT EXISTS networks (
+      label          TEXT PRIMARY KEY,
+      passphrase     TEXT NOT NULL,
+      anchor_ledger  INTEGER NOT NULL,
+      anchor_hash    TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS networks_label ON networks (label);
+
+    `
+  ,
     CREATE TABLE movements (
       seq            INTEGER PRIMARY KEY AUTOINCREMENT,
       id             TEXT NOT NULL UNIQUE,

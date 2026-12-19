@@ -644,6 +644,19 @@ class MysqlReader implements StoreReader {
     return row?.value ?? null
   }
 
+  async getNetwork(label: string): Promise<{ passphrase: string; anchorLedger: number; anchorHash: string } | undefined> {
+    const [row] = await this.run<{ passphrase: string; anchor_ledger: number; anchor_hash: string }>(
+      `SELECT passphrase, anchor_ledger, anchor_hash FROM ${this.s}.networks WHERE label = ?`,
+      [label],
+    )
+    if (row === undefined) return undefined
+    return {
+      passphrase: row.passphrase,
+      anchorLedger: row.anchor_ledger,
+      anchorHash: row.anchor_hash,
+    }
+  }
+
   async findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null> {
     const [row] = await this.run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE digest = ?`, [digest])
     return row === undefined ? null : toApiKey(row)

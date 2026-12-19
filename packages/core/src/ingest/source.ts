@@ -45,6 +45,18 @@ export interface PullResult {
    * SOURCE_GAP_DETECTED exception for a person to resolve.
    */
   readonly gap?: SourceGap
+  /**
+   * The ledger up to which all records of this account have been read.
+   * When set, a cursor below this value is not a gap, even if it is stale.
+   * Optional: streams from before this feature was added have no watermark.
+   */
+  readonly completeThrough?: number
+  /**
+   * An operation that could not be found (404) but is within the grace period.
+   * The next pull will try again; until then, the movement is stored with
+   * enrichment 'missing' pending the memo.
+   */
+  readonly waiting?: { operationId: string; ledger: number } | null
 }
 
 export interface MovementSource {

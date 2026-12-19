@@ -298,6 +298,8 @@ export interface StoreReader extends JournalReader {
   listDeliveryConsumers(tenantId: string): Promise<string[]>
   /** Rewind audit records, newest first. */
   listRewinds(query: RewindQuery): Promise<Rewind[]>
+  /** Get network configuration by label. Networks are shared by all tenants, keyed by label. */
+  getNetwork(label: string): Promise<{ passphrase: string; anchorLedger: number; anchorHash: string } | undefined>
 }
 
 /**

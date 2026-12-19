@@ -106,6 +106,7 @@ export interface Resource<T> {
 export interface HorizonRoot {
   readonly history_elder_ledger: number
   readonly history_latest_ledger: number
+  readonly network_passphrase: string
 }
 
 export type QueryValue = string | number | boolean | undefined

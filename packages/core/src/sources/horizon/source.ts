@@ -69,12 +69,9 @@ function cursorLedger(cursor: string | null): number | null {
 }
 
 /**
- * Detect a retention gap without adding a call to an ordinary pull. A page
- * that begins far past the cursor, or a first sync whose history does not
- * begin with `account_created`, is the only reason to read GET /. An account
- * created inside the window always starts its effects with `account_created`;
- * the fees feed alone cannot tell an old account from a new one, so it only
- * checks stored cursors.
+ * Detect a retention gap. Uses `completeThrough` when available: a cursor
+ * below `completeThrough` is not a gap even if stale. Falls back to the
+ * old cursor-versus-elder check for streams from before this feature.
  */
 async function retentionGap(
   client: HorizonClient,
@@ -82,8 +79,13 @@ async function retentionGap(
   firstLedger: number,
   firstType: string | null,
   earliest: boolean,
+  completeThrough?: number,
 ): Promise<SourceGap | null> {
   const from = cursorLedger(cursor)
+  // If we have a watermark, a cursor below it is not a gap.
+  if (completeThrough !== undefined && from !== null && from < completeThrough) {
+    return null
+  }
   const stale = from !== null && firstLedger - from > LEDGER_JUMP
   const firstSync = earliest && cursor === null && firstType !== 'account_created'
   if (!stale && !firstSync) return null
@@ -178,12 +180,13 @@ export class HorizonEffectsSource implements MovementSource {
       ledgerOfToid(operationIdOf(first)),
       first.type,
       this.start === 'earliest',
+      completeThrough,
     )
 
     let caughtUp = page.records.length < limit
     let records = caughtUp ? [...page.records] : await this.wholeOperations(path, page.records, limit)
 
-    const { operations, stopAt } = await this.enrich(account, records)
+    const { operations, stopAt, waitingOp } = await this.enrich(account, records)
     if (stopAt !== null) {
       records = records.filter((r) => BigInt(operationIdOf(r)) < stopAt)
       if (includeSourceRecords) {
@@ -193,13 +196,33 @@ export class HorizonEffectsSource implements MovementSource {
       caughtUp = false
     }
 
+    // Compute completeThrough: the ledger up to which all records have been read.
+    // A full page proves completeness up to the ledger before its last record.
+    // When the page is not full, use Horizon's history_latest_ledger.
+    let completeThrough: number | undefined
+    if (page.records.length === limit) {
+      // Full page: the last record's ledger proves completeness up to the previous ledger.
+      const lastLedger = ledgerOfToid(operationIdOf(page.records[page.records.length - 1]!))
+      completeThrough = lastLedger - 1
+    } else {
+      // Not full page: use Horizon's history_latest_ledger, cached for 30s.
+      const latestLedger = await this.client.root()
+      const historyLatest = latestLedger.history_latest_ledger
+      if (Number.isFinite(historyLatest)) {
+        const safetyLedgers = 12 // about a minute for public Horizon
+        completeThrough = historyLatest - safetyLedgers
+      }
+    }
+
     const ctx: NormalizeContext = { tenantId, network: this.network, source: this.name, account }
     return {
       movements: normalizeEffects(records, operations, ctx),
       ...(includeSourceRecords ? { sourceRecords: { effects: records, operations: [...operations.values()] } } : {}),
       cursor: records[records.length - 1]!.paging_token,
       caughtUp,
+      completeThrough,
       ...(gap === null ? {} : { gap }),
+      waiting: waitingOp,
     }
   }
 
@@ -236,20 +259,28 @@ export class HorizonEffectsSource implements MovementSource {
     )
   }
 
+  /** Grace period in ms after an effect's created_at before we give up on finding its operation. */
+  private readonly enrichmentGraceMs = 5 * 60 * 1000 // 5 minutes
+
   /**
    * Fetch the joined operation for every operation that moved value. Reads
    * the account's operations feed over the range first, then looks up the
    * rest one by one. Returns `stopAt` when the lookup budget ran out first.
+   * Also returns a `waiting` operation if one is within the grace period.
    */
   private async enrich(
     account: string,
     records: readonly HorizonEffect[],
-  ): Promise<{ operations: Map<string, HorizonOperation>; stopAt: bigint | null }> {
+    graceMs?: number,
+  ): Promise<{ operations: Map<string, HorizonOperation>; stopAt: bigint | null; waitingOp?: { operationId: string; ledger: number } }> {
     const operations = new Map<string, HorizonOperation>()
     const needed = [...new Set(records.filter((r) => VALUE_EFFECTS.has(r.type)).map(operationIdOf))]
       .map(BigInt)
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
     if (needed.length === 0) return { operations, stopAt: null }
+
+    const grace = graceMs ?? this.enrichmentGraceMs
+    const cutoff = graceMs ? Date.now() - grace : undefined
 
     const wanted = new Set(needed.map(String))
     const last = needed[needed.length - 1]!
@@ -266,19 +297,33 @@ export class HorizonEffectsSource implements MovementSource {
       cursor = page.lastCursor
     }
 
+    let waitingOp: { operationId: string; ledger: number } | undefined
     let budget = this.lookupBudget
     for (const id of needed) {
       if (operations.has(String(id))) continue
-      if (budget === 0) return { operations, stopAt: id }
+      if (budget === 0) return { operations, stopAt: id, waitingOp: waitingOp ? { operationId: waitingOp.operationId, ledger: waitingOp.ledger } : undefined }
       budget -= 1
       try {
         operations.set(String(id), await this.client.get<HorizonOperation>(`/operations/${id}`, { join: 'transactions' }))
       } catch (err) {
-        // Horizon no longer has it: the movement is recorded with enrichment missing.
-        if (!isNotFound(err)) throw err
+        if (isNotFound(err)) {
+          // Get the effect's created_at to check grace period
+          const effect = records.find((r) => operationIdOf(r) === id)
+          if (effect && effect.created_at) {
+            const effectTime = new Date(effect.created_at).getTime()
+            if (cutoff !== undefined && effectTime > cutoff) {
+              // Within grace period: hold this operation and wait for the next round
+              waitingOp = { operationId: id, ledger: undefined }
+              // Don't set operations.set, so the movement will be recorded with enrichment 'missing' pending the memo
+            }
+          }
+          // Outside grace period: record as missing (today's behaviour)
+        } else {
+          throw err
+        }
       }
     }
-    return { operations, stopAt: null }
+    return { operations, stopAt: null, waitingOp: waitingOp ? { operationId: waitingOp.operationId, ledger: waitingOp.ledger } : undefined }
   }
 }
 
