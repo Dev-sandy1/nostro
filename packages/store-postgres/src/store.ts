@@ -25,7 +25,11 @@ import type {
   AccountOpening,
   AccountOpeningQuery,
   ApiKeyRow,
+  ApiWriteAuditEntry,
+  ApiWriteQuery,
+  ApiWriteRow,
   NewApiKeyRow,
+  NewApiWriteRow,
   SyncStateRow,
   WatchedAccountRow,
   Allocation,
@@ -54,7 +58,9 @@ import type {
   InternalTransferQuery,
   JournalEntry,
   JournalPeriod,
+  JournalPeriodAction,
   JournalQuery,
+  Json,
   Memo,
   MigratableStore,
   Movement,
@@ -85,6 +91,9 @@ import type {
   StoreTx,
   MovementValuation,
   NewMovementValuation,
+  SourceRecord,
+  MovementSourceRecord,
+  NetworkPin,
   ValuationQuery,
   RemoveTenantInput,
   TenantAdminStore,
@@ -120,7 +129,9 @@ import {
   eventCursorKey,
   amendExpectationRecord,
   checkAllocation,
+  allocationReversed, reversalInputs,
   checkCancel,
+  closeExpiry,
   checkCursorValue,
   checkDisposition,
   checkJournalEntry,
@@ -144,6 +155,9 @@ import {
   SchemaVersionError,
   compareSchemaManifest,
   verifyLoadedMovements,
+  eventSeqMapper,
+  isOutboxCursor,
+  oldestFirst,
 } from '@nostro-labs/nostro'
 import type { DumpRecord, LoadableStore } from '@nostro-labs/nostro'
 import type {
@@ -322,8 +336,16 @@ class PgReader implements StoreReader {
     return row === undefined ? null : toMovement(row)
   }
 
+  async listMovementSourceRecords(tenantId: string, movementId: string): Promise<SourceRecord[]> {
+    const rows = await this.run<{ tenant_id:string; network:string; kind:SourceRecord['kind']; horizon_id:string; digest:string; json:Json; first_seen_at:Date }>(
+      `SELECT sr.* FROM ${this.s}.source_records sr JOIN ${this.s}.movement_source_records msr ON msr.source_record_id=sr.id
+       WHERE msr.tenant_id=$1 AND msr.movement_id=$2 ORDER BY sr.id`, [tenantId,movementId])
+    return rows.map(r=>({tenantId:r.tenant_id,network:r.network,kind:r.kind,id:r.horizon_id,digest:r.digest,json:r.json,firstSeenAt:new Date(r.first_seen_at)}))
+  }
+
   async listMovements(q: MovementQuery): Promise<Movement[]> {
     if (q.ids?.length === 0) return []
+    const desc = q.order === 'desc'
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `id = ANY(${p}::text[])`, q.ids === undefined ? undefined : [...q.ids])
@@ -333,12 +355,15 @@ class PgReader implements StoreReader {
       .add((p) => `tx_hash = ${p}`, q.txHash)
       .add((p) => `counterparty = ${p}`, q.counterparty)
       .add((p) => `kind = ${p}`, q.kind)
+      .add((p) => `asset = ${p}`, q.asset)
+      .add((p) => `direction = ${p}`, q.direction)
       .add((p) => `ledger >= ${p}`, q.fromLedger)
       .add((p) => `ledger < ${p}`, q.toLedger)
       .add((p) => `occurred_at >= ${p}`, q.occurredFrom)
       .add((p) => `occurred_at < ${p}`, q.occurredBefore)
-      .add((p) => `seq > ${p}`, q.afterSeq)
-    const sql = `SELECT * FROM ${this.s}.movements${w} ORDER BY seq${w.limit(q.limit)}`
+      .add((p) => (desc ? `seq < ${p}` : `seq > ${p}`), q.afterSeq)
+    addPgAmountFilters(w, q)
+    const sql = `SELECT * FROM ${this.s}.movements${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`
     return (await this.run<MovementRow>(sql, w.params)).map(toMovement)
   }
 
@@ -372,16 +397,23 @@ class PgReader implements StoreReader {
 
   async listExpectations(q: ExpectationQuery): Promise<Expectation[]> {
     if (q.ids?.length === 0) return []
+    const desc = q.order === 'desc'
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `id = ANY(${p}::text[])`, q.ids === undefined ? undefined : [...q.ids])
       .add((p) => `account = ${p}`, q.account)
       .add((p) => `asset = ${p}`, q.asset)
       .add((p) => `direction = ${p}`, q.direction)
+      .add((p) => `due_at >= ${p}`, q.dueFrom)
+      .add((p) => `due_at < ${p}`, q.dueTo)
+      .add((p) => `status IN ('open', 'partially_paid') AND due_at IS NOT NULL AND due_at < ${p}`, q.overdueBefore)
+      .add((p) => `starts_with(reference, ${p})`, q.referencePrefix)
       .add((p) => `status = ANY(${p})`, q.status === undefined ? undefined : [...q.status])
+      .add((p) => `expires_at <= ${p}`, q.expiresBefore)
       .add((p) => `muxed_id = ${p}`, q.muxedId === undefined ? undefined : q.muxedId.toString())
-      .add((p) => `seq > ${p}`, q.afterSeq)
-    const sql = `SELECT * FROM ${this.s}.expectations${w} ORDER BY seq${w.limit(q.limit)}`
+      .add((p) => (desc ? `seq < ${p}` : `seq > ${p}`), q.afterSeq)
+    addPgAmountFilters(w, q)
+    const sql = `SELECT * FROM ${this.s}.expectations${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`
     return (await this.run<ExpectationRow>(sql, w.params)).map(toExpectation)
   }
 
@@ -401,11 +433,12 @@ class PgReader implements StoreReader {
     if (q.movementIds?.length === 0 || q.expectationIds?.length === 0) return []
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
+      .add((p) => `id = ${p}`, q.id)
       .add((p) => `movement_id = ${p}`, q.movementId)
       .add((p) => `movement_id = ANY(${p}::text[])`, q.movementIds === undefined ? undefined : [...q.movementIds])
       .add((p) => `expectation_id = ${p}`, q.expectationId)
       .add((p) => `expectation_id = ANY(${p}::text[])`, q.expectationIds === undefined ? undefined : [...q.expectationIds])
-    return (await this.run<AllocationRow>(`SELECT * FROM ${this.s}.allocations${w} ORDER BY seq`, w.params)).map(
+    return (await this.run<AllocationRow>(`SELECT * FROM ${this.s}.allocations${w}${q.includeReversed ? '' : ' AND reversed_at IS NULL'} ORDER BY seq`, w.params)).map(
       toAllocation,
     )
   }
@@ -454,6 +487,7 @@ class PgReader implements StoreReader {
 
   async listExceptions(q: ExceptionQuery): Promise<ExceptionRecord[]> {
     if (q.ids?.length === 0 || q.movementIds?.length === 0 || q.expectationIds?.length === 0) return []
+    const desc = q.order === 'desc'
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `id = ANY(${p}::text[])`, q.ids === undefined ? undefined : [...q.ids])
@@ -463,8 +497,8 @@ class PgReader implements StoreReader {
       .add((p) => `movement_id = ANY(${p}::text[])`, q.movementIds === undefined ? undefined : [...q.movementIds])
       .add((p) => `expectation_id = ${p}`, q.expectationId)
       .add((p) => `expectation_id = ANY(${p}::text[])`, q.expectationIds === undefined ? undefined : [...q.expectationIds])
-      .add((p) => `seq > ${p}`, q.afterSeq)
-    const sql = `SELECT * FROM ${this.s}.exceptions${w} ORDER BY seq${w.limit(q.limit)}`
+      .add((p) => (desc ? `seq < ${p}` : `seq > ${p}`), q.afterSeq)
+    const sql = `SELECT * FROM ${this.s}.exceptions${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`
     return (await this.run<ExceptionRow>(sql, w.params)).map(toException)
   }
 
@@ -553,13 +587,15 @@ class PgReader implements StoreReader {
 
   async listJournalEntries(q: JournalQuery): Promise<JournalEntry[]> {
     if (q.movementIds?.length === 0) return []
+    const desc = q.order === 'desc'
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `movement_id = ${p}`, q.movementId)
       .add((p) => `movement_id = ANY(${p}::text[])`, q.movementIds === undefined ? undefined : [...q.movementIds])
-      .add((p) => `seq > ${p}`, q.afterSeq)
+      .add((p) => (desc ? `seq < ${p}` : `seq > ${p}`), q.afterSeq)
       .add((p) => `effective_at >= ${p}`, q.effectiveFrom)
       .add((p) => `effective_at < ${p}`, q.effectiveBefore)
+      .add((p) => `posted_at < ${p}`, q.postedBefore)
       .add(
         (p) => `EXISTS (SELECT 1 FROM ${this.s}.journal_lines l WHERE l.entry_id = ${this.s}.journal_entries.id AND l.account = ${p})`,
         q.account,
@@ -569,7 +605,7 @@ class PgReader implements StoreReader {
         q.entityId,
       )
     const entries = await this.run<JournalEntryRow>(
-      `SELECT * FROM ${this.s}.journal_entries${w} ORDER BY seq${w.limit(q.limit)}`,
+      `SELECT * FROM ${this.s}.journal_entries${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`,
       w.params,
     )
     if (entries.length === 0) return []
@@ -643,6 +679,17 @@ class PgReader implements StoreReader {
     return rows.map(toRewind)
   }
 
+  async rematchWindow(k: CursorKey) {
+    const sql = `SELECT
+      (SELECT value FROM ${this.s}.cursors WHERE tenant_id = $1 AND network = $2 AND source = $3 AND account = $4) AS saved,
+      (SELECT MAX(seq) FROM ${this.s}.events WHERE tenant_id = $5 AND type IN ('expectation.created','expectation.amended')) AS latest,
+      (SELECT pruned_through FROM ${this.s}.event_prune_state WHERE tenant_id = $6) AS pruned`
+    const args = [k.tenantId, k.network, k.source, k.account, k.tenantId, k.tenantId]
+    const [row] = await this.run<{ saved: string | null; latest: number | null; pruned: number | null }>(sql, args)
+    const pruned = Number(row!.pruned ?? 0)
+    return { position: row!.saved == null ? null : Number(row!.saved), latest: Math.max(pruned, Number(row!.latest ?? 0)), pruned }
+  }
+
   async getCursor(k: CursorKey): Promise<string | null> {
     const [row] = await this.run<{ value: string | null }>(
       `SELECT value FROM ${this.s}.cursors WHERE tenant_id = $1 AND network = $2 AND source = $3 AND account = $4`,
@@ -651,17 +698,12 @@ class PgReader implements StoreReader {
     return row?.value ?? null
   }
 
-  async getNetwork(label: string): Promise<{ passphrase: string; anchorLedger: number; anchorHash: string } | undefined> {
-    const [row] = await this.run<{ passphrase: string; anchor_ledger: number; anchor_hash: string }>(
-      `SELECT passphrase, anchor_ledger, anchor_hash FROM ${this.s}.networks WHERE label = $1`,
+  async getNetwork(label: string): Promise<NetworkPin | null> {
+    const [row] = await this.run<{ label: string; passphrase: string; pinned_at: Date }>(
+      `SELECT label, passphrase, pinned_at FROM ${this.s}.networks WHERE label = $1`,
       [label],
     )
-    if (row === undefined) return undefined
-    return {
-      passphrase: row.passphrase,
-      anchorLedger: row.anchor_ledger,
-      anchorHash: row.anchor_hash,
-    }
+    return row === undefined ? null : { label: row.label, passphrase: row.passphrase, pinnedAt: new Date(row.pinned_at) }
   }
 
   async findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null> {
@@ -707,6 +749,32 @@ class PgReader implements StoreReader {
     })
   }
 
+  async listJournalPeriodHistory(tenantId: string): Promise<JournalPeriodAction[]> {
+    const rows = await this.run<{
+      action: 'close' | 'reopen'
+      closed_through: Date | null
+      note: string | null
+      reason: string | null
+      accepted_open: string | null
+      blocker_counts: unknown
+      created_at: Date
+    }>(
+      `SELECT action, closed_through, note, reason, accepted_open, blocker_counts, created_at
+       FROM ${this.s}.journal_period_actions WHERE tenant_id = $1 ORDER BY seq`,
+      [tenantId],
+    )
+    return rows.map((row) => ({
+      tenantId,
+      action: row.action,
+      through: row.closed_through,
+      note: row.note,
+      reason: row.reason,
+      acceptedOpen: row.accepted_open,
+      blockerCounts: periodBlockerCounts(row.blocker_counts),
+      at: row.created_at,
+    }))
+  }
+
   async listRefundLinks(q: RefundQuery): Promise<RefundLink[]> {
     if (q.movementIds?.length === 0) return []
     const w=new Where().add(p=>`tenant_id = ${p}`,q.tenantId)
@@ -747,6 +815,84 @@ class PgReader implements StoreReader {
     sql += ' ORDER BY price_timestamp ASC'
     const rows = await this.run<MovementValuationRow>(sql, params)
     return rows.map(toValuation)
+  }
+
+  async listApiWrites(q: ApiWriteQuery): Promise<ApiWriteAuditEntry[]> {
+    const desc = q.order === 'desc'
+    const w = new Where()
+      .add((p) => `s.tenant_id = ${p}`, q.tenantId)
+      .add(() => `s.phase = 'started'`, true)
+      .add((p) => `s.key_id = ${p}`, q.keyId)
+      .add((p) => `COALESCE(f.subject_id, s.subject_id) = ${p}`, q.subjectId)
+      .add((p) => `s.operation_id = ${p}`, q.operationId)
+      .add((p) => `s.occurred_at >= ${p}`, q.from)
+      .add((p) => `s.occurred_at < ${p}`, q.to)
+      .add((p) => (desc ? `s.seq < ${p}` : `s.seq > ${p}`), q.afterSeq)
+    const rows = await this.run<{
+      seq: string | number
+      request_id: string
+      tenant_id: string
+      started_at: Date
+      finished_at: Date | null
+      key_id: string
+      key_label: string | null
+      method: 'POST' | 'DELETE'
+      operation_id: string
+      subject_id: string | null
+      body_sha256: string | null
+      status_code: number | null
+      problem_code: string | null
+    }>(
+      `SELECT s.seq AS seq, s.request_id AS request_id, s.tenant_id AS tenant_id,
+              s.occurred_at AS started_at, f.occurred_at AS finished_at,
+              s.key_id AS key_id, s.key_label AS key_label, s.method AS method,
+              s.operation_id AS operation_id, COALESCE(f.subject_id, s.subject_id) AS subject_id,
+              s.body_sha256 AS body_sha256, f.status_code AS status_code, f.problem_code AS problem_code
+         FROM ${this.s}.api_writes s
+         LEFT JOIN ${this.s}.api_writes f
+           ON f.tenant_id = s.tenant_id AND f.request_id = s.request_id AND f.phase = 'finished'
+        ${w}
+        ORDER BY s.seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`,
+      w.params,
+    )
+    return rows.map((row) =>
+      Object.freeze({
+        seq: Number(row.seq),
+        requestId: row.request_id,
+        tenantId: row.tenant_id,
+        startedAt: row.started_at,
+        finishedAt: row.finished_at,
+        keyId: row.key_id,
+        keyLabel: row.key_label,
+        method: row.method,
+        operationId: row.operation_id,
+        subjectId: row.subject_id,
+        bodySha256: row.body_sha256,
+        statusCode: row.status_code,
+        problemCode: row.problem_code,
+      }),
+    )
+  }
+}
+
+function addPgAmountFilters(
+  w: Where,
+  q: { readonly amount?: Money; readonly minAmount?: Money; readonly maxAmount?: Money },
+): void {
+  if (q.amount !== undefined) {
+    w.add((p) => `asset = ${p}`, q.amount.asset)
+    w.add((p) => `decimals = ${p}`, q.amount.decimals)
+    w.add((p) => `amount = ${p}::numeric`, q.amount.raw.toString())
+  }
+  if (q.minAmount !== undefined) {
+    w.add((p) => `asset = ${p}`, q.minAmount.asset)
+    w.add((p) => `decimals = ${p}`, q.minAmount.decimals)
+    w.add((p) => `amount >= ${p}::numeric`, q.minAmount.raw.toString())
+  }
+  if (q.maxAmount !== undefined) {
+    w.add((p) => `asset = ${p}`, q.maxAmount.asset)
+    w.add((p) => `decimals = ${p}`, q.maxAmount.decimals)
+    w.add((p) => `amount <= ${p}::numeric`, q.maxAmount.raw.toString())
   }
 }
 
@@ -808,6 +954,16 @@ const isUniqueViolation = (err: unknown, constraint: string): boolean =>
   (err as { code?: string }).code === '23505' &&
   (err as { constraint?: string }).constraint === constraint
 
+/** Blocker counts arrive as parsed JSON (jsonb): keep non-negative integers only. */
+function periodBlockerCounts(raw: unknown): Readonly<Record<string, number>> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  const out: Record<string, number> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 0) out[key] = value
+  }
+  return out
+}
+
 class PgTx extends PgReader implements StoreTx {
   private open = true
   private savepoints = 0
@@ -846,13 +1002,19 @@ class PgTx extends PgReader implements StoreTx {
     return this.getJournalPeriod(tenantId)
   }
 
-  async closeJournalPeriod(tenantId: string, through: Date, note: string | null): Promise<void> {
-    checkJournalPeriodClose(tenantId, through, note)
-    await this.lockJournalPeriod(tenantId)
+  async closeJournalPeriod(
+    tenantId: string,
+    through: Date,
+    note: string | null,
+    acceptedOpen?: string | null,
+    blockerCounts?: Readonly<Record<string, number>>,
+  ): Promise<void> {
+    const current = await this.lockJournalPeriod(tenantId)
+    checkJournalPeriodClose(tenantId, through, note, current?.through ?? null, acceptedOpen ?? null)
     await this.run(
-      `INSERT INTO ${this.s}.journal_period_actions (tenant_id, action, closed_through, note, reason, created_at)
-       VALUES ($1, 'close', $2, $3, NULL, $4)`,
-      [tenantId, through, note, this.now()],
+      `INSERT INTO ${this.s}.journal_period_actions (tenant_id, action, closed_through, note, reason, accepted_open, blocker_counts, created_at)
+       VALUES ($1, 'close', $2, $3, NULL, $4, $5::jsonb, $6)`,
+      [tenantId, through, note, acceptedOpen ?? null, JSON.stringify(blockerCounts ?? {}), this.now()],
     )
   }
 
@@ -860,8 +1022,8 @@ class PgTx extends PgReader implements StoreTx {
     const period = await this.lockJournalPeriod(tenantId)
     checkJournalPeriodReopen(tenantId, reason, period !== null)
     await this.run(
-      `INSERT INTO ${this.s}.journal_period_actions (tenant_id, action, closed_through, note, reason, created_at)
-       VALUES ($1, 'reopen', NULL, NULL, $2, $3)`,
+      `INSERT INTO ${this.s}.journal_period_actions (tenant_id, action, closed_through, note, reason, accepted_open, blocker_counts, created_at)
+       VALUES ($1, 'reopen', NULL, NULL, $2, NULL, '{}'::jsonb, $3)`,
       [tenantId, reason, this.now()],
     )
   }
@@ -907,7 +1069,7 @@ class PgTx extends PgReader implements StoreTx {
       }))
       await this.run(
         `INSERT INTO ${this.s}.events (id, tenant_id, type, subject_id, payload, created_at)
-         SELECT id, tenant_id, type, subject_id, payload::jsonb, created_at
+         SELECT id, tenant_id, type, subject_id, payload, created_at
            FROM jsonb_to_recordset($1::jsonb) AS x(
              ordinal integer, id text, tenant_id text, type text,
              subject_id text, payload text, created_at timestamptz
@@ -924,13 +1086,19 @@ class PgTx extends PgReader implements StoreTx {
     return movement
   }
 
-  private async lockExpectation(tenantId: string, id: string): Promise<Expectation> {
+  override async getExpectation(tenantId: string, id: string, lock = false): Promise<Expectation | null> {
+    if (!lock) return super.getExpectation(tenantId, id)
     const [row] = await this.run<ExpectationRow>(
       `SELECT * FROM ${this.s}.expectations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
       [tenantId, id],
     )
-    if (row === undefined) throw new NotFoundError('expectation', id)
-    return toExpectation(row)
+    return row === undefined ? null : toExpectation(row)
+  }
+
+  private async lockExpectation(tenantId: string, id: string): Promise<Expectation> {
+    const e = await this.getExpectation(tenantId, id, true)
+    if (!e) throw new NotFoundError('expectation', id)
+    return e
   }
 
   /** A locking read: the movement is held until the transaction ends. */
@@ -1028,6 +1196,35 @@ class PgTx extends PgReader implements StoreTx {
       for (const { id, at } of uses) {
         await run(`UPDATE ${this.s}.api_keys SET last_used_at = GREATEST(COALESCE(last_used_at, 'epoch'), $2) WHERE id = $1`, [id, at])
       }
+    })
+  }
+
+  async insertApiWrite(input: NewApiWriteRow): Promise<ApiWriteRow> {
+    const [row] = await this.run<{ seq: string | number }>(
+      `INSERT INTO ${this.s}.api_writes (
+         request_id, phase, tenant_id, occurred_at, key_id, key_label,
+         method, operation_id, subject_id, body_sha256, status_code, problem_code
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       RETURNING seq`,
+      [
+        input.requestId,
+        input.phase,
+        input.tenantId,
+        input.occurredAt,
+        input.keyId,
+        input.keyLabel,
+        input.method,
+        input.operationId,
+        input.subjectId,
+        input.bodySha256,
+        input.statusCode,
+        input.problemCode,
+      ],
+    )
+    return Object.freeze({
+      ...input,
+      seq: Number(row!.seq),
+      occurredAt: new Date(input.occurredAt.getTime()),
     })
   }
 
@@ -1262,6 +1459,21 @@ class PgTx extends PgReader implements StoreTx {
     return record
   }
 
+  async pinNetwork(pin: { readonly label: string; readonly passphrase: string }): Promise<void> {
+    await this.run(`INSERT INTO ${this.s}.networks (label, passphrase, pinned_at) VALUES ($1, $2, now()) ON CONFLICT (label) DO NOTHING`, [pin.label, pin.passphrase])
+  }
+
+  async insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void> {
+    for(const r of records){
+      const movement=await this.getMovement(r.tenantId,r.movementId)
+      if(movement===null||movement.network!==r.network) throw new Error('source record movement is missing or outside its tenant/network')
+      const [row]=await this.run<{id:string}>(`INSERT INTO ${this.s}.source_records(tenant_id,network,kind,horizon_id,digest,json,first_seen_at)
+        VALUES($1,$2,$3,$4,$5,$6::jsonb,$7) ON CONFLICT(tenant_id,network,kind,horizon_id,digest) DO UPDATE SET digest=EXCLUDED.digest RETURNING id`,
+      [r.tenantId,r.network,r.kind,r.id,r.digest,JSON.stringify(r.json),r.firstSeenAt])
+      await this.run(`INSERT INTO ${this.s}.movement_source_records(tenant_id,movement_id,source_record_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,[r.tenantId,r.movementId,row!.id])
+    }
+  }
+
   async insertMovements(batch: readonly NewMovement[]): Promise<InsertMovementsResult> {
     batch.forEach(assertValidNewMovement)
     if (batch.length === 0) return { inserted: [], duplicates: [], conflicts: [] }
@@ -1307,7 +1519,7 @@ class PgTx extends PgReader implements StoreTx {
     const entityKey = (tenantId: string, id: string) => `${tenantId}\0${id}`
     const entityChecks = new Map<string, { tenant_id: string; id: string }>()
     for (let i = 0; i < batch.length; i++) {
-      const entityId = entityIds[i]
+      const entityId = entityIds[i]!
       if (entityId !== null) {
         const k = entityKey(batch[i]!.tenantId, entityId)
         if (!entityChecks.has(k)) entityChecks.set(k, { tenant_id: batch[i]!.tenantId, id: entityId })
@@ -1479,12 +1691,22 @@ class PgTx extends PgReader implements StoreTx {
     const [row] = await this.run<ScheduleRow>(
       `INSERT INTO ${this.s}.schedules (
          id, tenant_id, reference_pattern, account, direction, asset, decimals, amount,
-         memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16,$17,$18)
+         memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at, due_after_days, expires_after_days
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16,$17,$18,$19,$20)
        RETURNING *`,
-      [this.ids(), n.tenantId, n.referencePattern, n.account, n.direction ?? 'credit', n.amount.asset, n.amount.decimals, n.amount.raw.toString(), memoType, memoValue, memoText, JSON.stringify(n.payers ?? []), JSON.stringify(n.cadence), n.startAt, n.endAt ?? null, null, now, now],
+      [this.ids(), n.tenantId, n.referencePattern, n.account, n.direction ?? 'credit', n.amount.asset, n.amount.decimals, n.amount.raw.toString(), memoType, memoValue, memoText, JSON.stringify(n.payers ?? []), JSON.stringify(n.cadence), n.startAt, n.endAt ?? null, null, now, now, n.dueAfterDays ?? 0, n.expiresAfterDays ?? null],
     )
     return toSchedule(row!)
+  }
+
+  async advanceSchedule(tenantId: string, id: string, through: Date): Promise<boolean> {
+    const [row] = await this.run<ScheduleRow>(
+      `SELECT * FROM ${this.s}.schedules WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, id],
+    )
+    if (!row || row.ended_at || (row.generated_through && row.generated_through >= through)) return false
+    await this.run(`UPDATE ${this.s}.schedules SET generated_through = $1 WHERE tenant_id = $2 AND id = $3`,
+      [through, tenantId, id])
+    return true
   }
 
   async endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule> {
@@ -1502,7 +1724,7 @@ class PgTx extends PgReader implements StoreTx {
         assertValidNewExpectation(batch[i]!)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        if (err instanceof ValidationError) throw new ValidationError(`expectation at index ${i}: ${msg}`)
+        if (err instanceof ValidationError) throw new ValidationError(`expectation at index ${i}`, msg)
         throw new Error(`expectation at index ${i}: ${msg}`)
       }
     }
@@ -1681,37 +1903,59 @@ class PgTx extends PgReader implements StoreTx {
         expires_at: n.expiresAt == null ? null : n.expiresAt.toISOString(),
         status: 'open',
         metadata: JSON.stringify(n.metadata ?? {}),
+        schedule_id: n.scheduleId ?? null,
+        schedule_period: n.schedulePeriod ?? null,
         fingerprint_suffix: fingerprintSuffix == null ? null : fingerprintSuffix.toString(),
         created_at: now,
         updated_at: now,
       }
     })
 
+    // The pre-checks above cannot see rows another transaction has not committed yet; the unique
+    // indexes catch those. Insert under a savepoint so such a refusal leaves this transaction usable.
     const createdRows: ExpectationRow[] = []
-    for (let i = 0; i < rowsToInsert.length; i += 1_000) {
-      const chunk = rowsToInsert.slice(i, i + 1_000)
-      const inserted = await this.run<ExpectationRow>(
-        `INSERT INTO ${this.s}.expectations (
-           id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
-           memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata,
-           fingerprint_suffix, created_at, updated_at
-         )
-         SELECT id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
-                memo_type, memo_value,
-                CASE WHEN memo_text IS NULL THEN NULL ELSE decode(memo_text, 'base64') END,
-                payers, due_at, expires_at, status, metadata::jsonb, fingerprint_suffix, created_at, updated_at
-           FROM jsonb_to_recordset($1::jsonb) AS x(
-             ordinal integer, id text, tenant_id text, reference text, account text, direction text,
-             asset text, decimals integer, amount numeric, muxed_id numeric,
-             memo_type text, memo_value text, memo_text text, payers text[],
-             due_at timestamptz, expires_at timestamptz, status text, metadata text,
-             fingerprint_suffix numeric, created_at timestamptz, updated_at timestamptz
+    const savepoint = `nostro_${++this.savepoints}`
+    await this.run(`SAVEPOINT ${savepoint}`)
+    try {
+      for (let i = 0; i < rowsToInsert.length; i += 1_000) {
+        const chunk = rowsToInsert.slice(i, i + 1_000)
+        const inserted = await this.run<ExpectationRow>(
+          `INSERT INTO ${this.s}.expectations (
+             id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
+             memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata, schedule_id, schedule_period,
+             fingerprint_suffix, created_at, updated_at
            )
-          ORDER BY ordinal
-         RETURNING *`,
-        [JSON.stringify(chunk)],
-      )
-      createdRows.push(...inserted)
+           SELECT id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
+                  memo_type, memo_value,
+                  CASE WHEN memo_text IS NULL THEN NULL ELSE decode(memo_text, 'base64') END,
+                  payers, due_at, expires_at, status, metadata::jsonb, schedule_id, schedule_period, fingerprint_suffix, created_at, updated_at
+             FROM jsonb_to_recordset($1::jsonb) AS x(
+               ordinal integer, id text, tenant_id text, reference text, account text, direction text,
+               asset text, decimals integer, amount numeric, muxed_id numeric,
+               memo_type text, memo_value text, memo_text text, payers text[],
+               due_at timestamptz, expires_at timestamptz, status text, metadata text, schedule_id text, schedule_period text,
+               fingerprint_suffix numeric, created_at timestamptz, updated_at timestamptz
+             )
+            ORDER BY ordinal
+           RETURNING *`,
+          [JSON.stringify(chunk)],
+        )
+        createdRows.push(...inserted)
+      }
+      await this.run(`RELEASE SAVEPOINT ${savepoint}`)
+    } catch (err) {
+      await this.run(`ROLLBACK TO SAVEPOINT ${savepoint}`)
+      if (isUniqueViolation(err, 'expectations_reference_unique')) {
+        const n = batch.length === 1 ? batch[0]! : undefined
+        throw new ConstraintError(
+          'expectation_reference_unique',
+          n === undefined ? 'a reference in this batch already exists in this tenant' : `reference ${JSON.stringify(n.reference)} already exists in this tenant`,
+        )
+      }
+      if (isUniqueViolation(err, 'expectation_muxed_id_unique')) {
+        throw new ConstraintError('expectation_muxed_id_unique', 'a muxed id in this batch is already used on its account')
+      }
+      throw err
     }
 
     const indexRows: { tenant_id: string; normalized: string; expectation_id: string }[] = []
@@ -1753,6 +1997,7 @@ class PgTx extends PgReader implements StoreTx {
     )
     const next = toExpectation(row!)
     await this.emit(expectationChanged(next, null))
+    await closeExpiry(this, e, next.status)
     return next
   }
 
@@ -1800,7 +2045,21 @@ class PgTx extends PgReader implements StoreTx {
       )
     }
     await this.emit(expectationAmended(saved, e, reason))
+    await closeExpiry(this, e, saved.status, saved.expiresAt)
     return saved
+  }
+
+  async reverseAllocation(tenantId: string, id: string, reason: string): Promise<Allocation> {
+    const { movement, allocation } = await reversalInputs(this, tenantId, id, reason)
+    const e = await this.lockExpectation(tenantId, allocation.expectationId)
+    const now = this.now()
+    await this.run(`UPDATE ${this.s}.allocations SET reversed_at = $1, reversal_reason = $2 WHERE tenant_id = $3 AND id = $4 AND reversed_at IS NULL`, [now, reason, tenantId, id])
+    const remaining = await this.listAllocations({ tenantId, expectationId: e.id })
+    const status = remaining.length ? 'partially_paid' : 'open'
+    await this.run(`UPDATE ${this.s}.expectations SET status = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4`, [status, now, tenantId, e.id])
+    const reversed = { ...allocation, reversedAt: now, reversalReason: reason }
+    await this.emit(allocationReversed(reversed, { ...e, status, updatedAt: now }, movement))
+    return reversed
   }
 
   async allocate(n: NewAllocation): Promise<Allocation> {
@@ -1842,6 +2101,7 @@ class PgTx extends PgReader implements StoreTx {
     )
     const allocation = toAllocation(row!)
     if (status !== e.status) await this.emit(expectationChanged(toExpectation(updated!), allocation))
+    await closeExpiry(this, e, status)
     return allocation
   }
 
@@ -2396,8 +2656,8 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
             ])
             break
           case 'account_opening':
-            await exec(`INSERT INTO ${this.s}.account_openings (id, tenant_id, network, account, asset, decimals, amount, effective_at, note, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
-              rec.data.id, tenantId, rec.data.network, rec.data.account, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.effectiveAt, rec.data.note, rec.data.createdAt,
+            await exec(`INSERT INTO ${this.s}.account_openings (id, tenant_id, network, account, ledger, occurred_at, balances_json, note, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [
+              rec.data.id, tenantId, rec.data.network, rec.data.account, rec.data.ledger, rec.data.occurredAt, JSON.stringify(rec.data.balances.map(storedOpeningBalance)), rec.data.note, rec.data.createdAt,
             ])
             break
           case 'watched_account':
@@ -2412,15 +2672,15 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
             break
           case 'schedule': {
             const [mt, mv, mb] = memoColumns(rec.data.memo)
-            await exec(`INSERT INTO ${this.s}.schedules (id, tenant_id, reference_pattern, account, direction, asset, decimals, amount, memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`, [
-              rec.data.id, tenantId, rec.data.referencePattern, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), JSON.stringify(rec.data.cadence), rec.data.startAt, rec.data.endAt, rec.data.endedAt, rec.data.createdAt, rec.data.updatedAt,
+            await exec(`INSERT INTO ${this.s}.schedules (id, tenant_id, reference_pattern, account, direction, asset, decimals, amount, memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at, due_after_days, expires_after_days, generated_through) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`, [
+              rec.data.id, tenantId, rec.data.referencePattern, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), JSON.stringify(rec.data.cadence), rec.data.startAt, rec.data.endAt, rec.data.endedAt, rec.data.createdAt, rec.data.updatedAt, rec.data.dueAfterDays, rec.data.expiresAfterDays, rec.data.generatedThrough,
             ])
             break
           }
           case 'expectation': {
             const [mt, mv, mb] = memoColumns(rec.data.memo)
-            await exec(`INSERT INTO ${this.s}.expectations (id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id, memo_type, memo_value, memo_text, payers, due_at, expires_at, status, cancel_reason, metadata, fingerprint_suffix, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`, [
-              rec.data.id, tenantId, rec.data.reference, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, [...rec.data.payers], rec.data.dueAt, rec.data.expiresAt, rec.data.status, rec.data.cancelReason, JSON.stringify(rec.data.metadata), rec.data.fingerprintSuffix == null ? null : rec.data.fingerprintSuffix.toString(), rec.data.createdAt, rec.data.updatedAt,
+            await exec(`INSERT INTO ${this.s}.expectations (id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id, memo_type, memo_value, memo_text, payers, due_at, expires_at, status, cancel_reason, metadata, fingerprint_suffix, created_at, updated_at, schedule_id, schedule_period) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`, [
+              rec.data.id, tenantId, rec.data.reference, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, [...rec.data.payers], rec.data.dueAt, rec.data.expiresAt, rec.data.status, rec.data.cancelReason, JSON.stringify(rec.data.metadata), rec.data.fingerprintSuffix == null ? null : rec.data.fingerprintSuffix.toString(), rec.data.createdAt, rec.data.updatedAt, rec.data.scheduleId ?? null, rec.data.schedulePeriod ?? null,
             ])
             for (const normalized of expectationReferenceKeys(rec.data.reference, rec.data.memo)) {
               await exec(`INSERT INTO ${this.s}.expectation_reference_index (tenant_id, normalized, expectation_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [
@@ -2452,9 +2712,12 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
             ])
             break
           case 'internal_transfer_link':
-            await exec(`INSERT INTO ${this.s}.internal_transfer_links (id, tenant_id, network, tx_hash, credit_movement_id, debit_movement_id, same_entity, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, [
+            await exec(`INSERT INTO ${this.s}.internal_transfer_links (id, tenant_id, network, tx_hash, movement_a, movement_b, same_entity, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, [
               rec.data.id, tenantId, rec.data.network, rec.data.txHash, rec.data.movementIds[0], rec.data.movementIds[1], rec.data.sameEntity, rec.data.createdAt,
             ])
+            break
+          case 'movement_source_record':
+            await tx.insertMovementSourceRecords([{ ...rec.data, tenantId }])
             break
           case 'refund_link':
             await exec(`INSERT INTO ${this.s}.refund_links (id, tenant_id, credit_movement_id, refund_movement_id, asset, decimals, amount, residual_amount, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [
@@ -2462,13 +2725,13 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
             ])
             break
           case 'movement_valuation':
-            await exec(`INSERT INTO ${this.s}.movement_valuations (id, tenant_id, movement_id, base_asset, base_decimals, base_amount, rate, rate_source, valued_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
-              rec.data.id, tenantId, rec.data.movementId, rec.data.baseAsset, rec.data.baseAmount.decimals, rec.data.baseAmount.raw.toString(), rec.data.rate, rec.data.rateSource, rec.data.valuedAt, rec.data.createdAt,
+            await exec(`INSERT INTO ${this.s}.movement_valuations (tenant_id, movement_id, reporting_asset, price_n, price_d, price_source, price_timestamp, decimals, value, valued_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
+              tenantId, rec.data.movementId, rec.data.reportingAsset, rec.data.priceNumerator.toString(), rec.data.priceDenominator.toString(), rec.data.priceSource, rec.data.priceTimestamp, rec.data.value.decimals, rec.data.value.raw.toString(), rec.data.valuedAt,
             ])
             break
           case 'journal_period':
             await exec(`INSERT INTO ${this.s}.journal_period_actions (tenant_id, action, closed_through, note, reason, created_at) VALUES ($1, 'close', $2, $3, NULL, $4)`, [
-              tenantId, rec.data.closedThrough, rec.data.note, rec.data.closedAt,
+              tenantId, rec.data.through, rec.data.note, rec.data.closedAt,
             ])
             break
           case 'journal_entry': {
@@ -2489,8 +2752,8 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
             deferredBatches.push(rec.data)
             break
           case 'accrual_mode':
-            await exec(`INSERT INTO ${this.s}.accrual_modes (tenant_id, enabled, updated_at) VALUES ($1, $2, $3) ON CONFLICT (tenant_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = EXCLUDED.updated_at`, [
-              tenantId, rec.data.enabled, this.now(),
+            await exec(`INSERT INTO ${this.s}.accrual_modes (tenant_id, active) VALUES ($1, $2) ON CONFLICT (tenant_id) DO UPDATE SET active = EXCLUDED.active`, [
+              tenantId, rec.data.enabled,
             ])
             break
           case 'event': {
@@ -2516,16 +2779,7 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
         }
       }
 
-      const mapEventSeq = (oldSeq: number): number => {
-        if (oldSeq === 0) return 0
-        const mapped = eventSeqMap.get(oldSeq)
-        if (mapped !== undefined) return mapped
-        let best = 0
-        for (const [o, n] of eventSeqMap) {
-          if (o <= oldSeq) best = n
-        }
-        return best
-      }
+      const mapEventSeq = eventSeqMapper(eventSeqMap)
 
       if (deferredPruneThrough !== null) {
         await exec(`INSERT INTO ${this.s}.event_prune_state (tenant_id, pruned_through) VALUES ($1, $2) ON CONFLICT (tenant_id) DO UPDATE SET pruned_through = EXCLUDED.pruned_through`, [
@@ -2533,19 +2787,17 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
         ])
       }
       for (const c of deferredCursors) {
-        const val = c.network === 'event' && c.source === 'webhook'
-          ? String(mapEventSeq(Number(c.value)))
-          : c.value
-        await exec(`INSERT INTO ${this.s}.cursors (tenant_id, network, source, account, cursor, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, network, source, account) DO UPDATE SET cursor = EXCLUDED.cursor`, [
-          tenantId, c.network, c.source, c.account, val, this.now(),
+        const val = isOutboxCursor(c) ? String(mapEventSeq(Number(c.value))) : c.value
+        await exec(`INSERT INTO ${this.s}.cursors (tenant_id, network, source, account, value) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, network, source, account) DO UPDATE SET value = EXCLUDED.value`, [
+          tenantId, c.network, c.source, c.account, val,
         ])
       }
-      for (const a of deferredAttempts) {
-        await exec(`INSERT INTO ${this.s}.webhook_delivery_attempts (id, tenant_id, consumer, event_id, event_seq, at, http_status, error, duration_ms, outcome) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
+      for (const a of oldestFirst(deferredAttempts)) {
+        await exec(`INSERT INTO ${this.s}.webhook_delivery_attempts (id, tenant_id, consumer, event_id, event_seq, attempt_at, http_status, error, duration_ms, outcome) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
           a.id, tenantId, a.consumer, a.eventId, mapEventSeq(a.eventSeq), a.at, a.httpStatus, a.error, a.durationMs, a.outcome,
         ])
       }
-      for (const r of deferredRewinds) {
+      for (const r of oldestFirst(deferredRewinds)) {
         await exec(`INSERT INTO ${this.s}.webhook_rewinds (id, tenant_id, consumer, from_seq, to_seq, actor, at) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [
           r.id, tenantId, r.consumer, mapEventSeq(r.fromSeq), mapEventSeq(r.toSeq), r.actor, r.at,
         ])

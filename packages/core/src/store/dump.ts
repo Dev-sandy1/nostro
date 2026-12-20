@@ -39,6 +39,7 @@ import {
   scheduleJson,
 } from '../model/json.js'
 import { Money } from '../money/index.js'
+import type { AssetId } from '../money/index.js'
 import { checkMovement } from '../invariants/movement.js'
 import type { DeliveryAttempt, Rewind } from './delivery.js'
 import type { OutboxEvent } from './events.js'
@@ -46,6 +47,7 @@ import { eventCursorKey } from './events.js'
 import type {
   ExportBatch,
   JournalPeriod,
+  MovementSourceRecord,
   RefundLink,
   Store,
   StoreReader,
@@ -65,6 +67,7 @@ export const DUMP_RECORD_TYPES = [
   'expectation',
   'movement',
   'allocation',
+  'movement_source_record',
   'exception',
   'decision',
   'internal_transfer_link',
@@ -93,6 +96,7 @@ export type DumpRecord =
   | { readonly kind: 'expectation'; readonly data: Expectation }
   | { readonly kind: 'movement'; readonly data: Movement }
   | { readonly kind: 'allocation'; readonly data: Allocation }
+  | { readonly kind: 'movement_source_record'; readonly data: Omit<MovementSourceRecord, 'tenantId'> & { readonly tenantId?: string } }
   | { readonly kind: 'exception'; readonly data: ExceptionRecord }
   | { readonly kind: 'decision'; readonly data: DecisionRecord }
   | { readonly kind: 'internal_transfer_link'; readonly data: InternalTransferLink }
@@ -144,10 +148,14 @@ function serializeRecord(record: DumpRecord): unknown {
         id: record.data.id,
         network: record.data.network,
         account: record.data.account,
-        amount: record.data.amount.toString(),
-        asset: record.data.amount.asset,
-        decimals: record.data.amount.decimals,
-        effectiveAt: record.data.effectiveAt.toISOString(),
+        ledger: record.data.ledger,
+        occurredAt: record.data.occurredAt.toISOString(),
+        balances: record.data.balances.map((b) => ({
+          amount: b.amount.toString(),
+          asset: b.amount.asset,
+          decimals: b.amount.decimals,
+          lastModifiedLedger: b.lastModifiedLedger,
+        })),
         note: record.data.note,
         createdAt: record.data.createdAt.toISOString(),
       }
@@ -166,13 +174,23 @@ function serializeRecord(record: DumpRecord): unknown {
         lastErrorAt: record.data.lastErrorAt?.toISOString() ?? null,
       }
     case 'schedule':
-      return scheduleJson(record.data)
+      return { ...scheduleJson(record.data), generatedThrough: record.data.generatedThrough?.toISOString() ?? null }
     case 'expectation':
       return { ...expectationJson(record.data), fingerprintSuffix: record.data.fingerprintSuffix?.toString() ?? null }
     case 'movement':
       return movementJson(record.data)
     case 'allocation':
       return allocationJson(record.data)
+    case 'movement_source_record':
+      return {
+        movementId: record.data.movementId,
+        network: record.data.network,
+        kind: record.data.kind,
+        id: record.data.id,
+        digest: record.data.digest,
+        json: record.data.json,
+        firstSeenAt: record.data.firstSeenAt.toISOString(),
+      }
     case 'exception':
       return exceptionJson(record.data)
     case 'decision':
@@ -199,18 +217,19 @@ function serializeRecord(record: DumpRecord): unknown {
       }
     case 'movement_valuation':
       return {
-        id: record.data.id,
         movementId: record.data.movementId,
-        baseAsset: record.data.baseAsset,
-        baseAmount: record.data.baseAmount.toString(),
-        baseDecimals: record.data.baseAmount.decimals,
-        rate: record.data.rate,
-        rateSource: record.data.rateSource,
+        reportingAsset: record.data.reportingAsset,
+        priceNumerator: record.data.priceNumerator.toString(),
+        priceDenominator: record.data.priceDenominator.toString(),
+        priceSource: record.data.priceSource,
+        priceTimestamp: record.data.priceTimestamp.toISOString(),
+        value: record.data.value.toString(),
+        valueAsset: record.data.value.asset,
+        valueDecimals: record.data.value.decimals,
         valuedAt: record.data.valuedAt.toISOString(),
-        createdAt: record.data.createdAt.toISOString(),
       }
     case 'journal_period':
-      return { closedThrough: record.data.closedThrough.toISOString(), closedAt: record.data.closedAt.toISOString(), note: record.data.note }
+      return { through: record.data.through.toISOString(), closedAt: record.data.closedAt.toISOString(), note: record.data.note }
     case 'journal_entry':
       return journalEntryJson(record.data)
     case 'export_batch':
@@ -255,6 +274,7 @@ function serializeRecord(record: DumpRecord): unknown {
     case 'rewind':
       return {
         id: record.data.id,
+        seq: record.data.seq,
         consumer: record.data.consumer,
         fromSeq: record.data.fromSeq,
         toSeq: record.data.toSeq,
@@ -278,8 +298,12 @@ function deserializeRecord(kind: DumpRecordType, raw: any, tenantId: string): Du
           tenantId,
           network: raw.network,
           account: raw.account,
-          amount: Money.parse(raw.amount, raw.asset, raw.decimals),
-          effectiveAt: new Date(raw.effectiveAt),
+          ledger: raw.ledger,
+          occurredAt: new Date(raw.occurredAt),
+          balances: (raw.balances as { amount: string; asset: AssetId; decimals: number; lastModifiedLedger: number | null }[]).map((b) => ({
+            amount: Money.parse(b.amount, b.asset, b.decimals),
+            lastModifiedLedger: b.lastModifiedLedger ?? null,
+          })),
           note: raw.note ?? null,
           createdAt: new Date(raw.createdAt),
         },
@@ -303,7 +327,7 @@ function deserializeRecord(kind: DumpRecordType, raw: any, tenantId: string): Du
         },
       }
     case 'schedule':
-      return { kind, data: scheduleFromJson(raw, tenantId) }
+      return { kind, data: { ...scheduleFromJson(raw, tenantId), generatedThrough: raw.generatedThrough ? new Date(raw.generatedThrough) : null } }
     case 'expectation': {
       const exp = expectationFromJson(raw, tenantId)
       return {
@@ -318,6 +342,20 @@ function deserializeRecord(kind: DumpRecordType, raw: any, tenantId: string): Du
       return { kind, data: movementFromJson(raw, tenantId) }
     case 'allocation':
       return { kind, data: allocationFromJson(raw, tenantId) }
+    case 'movement_source_record':
+      return {
+        kind,
+        data: {
+          tenantId,
+          movementId: raw.movementId,
+          network: raw.network,
+          kind: raw.kind,
+          id: raw.id,
+          digest: raw.digest,
+          json: raw.json,
+          firstSeenAt: new Date(raw.firstSeenAt),
+        },
+      }
     case 'exception':
       return { kind, data: exceptionFromJson(raw, tenantId) }
     case 'decision':
@@ -352,19 +390,19 @@ function deserializeRecord(kind: DumpRecordType, raw: any, tenantId: string): Du
       return {
         kind,
         data: {
-          id: raw.id,
-          tenantId,
           movementId: raw.movementId,
-          baseAsset: raw.baseAsset,
-          baseAmount: Money.parse(raw.baseAmount, raw.baseAsset, raw.baseDecimals),
-          rate: raw.rate,
-          rateSource: raw.rateSource,
+          tenantId,
+          reportingAsset: raw.reportingAsset,
+          priceNumerator: BigInt(raw.priceNumerator),
+          priceDenominator: BigInt(raw.priceDenominator),
+          priceSource: raw.priceSource,
+          priceTimestamp: new Date(raw.priceTimestamp),
+          value: Money.parse(raw.value, raw.valueAsset, raw.valueDecimals),
           valuedAt: new Date(raw.valuedAt),
-          createdAt: new Date(raw.createdAt),
         },
       }
     case 'journal_period':
-      return { kind, data: { tenantId, closedThrough: new Date(raw.closedThrough), closedAt: new Date(raw.closedAt), note: raw.note ?? null } }
+      return { kind, data: { tenantId, through: new Date(raw.through), closedAt: new Date(raw.closedAt), note: raw.note ?? null } }
     case 'journal_entry':
       return { kind, data: journalEntryFromJson(raw, tenantId) }
     case 'export_batch':
@@ -424,6 +462,7 @@ function deserializeRecord(kind: DumpRecordType, raw: any, tenantId: string): Du
         kind,
         data: {
           id: raw.id,
+          seq: raw.seq,
           tenantId,
           consumer: raw.consumer,
           fromSeq: raw.fromSeq,
@@ -496,6 +535,12 @@ export async function* dumpTenant(options: DumpTenantOptions): AsyncIterable<str
       for (const data of page) yield emitRecord({ kind: 'movement', data })
       const allocs = await store.listAllocations({ tenantId, movementIds: page.map((m) => m.id) })
       for (const data of allocs) yield emitRecord({ kind: 'allocation', data })
+      // Retained Horizon source records, with the movement each one is linked to (issue #176).
+      for (const m of page) {
+        for (const r of await store.listMovementSourceRecords(tenantId, m.id)) {
+          yield emitRecord({ kind: 'movement_source_record', data: { ...r, movementId: m.id } })
+        }
+      }
     }
     if (page.length < pageSize) break
     afterSeq = page[page.length - 1]!.seq
@@ -546,11 +591,12 @@ export async function* dumpTenant(options: DumpTenantOptions): AsyncIterable<str
     if (cVal !== null) {
       yield emitRecord({ kind: 'cursor', data: { network: key.network, source: key.source, account: key.account, value: cVal } })
     }
-    for (let afterSeq: number | undefined; ;) {
-      const page = await store.listDeliveryAttempts({ tenantId, consumer, limit: pageSize, ...(afterSeq === undefined ? {} : { afterSeq }) })
+    // Attempts come newest first, so page backwards with beforeSeq.
+    for (let beforeSeq: number | undefined; ;) {
+      const page = await store.listDeliveryAttempts({ tenantId, consumer, limit: pageSize, ...(beforeSeq === undefined ? {} : { beforeSeq }) })
       for (const data of page) yield emitRecord({ kind: 'delivery_attempt', data })
       if (page.length < pageSize) break
-      afterSeq = page[page.length - 1]!.seq
+      beforeSeq = page[page.length - 1]!.seq
     }
     for (const data of await store.listRewinds({ tenantId, consumer })) yield emitRecord({ kind: 'rewind', data })
   }
@@ -644,6 +690,34 @@ export async function loadTenant(options: LoadTenantOptions): Promise<LoadSummar
 
   const loadedCounts = await store.loadRecords(tenantId, recordStream())
   return { tenantId, counts: loadedCounts, omittedApiKeys }
+}
+
+/** True for an outbox consumer's cursor, whose value is an event seq that a load renumbers. */
+export function isOutboxCursor(cursor: { readonly network: string; readonly source: string }): boolean {
+  const outbox = eventCursorKey('', '')
+  return cursor.network === outbox.network && cursor.source === outbox.source
+}
+
+/**
+ * Map an event seq from the dumped store to the loaded one. A position whose
+ * event was pruned maps to the latest loaded event at or before it, or 0.
+ */
+export function eventSeqMapper(loaded: ReadonlyMap<number, number>): (oldSeq: number) => number {
+  return (oldSeq) => {
+    if (oldSeq === 0) return 0
+    const mapped = loaded.get(oldSeq)
+    if (mapped !== undefined) return mapped
+    let best = 0
+    for (const [o, n] of loaded) {
+      if (o <= oldSeq && n > best) best = n
+    }
+    return best
+  }
+}
+
+/** Delivery attempts and rewinds are dumped newest first; load them oldest first so their seqs keep that order. */
+export function oldestFirst<T extends { readonly seq: number }>(records: readonly T[]): T[] {
+  return [...records].sort((a, b) => a.seq - b.seq)
 }
 
 /**

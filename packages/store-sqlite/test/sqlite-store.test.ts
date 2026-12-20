@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { afterAll, describe, expect, it } from 'vitest'
-import type { StoreTx } from '@nostro-labs/nostro'
+import type { MovementSource, StoreTx } from '@nostro-labs/nostro'
 import {
   DISPOSITIONS,
   EVENT_TYPES,
@@ -12,6 +12,7 @@ import {
   JOURNAL_ENTRY_KINDS,
   LINE_ROLES,
   MOVEMENT_KINDS,
+  sweepExpectations,
   Money,
   NATIVE,
   STORE_CONTRACT_VERSION,
@@ -19,6 +20,8 @@ import {
   SchemaVersionError,
   TENANT_DELETE_ORDER,
   doctor,
+  reingest,
+  sync,
 } from '@nostro-labs/nostro'
 import { describeStoreConformance, describeStoreProperties, describeTenantAdminConformance } from '@nostro-labs/store-conformance'
 import { SqliteStore, registerJournalFunctions } from '../src/index.js'
@@ -47,6 +50,98 @@ describeStoreProperties(
   },
   { contractVersion: STORE_CONTRACT_VERSION, runs: 25, differential: true },
 )
+
+describe('reingest dry run', () => {
+  it('leaves every database table unchanged', async () => {
+    const store = await freshStore()
+    const movement = {
+      tenantId: 'dry-run', network: 'testnet', source: 'horizon', externalId: 'dry-run-horizon',
+      account: `G${'A'.repeat(55)}`, direction: 'credit' as const, kind: 'transfer' as const,
+      amount: Money.parse('1', NATIVE), ledger: 10, occurredAt: new Date('2026-10-01T00:00:00Z'),
+    }
+    const cursorKey = { tenantId: movement.tenantId, network: movement.network, source: movement.source, account: movement.account }
+    await store.transaction(async tx => {
+      await tx.insertMovements([{ ...movement, externalId: 'already-stored' }])
+      await tx.setCursor(cursorKey, 'cursor-stays')
+    })
+    const source: MovementSource = {
+      name: movement.source,
+      network: movement.network,
+      async historyWindow() { return { elderLedger: 1, latestLedger: 10 } },
+      async pull() { return { movements: [movement], cursor: 'page-end', caughtUp: true } },
+    }
+    const snapshot = () => {
+      const db = (store as unknown as { writer: Database.Database }).writer
+      const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).all() as { name: string }[]
+      return Object.fromEntries(tables.map(({ name }) => [name,
+        db.prepare(`SELECT * FROM "${name}"`).all().map(row => JSON.stringify(row)).sort(),
+      ]))
+    }
+    const before = snapshot()
+    try {
+      const report = await reingest({ store, source, tenantId: movement.tenantId, account: movement.account, from: 10, to: 10 })
+      expect(report.outcomes.map(o => o.outcome)).toEqual(['missing', 'extra'])
+      expect(snapshot()).toEqual(before)
+    } finally {
+      await store.close()
+    }
+  })
+})
+
+describe('sync with source-record retention off', () => {
+  it('writes the same rows to every table as the pre-feature batch transaction', async () => {
+    const now = () => new Date('2026-10-01T00:00:00.000Z')
+    const makeDeterministicStore = () => {
+      let id = 0
+      return new SqliteStore({ filename: freshFile(), now, ids: () => `00000000-0000-4000-8000-${String(++id).padStart(12, '0')}` })
+    }
+    const source: MovementSource = {
+      name: 'test-source',
+      network: 'testnet',
+      async pull({ tenantId, account }) {
+        return {
+          movements: [{ tenantId, network: 'testnet', source: 'test-source', externalId: 'effect-1', account,
+            direction: 'credit', kind: 'transfer', amount: Money.parse('1', NATIVE), ledger: 10,
+            occurredAt: new Date('2026-09-30T00:00:00.000Z') }],
+          cursor: 'cursor-1',
+          caughtUp: true,
+        }
+      },
+    }
+    const current = makeDeterministicStore()
+    const baseline = makeDeterministicStore()
+    await current.migrate()
+    await baseline.migrate()
+    const tenantId = 'table-snapshot'
+    const account = `G${'A'.repeat(55)}`
+    try {
+      await sync({ store: current, source, tenantId, accounts: [account] })
+
+      // Equivalent to the old sync write path: read the cursor, insert the
+      // batch, and advance the cursor in the same transaction.
+      const key = { tenantId, network: source.network, source: source.name, account }
+      const cursor = await baseline.getCursor(key)
+      const pulled = await source.pull({ tenantId, account, cursor, limit: 200 })
+      await baseline.transaction(async tx => {
+        expect(await tx.getCursor(key)).toBe(cursor)
+        await tx.insertMovements(pulled.movements)
+        if (pulled.cursor !== null && pulled.cursor !== cursor) await tx.setCursor(key, pulled.cursor)
+      })
+
+      const snapshot = (store: SqliteStore) => {
+        const db = (store as unknown as { writer: Database.Database }).writer
+        const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).all() as { name: string }[]
+        return Object.fromEntries(tables.map(({ name }) => [name,
+          db.prepare(`SELECT * FROM "${name}"`).all().map(row => JSON.stringify(row)).sort(),
+        ]))
+      }
+      expect(snapshot(current)).toEqual(snapshot(baseline))
+    } finally {
+      await current.close()
+      await baseline.close()
+    }
+  })
+})
 
 /** A store file holding one movement and its initial journal entry. */
 async function journaled(): Promise<string> {
@@ -167,6 +262,77 @@ describe('SqliteStore', () => {
     }
   })
 
+  it('retains existing allocations, positive amounts and unique live pairs across reversal migration', async () => {
+    const filename = freshFile()
+    const db = new Database(filename)
+    registerJournalFunctions(db)
+    for (const sql of MIGRATIONS.slice(0, -1)) db.exec(sql)
+    db.pragma('user_version = ' + (MIGRATIONS.length - 1))
+    db.exec(`
+      INSERT INTO movements (id, tenant_id, network, source, external_id, revision, account, direction, kind,
+        asset, decimals, amount, ledger, occurred_at, enrichment, disposition, created_at)
+      VALUES ('m', 't', 'testnet', 'horizon', 'e1', 1, 'G', 'credit', 'transfer', 'native', 7, '10', 1, 0, 'complete', 'allocated', 0);
+      INSERT INTO expectations (id, tenant_id, reference, account, direction, asset, decimals, amount, payers, status, metadata, created_at, updated_at)
+      VALUES ('e', 't', 'INV', 'G', 'credit', 'native', 7, '10', '[]', 'settled', '{}', 0, 0);
+      INSERT INTO allocations (id, tenant_id, movement_id, expectation_id, asset, decimals, amount, strategy, created_at)
+      VALUES ('original', 't', 'm', 'e', 'native', 7, '10', 'manual', 0);
+    `)
+    db.close()
+    const store = await freshStore(filename)
+    expect((await store.listAllocations({ tenantId: 't' }))[0]?.id).toBe('original')
+    await store.close()
+    const upgraded = new Database(filename)
+    registerJournalFunctions(upgraded)
+    try {
+      const insert = upgraded.prepare(`INSERT INTO allocations
+        (id, tenant_id, movement_id, expectation_id, asset, decimals, amount, strategy, created_at)
+        VALUES ('second', 't', 'm', 'e', 'native', 7, ?, 'manual', 1)`)
+      expect(() => insert.run('10')).toThrow(/UNIQUE/)
+      upgraded.exec("UPDATE allocations SET reversed_at = 1, reversal_reason = 'wrong' WHERE id = 'original'")
+      expect(() => insert.run('0')).toThrow(/CHECK/)
+      expect(() => insert.run('-1')).toThrow(/CHECK/)
+      expect(insert.run('10').changes).toBe(1)
+    } finally {
+      upgraded.close()
+    }
+  })
+
+  it('preserves dismissed expiries across the expiry index upgrade', async () => {
+    const filename = freshFile()
+    const db = new Database(filename)
+    registerJournalFunctions(db)
+    // Stop just before the expiry index upgrade; later migrations run on top of it too.
+    const upgrade = MIGRATIONS.findIndex((sql) => sql.includes('CREATE INDEX expectations_expiry'))
+    for (const sql of MIGRATIONS.slice(0, upgrade)) db.exec(sql)
+    db.pragma('user_version = ' + upgrade)
+    // Today's insertExpectation writes the schedule columns a later migration adds; lend them for the seed.
+    db.exec('ALTER TABLE expectations ADD COLUMN schedule_id TEXT; ALTER TABLE expectations ADD COLUMN schedule_period TEXT')
+    db.close()
+    const old = new SqliteStore({ filename })
+    await old.transaction(async tx => {
+      const e = await tx.insertExpectation({
+        tenantId: 't', reference: 'EXP', account: 'G' + 'A'.repeat(55),
+        amount: Money.parse('10', NATIVE), expiresAt: new Date('2026-01-01'),
+      })
+      const x = await tx.openException({
+        tenantId: 't', code: 'EXPECTATION_EXPIRED', expectationId: e.id,
+        account: e.account, amount: e.amount, detail: 'expired', evidence: { status: 'open' },
+      })
+      await tx.resolveException('t', x.id, { status: 'dismissed', note: 'seen' })
+    })
+    await old.close()
+    const seeded = new Database(filename)
+    seeded.exec('ALTER TABLE expectations DROP COLUMN schedule_id; ALTER TABLE expectations DROP COLUMN schedule_period')
+    seeded.close()
+    const store = await freshStore(filename)
+    try {
+      const report = await sweepExpectations({ store, tenantId: 't', asOf: new Date('2026-02-01') })
+      expect(report).toMatchObject({ expired: 0, skipped: 1, errors: [] })
+    } finally {
+      await store.close()
+    }
+  })
+
   it('migrates idempotently and records the schema version', async () => {
     const filename = freshFile()
     const store = new SqliteStore({ filename })
@@ -216,7 +382,7 @@ describe('SqliteStore', () => {
 
   it('refuses to edit or delete posted journal entries', async () => {
     const filename = await journaled()
-    const db = new Database(filename)
+    const db = rawDatabase(filename)
     for (const sql of [
       "UPDATE journal_entries SET description = 'edited'",
       'DELETE FROM journal_entries',
@@ -226,6 +392,13 @@ describe('SqliteStore', () => {
       expect(() => db.prepare(sql).run()).toThrow(/append-only/)
     }
     db.close()
+    // A connection without nostro's functions cannot run the delete triggers' checks, so the delete still fails.
+    const plain = rawDatabase(filename, false)
+    expect(() => plain.prepare('DELETE FROM journal_entries').run()).toThrow(/append-only|no such function/)
+    expect(() => plain.prepare('DELETE FROM journal_lines').run()).toThrow(/append-only|no such function/)
+    expect(() => plain.prepare("UPDATE journal_entries SET description = 'edited'").run()).toThrow(/append-only/)
+    expect((plain.prepare('SELECT COUNT(*) AS n FROM journal_entries').get() as { n: number }).n).toBeGreaterThan(0)
+    plain.close()
   })
 
   it('doctor() reports unbalanced data written with the checks removed', async () => {
