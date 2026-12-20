@@ -27,6 +27,7 @@ import {
   EventHistoryPrunedError,
   InvalidRewindError,
   Money,
+  NATIVE,
   NotFoundError,
   TransactionClosedError,
   ValidationError,
@@ -1880,6 +1881,76 @@ export function describeStoreConformance(
       expect(new ConstraintError('allocation_unique', 'x').code).toBe('CONSTRAINT')
       expect(new NotFoundError('movement', 'x').code).toBe('NOT_FOUND')
       expect(new TransactionClosedError().code).toBe('TX_CLOSED')
+    })
+
+    describe('memo filter, counterAmount, discovery rules and wallet limits (#181, #183, #184, #185)', () => {
+      it('filters expectations by memo type and value across text, id and hash (#185)', async () => {
+        const hashVal = 'a'.repeat(64)
+        await store.transaction(async (tx) => {
+          await tx.insertExpectation({ tenantId: T, reference: 'MEMO-T', account: ACCOUNT, amount: usdc('5'), memo: { type: 'text', value: 'ExactText' } })
+          await tx.insertExpectation({ tenantId: T, reference: 'MEMO-I', account: ACCOUNT, amount: usdc('5'), memo: { type: 'id', value: 4242n } })
+          await tx.insertExpectation({ tenantId: T, reference: 'MEMO-H', account: ACCOUNT, amount: usdc('5'), memo: { type: 'hash', value: hashVal } })
+        })
+        expect((await store.listExpectations({ tenantId: T, memo: { type: 'text', value: 'ExactText' } })).map((e) => e.reference)).toEqual(['MEMO-T'])
+        expect((await store.listExpectations({ tenantId: T, memo: { type: 'id', value: 4242n } })).map((e) => e.reference)).toEqual(['MEMO-I'])
+        expect((await store.listExpectations({ tenantId: T, memo: { type: 'hash', value: hashVal } })).map((e) => e.reference)).toEqual(['MEMO-H'])
+      })
+
+      it('stores and filters Movement.counterAmount and skips conflict when old row has null counterAmount (#184)', async () => {
+        const mWithout = movement({ externalId: 'no-counter' })
+        const eurc = asset('EURC', CIRCLE)
+        const mWith = movement({ externalId: 'with-counter', counterAmount: Money.parse('100', eurc) })
+        await store.transaction((tx) => tx.insertMovements([mWithout, mWith]))
+
+        const filtered = await store.listMovements({ tenantId: T, counterAsset: eurc })
+        expect(filtered).toHaveLength(1)
+        expect(filtered[0]!.counterAmount?.equals(Money.parse('100', eurc))).toBe(true)
+
+        // Re-delivering old movement with counterAmount added does not trigger conflict
+        const redelivery = await store.transaction((tx) =>
+          tx.insertMovements([{ ...mWithout, counterAmount: Money.parse('10', NATIVE) }]),
+        )
+        expect(redelivery.duplicates).toHaveLength(1)
+        expect(redelivery.conflicts).toHaveLength(0)
+      })
+
+      it('supports discovery rules, discovered watch source, and ignored removals (#183)', async () => {
+        await store.transaction(async (tx) => {
+          await tx.addDiscoveryRule({ tenantId: T, sponsor: PAYER, maxAccounts: 500 })
+          await tx.addDiscoveryRule({ tenantId: T2, sponsor: PAYER, maxAccounts: 250 })
+          await tx.addWatchedAccount({ tenantId: T, account: ACCOUNT, source: 'discovered', addedAt: new Date('2026-10-01T00:00:00Z') })
+        })
+        expect(await store.listDiscoveryRules(T)).toHaveLength(1)
+        expect(await store.listDiscoveryRules(T2)).toHaveLength(1)
+        expect((await store.listWatchedAccounts(T))[0]!.source).toBe('discovered')
+
+        await store.transaction((tx) => tx.removeWatchedAccount(T, ACCOUNT))
+        expect(await store.listIgnoredDiscoveredAccounts(T)).toContain(ACCOUNT)
+      })
+
+      it('stores wallet limits per tenant/account/asset and WALLET_PROBLEM exceptions (#181)', async () => {
+        await store.transaction(async (tx) => {
+          await tx.setWalletLimit({
+            tenantId: T,
+            account: ACCOUNT,
+            asset: NATIVE,
+            minAmount: Money.parse('5', NATIVE),
+            maxAmount: Money.parse('5000', NATIVE),
+          })
+          await tx.openException({
+            tenantId: T,
+            code: 'WALLET_PROBLEM',
+            account: ACCOUNT,
+            detail: 'Trustline frozen',
+            evidence: { problem: 'frozen', account: ACCOUNT, asset: USDC },
+          })
+        })
+        const limits = await store.listWalletLimits({ tenantId: T, account: ACCOUNT })
+        expect(limits).toHaveLength(1)
+        expect(limits[0]!.minAmount?.toString()).toBe('5.0000000')
+        const exs = await store.listExceptions({ tenantId: T, code: 'WALLET_PROBLEM', status: 'open' })
+        expect(exs).toHaveLength(1)
+      })
     })
   })
 }

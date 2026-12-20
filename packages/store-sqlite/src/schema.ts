@@ -962,6 +962,131 @@ PRIMARY KEY (tenant_id, destination)
       WHERE code = 'EXPECTATION_EXPIRED' AND status = 'open';
     CREATE INDEX expectations_expiry ON expectations (tenant_id, status, expires_at);
   `,
+  // #181, #183, #184, #185: path-payment counter amounts, indexed expectation
+  // memos, sponsor discovery rules & ignored list, wallet limits & WALLET_PROBLEM.
+  `
+    ALTER TABLE movements ADD COLUMN counter_asset TEXT;
+    ALTER TABLE movements ADD COLUMN counter_decimals INTEGER CHECK (counter_decimals IS NULL OR counter_decimals BETWEEN 0 AND 38);
+    ALTER TABLE movements ADD COLUMN counter_amount TEXT CHECK (counter_amount IS NULL OR (typeof(counter_amount) = 'text' AND counter_amount GLOB '[1-9]*' AND counter_amount NOT GLOB '*[^0-9]*'));
+    CREATE TRIGGER movements_counter_triplet_i BEFORE INSERT ON movements
+      WHEN NOT ((NEW.counter_asset IS NULL) = (NEW.counter_decimals IS NULL) AND (NEW.counter_decimals IS NULL) = (NEW.counter_amount IS NULL))
+      BEGIN SELECT RAISE(ABORT, 'counter columns must all be set or all null'); END;
+    CREATE INDEX IF NOT EXISTS movements_counter_asset ON movements (tenant_id, counter_asset, seq) WHERE counter_asset IS NOT NULL;
+
+    CREATE INDEX IF NOT EXISTS expectations_memo ON expectations (tenant_id, memo_type, memo_value)
+      WHERE memo_type IS NOT NULL AND memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS expectations_memo_text ON expectations (tenant_id, memo_type, memo_text)
+      WHERE memo_type = 'text' AND memo_text IS NOT NULL;
+
+    CREATE TABLE watched_accounts_new (
+      tenant_id TEXT NOT NULL,
+      account   TEXT NOT NULL,
+      source    TEXT NOT NULL CHECK (source IN ('config', 'api', 'discovered')),
+      added_at  INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id, account)
+    );
+    INSERT INTO watched_accounts_new (tenant_id, account, source, added_at)
+      SELECT tenant_id, account, source, added_at FROM watched_accounts;
+    DROP TABLE watched_accounts;
+    ALTER TABLE watched_accounts_new RENAME TO watched_accounts;
+
+    CREATE TABLE IF NOT EXISTS discovery_rules (
+      id           TEXT NOT NULL UNIQUE,
+      tenant_id    TEXT NOT NULL,
+      sponsor      TEXT NOT NULL,
+      max_accounts INTEGER NOT NULL CHECK (max_accounts >= 1),
+      last_run_at  INTEGER,
+      last_count   INTEGER,
+      last_error   TEXT,
+      created_at   INTEGER NOT NULL,
+      updated_at   INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id, sponsor)
+    );
+
+    CREATE TABLE IF NOT EXISTS ignored_discovered_accounts (
+      tenant_id  TEXT NOT NULL,
+      account    TEXT NOT NULL,
+      removed_at INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id, account)
+    );
+
+    CREATE TABLE IF NOT EXISTS wallet_limits (
+      id           TEXT NOT NULL UNIQUE,
+      tenant_id    TEXT NOT NULL,
+      account      TEXT NOT NULL,
+      asset        TEXT NOT NULL,
+      min_decimals INTEGER CHECK (min_decimals IS NULL OR min_decimals BETWEEN 0 AND 38),
+      min_amount   TEXT,
+      max_decimals INTEGER CHECK (max_decimals IS NULL OR max_decimals BETWEEN 0 AND 38),
+      max_amount   TEXT,
+      created_at   INTEGER NOT NULL,
+      updated_at   INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id, account, asset),
+      CHECK (min_amount IS NOT NULL OR max_amount IS NOT NULL)
+    );
+
+    CREATE TABLE exceptions_new (
+      seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+      id              TEXT NOT NULL UNIQUE,
+      tenant_id       TEXT NOT NULL,
+      code            TEXT NOT NULL CHECK (code IN (${list(CORE_EXCEPTION_CODES)})),
+      status          TEXT NOT NULL CHECK (status IN (${EXCEPTION_STATUSES})),
+      movement_id     TEXT REFERENCES movements (id),
+      expectation_id  TEXT REFERENCES expectations (id),
+      account         TEXT,
+      asset           TEXT,
+      decimals        INTEGER,
+      amount          TEXT,
+      detail          TEXT NOT NULL,
+      evidence        TEXT NOT NULL,
+      opened_at       INTEGER NOT NULL,
+      resolved_at     INTEGER,
+      resolution_note TEXT,
+      CHECK (movement_id IS NOT NULL OR expectation_id IS NOT NULL OR account IS NOT NULL),
+      CHECK ((amount IS NULL) = (asset IS NULL) AND (asset IS NULL) = (decimals IS NULL))
+    );
+    INSERT INTO exceptions_new (seq,id,tenant_id,code,status,movement_id,expectation_id,account,asset,decimals,amount,detail,evidence,opened_at,resolved_at,resolution_note)
+      SELECT seq,id,tenant_id,code,status,movement_id,expectation_id,account,asset,decimals,amount,detail,evidence,opened_at,resolved_at,resolution_note FROM exceptions;
+
+    CREATE TABLE journal_lines_new (
+      entry_id       TEXT NOT NULL REFERENCES journal_entries (id) DEFERRABLE INITIALLY DEFERRED,
+      line_no        INTEGER NOT NULL CHECK (line_no >= 1),
+      tenant_id      TEXT NOT NULL,
+      account        TEXT NOT NULL,
+      role           TEXT NOT NULL CHECK (role IN (${CURRENT_LINE_ROLES})),
+      side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
+      asset          TEXT NOT NULL,
+      decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
+      amount         TEXT NOT NULL ${positive('amount')},
+      expectation_id TEXT REFERENCES expectations (id),
+      exception_id   TEXT REFERENCES exceptions_new (id),
+      entity_id      TEXT,
+      PRIMARY KEY (entry_id, line_no)
+    );
+    INSERT INTO journal_lines_new (entry_id,line_no,tenant_id,account,role,side,asset,decimals,amount,expectation_id,exception_id,entity_id)
+      SELECT entry_id,line_no,tenant_id,account,role,side,asset,decimals,amount,expectation_id,exception_id,entity_id FROM journal_lines;
+    DROP TABLE journal_lines;
+    DROP TABLE exceptions;
+    ALTER TABLE exceptions_new RENAME TO exceptions;
+    ALTER TABLE journal_lines_new RENAME TO journal_lines;
+    CREATE INDEX exceptions_queue ON exceptions (tenant_id, status, code);
+    CREATE INDEX exceptions_movement ON exceptions (movement_id) WHERE movement_id IS NOT NULL;
+    CREATE UNIQUE INDEX exceptions_expiry_once ON exceptions (tenant_id, expectation_id)
+      WHERE code = 'EXPECTATION_EXPIRED' AND status = 'open';
+    CREATE INDEX exceptions_tenant_seq ON exceptions (tenant_id, seq);
+    CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
+    CREATE INDEX journal_lines_entity ON journal_lines (tenant_id, entity_id, entry_id);
+    CREATE TRIGGER journal_lines_no_update BEFORE UPDATE ON journal_lines
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
+    CREATE TRIGGER journal_lines_no_delete BEFORE DELETE ON journal_lines
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
+    CREATE TRIGGER journal_lines_checked AFTER INSERT ON journal_lines
+      WHEN EXISTS (SELECT 1 FROM journal_entries WHERE id = NEW.entry_id)
+    BEGIN
+      ${journalChecks('NEW.entry_id')}
+    END;
+  `,
 ]
 
 export const SCHEMA_LISTS = {

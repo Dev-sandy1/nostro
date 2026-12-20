@@ -31,6 +31,41 @@ export type Disposition = 'pending' | 'allocated' | 'partial' | 'exception' | 'i
 export type MovementKind = 'transfer' | 'mint' | 'burn' | 'clawback' | 'fee'
 export type ExpectationStatus = 'open' | 'partially_paid' | 'settled' | 'cancelled'
 export type ExceptionStatus = 'open' | 'resolved' | 'dismissed'
+export type WatchedAccountSource = 'config' | 'api' | 'discovered'
+
+export interface WatchedAccountJson extends JsonObject {
+  readonly account: string
+  readonly source: WatchedAccountSource
+  readonly addedAt: string
+  readonly sync: readonly JsonObject[]
+}
+
+export interface WalletLimitJson {
+  readonly id: string
+  readonly account: string
+  readonly asset: string
+  readonly minAmount: string | null
+  readonly maxAmount: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface SetWalletLimitBody {
+  readonly account: string
+  readonly asset: string
+  readonly minAmount?: string | null
+  readonly maxAmount?: string | null
+}
+
+export interface ListWalletLimitsParams {
+  readonly account?: string
+  readonly asset?: string
+}
+
+export interface RemoveWalletLimitParams {
+  readonly account: string
+  readonly asset: string
+}
 
 export interface MemoBody {
   readonly type: 'text' | 'id' | 'hash'
@@ -154,6 +189,7 @@ export interface ListMovementsParams extends PagingParams {
   readonly fromLedger?: number
   readonly toLedger?: number
   readonly counterparty?: string
+  readonly counterAsset?: string
   readonly kind?: MovementKind
 }
 

@@ -8,9 +8,13 @@ randomness, and every decision records its reasons as evidence.
 
 1. **Fees are never matched.** They are ignored with a reason and belong to the journal as expense.
 2. **Every strategy scores every candidate.** Candidates are the account's open and part-paid
-   expectations in the same direction, plus any expectation (settled included) whose muxed id the
-   movement carries or whose normalised reference or requested text memo equals the movement's
-   normalised text memo. This is what catches a second payment quoting a settled invoice.
+   expectations in the same direction, plus any expectation on that account and direction (settled or
+   cancelled included) whose muxed id, requested id/hash/text memo, or cross-type key the movement
+   names. Exact identifier matches override weak corroborating signals (`memo_contained`,
+   `memo_near_miss`, `memo_truncated`) on other candidates so a payment quoting `INV-1043` never
+   settles `INV-1042` instead. If the memo names a cancelled expectation and no open expectation
+   carries an exact identifier match, `decide()` emits `UNMATCHED_NO_CANDIDATE` naming the cancelled
+   expectation (#185).
 3. **Scores combine by family.** Within a family only the strongest signal counts; across families
    they combine as `1 − Π(1 − sᵢ)`. A muxed id and a memo both identify the expectation, so finding
    both is not twice the evidence. A memo plus a unique amount is.
@@ -38,9 +42,9 @@ A `reconcile()` call maintains an in-memory view of open and partially paid expe
 | `memo_hash` | identifier | 0.95 | `MEMO_HASH` equals the 64-hex hash asked for, compared exactly | payer typo or a reused old hash |
 | `memo_text` | identifier | 0.85 | normalised text memo equals the normalised reference or requested memo | normalisation is deliberately loose |
 | `memo_cross_type` | identifier | 0.75 | id memo sent for a text reference, or text memo sent for an id; see below | any integer reference that happens to equal a pending memo id |
-| `memo_contained` | identifier | 0.60 | a text memo contains the reference as a token or inside a longer normalised run | a memo that merely quotes the reference |
+| `memo_contained` | identifier | 0.60 | a text memo contains the reference outside any adjacent digits (so `INV-1042` does not match `INV-104`, and `rent 2026` does not match `202`) | a memo that merely quotes the reference |
 | `memo_truncated` | identifier | 0.60 | a 28-byte text memo is a proper prefix of the normalised reference | long references often share a prefix; corroboration only |
-| `memo_near_miss` | identifier | 0.50 | a text-memo token is one edit from the reference after normalisation | a different reference one character away |
+| `memo_near_miss` | identifier | 0.10 (digits-only edit) / 0.50 (letter edit) | a text-memo token is one edit from the reference after normalisation; digit-only edits never clear the 0.70 threshold with amount alone | a different reference one character away |
 | `fingerprint_amount` | amount | 0.65 | amount matches a fingerprinted expectation (non-null `fingerprintSuffix`) exactly, inside its window | a payer who rounds off (sends 25 instead of 25.0000137) misses; a coincidental sub-unit match is very unlikely |
 | `exact_amount` | amount | 0.60 unique / 0.20 shared | exactly the amount still owed, same asset, inside the window | any two invoices for the same amount |
 | `known_payer` | payer | 0.40 | `counterparty` is an account listed in `payers` | accounts are shared and reused; corroboration only, never an identifier |

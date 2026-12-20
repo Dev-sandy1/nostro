@@ -49,12 +49,13 @@ ${COMMON_HELP}`,
     await write(
       io.stdout,
       table([
-        ['OCCURRED (UTC)', 'DISPOSITION', 'DIRECTION', 'AMOUNT', 'COUNTERPARTY', 'MEMO', 'LEDGER', 'ID'],
+        ['OCCURRED (UTC)', 'DISPOSITION', 'DIRECTION', 'AMOUNT', 'COUNTER', 'COUNTERPARTY', 'MEMO', 'LEDGER', 'ID'],
         ...list.map((m) => [
           when(m.occurredAt),
           m.disposition,
           m.direction,
           `${m.amount.toString()} ${assetLabel(m.amount.asset)}`,
+          m.counterAmount === null ? '' : `${m.counterAmount.toString()} ${assetLabel(m.counterAmount.asset)}`,
           m.counterparty ?? '',
           memoLabel(m.memo),
           String(m.ledger),

@@ -21,6 +21,7 @@ import type {
   DecisionRecord,
   Direction,
   Disposition,
+  DiscoveryRule,
   Entity,
   EntityQuery,
   ExceptionCode,
@@ -31,16 +32,19 @@ import type {
   InternalTransferLink,
   InternalTransferQuery,
   JournalEntry,
+  Memo,
   Movement,
   MovementKind,
   NewAllocation,
   NewDecisionSnapshot,
+  NewDiscoveryRule,
   NewException,
   ExpectationChanges,
   NewExpectation,
   NewSchedule,
   NewJournalEntry,
   NewMovement,
+  NewWalletLimit,
   MovementValuation,
   NewAccountEntity,
   NewAccountOpening,
@@ -48,6 +52,7 @@ import type {
   NewInternalTransferLink,
   NewMovementValuation,
   ValuationQuery,
+  WalletLimit,
 } from '../model/index.js'
 import type { Money } from '../money/index.js'
 import type { AssetId } from '../money/index.js'
@@ -75,6 +80,7 @@ export interface MovementQuery {
   readonly account?: string
   readonly entityId?: string
   readonly counterparty?: string
+  readonly counterAsset?: AssetId
   readonly kind?: MovementKind
   /** Inclusive lower bound for ledger. */
   readonly fromLedger?: number
@@ -107,6 +113,8 @@ export interface ExpectationQuery {
   readonly direction?: Direction
   readonly status?: readonly ExpectationStatus[]
   readonly muxedId?: bigint
+  /** Match expectations carrying this exact requested memo (type + value). */
+  readonly memo?: Memo
   /** Return expectations with `seq` greater than this; for paging in creation order. */
   readonly afterSeq?: number
   readonly limit?: number
@@ -216,12 +224,18 @@ export interface NewApiKeyRow {
   readonly createdAt: Date
 }
 
-/** An account the tenant's worker syncs: from the config file (`config`) or added through the API. */
+/** An account the tenant's worker syncs: from `config`, `api`, or sponsor `discovered`. */
 export interface WatchedAccountRow {
   readonly tenantId: string
   readonly account: string
-  readonly source: 'config' | 'api'
+  readonly source: 'config' | 'api' | 'discovered'
   readonly addedAt: Date
+}
+
+export interface WalletLimitQuery {
+  readonly tenantId: string
+  readonly account?: string
+  readonly asset?: AssetId
 }
 
 /**
@@ -259,6 +273,10 @@ export interface StoreReader extends JournalReader {
   /** Every key, or only one tenant's, oldest first. Never returns a plain key. */
   listApiKeys(tenantId?: string): Promise<ApiKeyRow[]>
   listWatchedAccounts(tenantId: string): Promise<WatchedAccountRow[]>
+  listIgnoredDiscoveredAccounts(tenantId: string): Promise<string[]>
+  listDiscoveryRules(tenantId: string): Promise<DiscoveryRule[]>
+  getDiscoveryRule(tenantId: string, sponsor: string): Promise<DiscoveryRule | null>
+  listWalletLimits(query: WalletLimitQuery): Promise<WalletLimit[]>
   listSyncState(tenantId: string): Promise<SyncStateRow[]>
   listRefundLinks(query: RefundQuery): Promise<RefundLink[]>
   accrualGetMode(tenantId: string): Promise<boolean>
@@ -369,6 +387,11 @@ export interface StoreTx extends StoreReader, JournalTx {
   addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow>
   /** Stop watching an account. Returns false if it was not watched. Its movements and cursor stay. */
   removeWatchedAccount(tenantId: string, account: string): Promise<boolean>
+  addDiscoveryRule(rule: NewDiscoveryRule): Promise<DiscoveryRule>
+  removeDiscoveryRule(tenantId: string, sponsor: string): Promise<boolean>
+  recordDiscoveryRun(tenantId: string, sponsor: string, result: { readonly at: Date; readonly count: number; readonly error: string | null }): Promise<DiscoveryRule | null>
+  setWalletLimit(limit: NewWalletLimit): Promise<WalletLimit>
+  removeWalletLimit(tenantId: string, account: string, asset: AssetId): Promise<boolean>
   /** Insert or replace the sync state for one (tenant, network, source, account). */
   recordSyncState(state: SyncStateRow): Promise<void>
 

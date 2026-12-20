@@ -22,6 +22,9 @@ export interface MovementRow {
   asset: string
   decimals: number
   amount: string
+  counter_asset: string | null
+  counter_decimals: number | null
+  counter_amount: string | null
   counterparty: string | null
   muxed_id: string | null
   memo_type: Memo['type'] | null
@@ -314,6 +317,10 @@ export function toMovement(r: MovementRow): Movement {
     direction: r.direction,
     kind: r.kind,
     amount: money(r.amount, r.asset, r.decimals),
+    counterAmount:
+      r.counter_asset !== null && r.counter_decimals !== null && r.counter_amount !== null
+        ? money(r.counter_amount, r.counter_asset, r.counter_decimals)
+        : null,
     counterparty: r.counterparty,
     muxedId: r.muxed_id === null ? null : BigInt(r.muxed_id),
     memo: memoOf(r),

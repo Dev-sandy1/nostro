@@ -74,7 +74,7 @@ ${COMMON_HELP}`,
           io.stdout,
           lines([
             `Movement ${m.id}`,
-            `  ${m.direction} ${money(m.amount)}   occurred ${when(m.occurredAt)} UTC   ledger ${m.ledger}   ${m.disposition}`,
+            `  ${m.direction} ${money(m.amount)}${m.counterAmount === null ? '' : `   ${m.direction === 'credit' ? 'payer sent' : 'recipient received'} ${money(m.counterAmount)}`}   occurred ${when(m.occurredAt)} UTC   ledger ${m.ledger}   ${m.disposition}`,
             `  counterparty ${clean(m.counterparty ?? '-')}   memo ${clean(memoLabel(m.memo) || '-')}`,
             `  account ${clean(m.account)}   transaction ${clean(m.txHash ?? '-')}`,
             section('Allocations', detail.allocations.map((a) => allocationLine({ expectationId: a.expectationId, strategy: a.strategy, score: a.score, amountText: `${a.amount} ${assetLabel(a.asset)}` }))),

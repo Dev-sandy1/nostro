@@ -2,8 +2,8 @@ import { rematch } from '@nostro-labs/nostro'
 import { readFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { resolve } from 'node:path'
-import type { HorizonRateLimit, MovementSource, Store } from '@nostro-labs/nostro'
-import { StreamWatcher, deliverUntilDone, generateExpectations, sweepExpectations } from '@nostro-labs/nostro'
+import type { HorizonClient, HorizonRateLimit, MovementSource, Store } from '@nostro-labs/nostro'
+import { DEFAULT_DISCOVERY_INTERVAL_SECONDS, DEFAULT_WALLET_CHECK_INTERVAL_SECONDS, StreamWatcher, checkAllWallets, deliverUntilDone, discoverAllRules, generateExpectations, sweepExpectations } from '@nostro-labs/nostro'
 import type { KeyGrant, RoundSummary, Scope } from '@nostro-labs/server'
 import { SCOPES, apiKeys, createServer, firstOf, storedKeys } from '@nostro-labs/server'
 import type { StoredKeys } from '@nostro-labs/server'
@@ -277,14 +277,15 @@ async function runTenants(o: RunOptions): Promise<void> {
   const { store, io } = o
   const limiter = new Limiter(o.concurrency)
   // One client per Horizon, shared by the tenants that use it, so --rate-limit is one budget per Horizon.
-  const sourcesByHorizon = new Map<string, MovementSource[]>()
-  const sourcesFor = (net: Network) => {
-    let sources = sourcesByHorizon.get(net.horizon)
-    if (sources === undefined) {
-      sources = movementSources(horizonClient(net, io, o.rate), net, o.args, io)
-      sourcesByHorizon.set(net.horizon, sources)
+  const sourcesByHorizon = new Map<string, { client: HorizonClient; sources: MovementSource[] }>()
+  const horizonFor = (net: Network) => {
+    let entry = sourcesByHorizon.get(net.horizon)
+    if (entry === undefined) {
+      const client = horizonClient(net, io, o.rate)
+      entry = { client, sources: movementSources(client, net, o.args, io) }
+      sourcesByHorizon.set(net.horizon, entry)
     }
-    return sources
+    return entry
   }
 
   // The configured accounts seed the watch list; accounts added over the API join it on the next round.
@@ -330,7 +331,7 @@ async function runTenants(o: RunOptions): Promise<void> {
             if (plan.network === null) {
               await sweepExpectations({ store, tenantId: id })
             } else {
-              summary = await syncRound(store, plan, plan.network, sourcesFor(plan.network), io, activeRound?.account)
+              summary = await syncRound(store, plan, plan.network, horizonFor(plan.network).sources, io, activeRound?.account)
             }
             o.roundManager.onRoundDone(id, summary)
             // New events are delivered now, not at the next delivery round.
@@ -345,6 +346,35 @@ async function runTenants(o: RunOptions): Promise<void> {
     })
     loops.push(sync)
     o.roundManager.registerTenant(id, () => sync.wake())
+
+    if (plan.network !== null) {
+      const net = plan.network
+      const discoveryLoop = startLoop({
+        everySeconds: DEFAULT_DISCOVERY_INTERVAL_SECONDS,
+        signal: io.signal,
+        step: () =>
+          limiter.run(async () => {
+            const reports = await discoverAllRules({ store, client: horizonFor(net).client, tenantId: id })
+            const added = reports.reduce((sum, r) => sum + r.discovered, 0)
+            if (added > 0) await line(io.stdout, id, `Discovered ${added} sponsored account(s).`)
+          }),
+        onError: (err) => void warn(`Sponsor discovery failed: ${clean((err as Error).message)}`),
+      })
+      loops.push(discoveryLoop)
+
+      const walletCheckLoop = startLoop({
+        everySeconds: DEFAULT_WALLET_CHECK_INTERVAL_SECONDS,
+        signal: io.signal,
+        step: () =>
+          limiter.run(async () => {
+            const reports = await checkAllWallets({ store, client: horizonFor(net).client, tenantId: id })
+            const changed = reports.some((r) => r.opened.length > 0 || r.resolved.length > 0)
+            if (changed) delivery?.wake()
+          }),
+        onError: (err) => void warn(`Wallet check failed: ${clean((err as Error).message)}`),
+      })
+      loops.push(walletCheckLoop)
+    }
 
     if (o.useSse && plan.network !== null) {
       await line(io.stdout, id, `SSE accelerator enabled on ${plan.network.horizon}.`)

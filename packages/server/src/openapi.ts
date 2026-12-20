@@ -3,7 +3,7 @@
  * server validates requests with. Served at `GET /v1/openapi.json`.
  */
 import { readFileSync } from 'node:fs'
-import { accountParams, batchResolveBody, components, createRoundBody, expectationBody, postJournalBody, query, ref, removeAccountQuery, replayBody, resolveBody } from './schemas.js'
+import { accountParams, batchResolveBody, components, createRoundBody, expectationBody, postJournalBody, query, ref, removeAccountQuery, removeWalletLimitQuery, replayBody, resolveBody, walletLimitBody, walletLimitsQuery } from './schemas.js'
 import { ROUTE_SCOPES } from './scopes.js'
 
 /** This package's version, which is the API's. */
@@ -578,6 +578,34 @@ export function buildOpenApi() {
             '200': ok('MoveAccountResult'),
             '409': problem('The effective date falls inside a closed accounting period (`resolution_refused`).'),
             '422': problem('`from` is a cash account (`invalid_request`).'),
+            ...errors,
+          },
+        },
+      },
+      '/v1/limits': {
+        get: {
+          operationId: 'listWalletLimits',
+          summary: 'List configured minimum and maximum wallet balance limits',
+          parameters: parameters(walletLimitsQuery as unknown as { properties: Record<string, object> }),
+          responses: { '200': ok('WalletLimitList'), ...errors },
+        },
+        put: {
+          operationId: 'setWalletLimit',
+          summary: 'Set or update a wallet balance limit for an account and asset',
+          requestBody: { required: true, content: { 'application/json': { schema: walletLimitBody } } },
+          responses: {
+            '200': ok('WalletLimit'),
+            '422': problem('Invalid asset or limit amount (`invalid_expectation`).'),
+            ...errors,
+          },
+        },
+        delete: {
+          operationId: 'removeWalletLimit',
+          summary: 'Remove a wallet balance limit',
+          parameters: parameters(removeWalletLimitQuery as unknown as { properties: Record<string, object>; required?: readonly string[] }),
+          responses: {
+            '204': { description: 'Removed' },
+            '404': problem('No wallet limit exists for that account and asset (`not_found`).'),
             ...errors,
           },
         },

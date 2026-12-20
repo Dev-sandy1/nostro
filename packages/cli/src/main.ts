@@ -11,10 +11,13 @@ import { loadConfig } from './config.js'
 import { REMOTE_COMMANDS, problemError, remote } from './backend.js'
 import type { Command } from './command.js'
 import { chart } from './commands/chart.js'
+import { checkWallets } from './commands/check-wallets.js'
 import { configCommand } from './commands/config.js'
+import { discover } from './commands/discover.js'
 import { doctor } from './commands/doctor.js'
 import { entity } from './commands/entity.js'
 import { keys } from './commands/keys.js'
+import { limit } from './commands/limit.js'
 import { importCommand } from './commands/import.js'
 import { events } from './commands/events.js'
 import { exceptions } from './commands/exceptions.js'
@@ -70,6 +73,9 @@ export const COMMANDS: readonly Command[] = [
   chart,
   report,
   doctor,
+  checkWallets,
+  limit,
+  discover,
   exportJournal,
   journalCommand,
   pruneEventsCommand,

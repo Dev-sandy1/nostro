@@ -95,6 +95,35 @@ function issuerAdjusted(
 interface Described {
   readonly kind: MovementKind
   readonly counterparty: string | null
+  readonly counterAmount?: Money | null
+}
+
+function pathCounterAmount(
+  op: HorizonOperation | undefined,
+  direction: 'credit' | 'debit',
+  ownAmount: Money,
+): Money | null {
+  if (
+    op === undefined ||
+    (op.type !== 'path_payment_strict_send' && op.type !== 'path_payment_strict_receive')
+  ) {
+    return null
+  }
+  const type = direction === 'credit' ? op.source_asset_type : op.asset_type
+  const code = direction === 'credit' ? op.source_asset_code : op.asset_code
+  const issuer = direction === 'credit' ? op.source_asset_issuer : op.asset_issuer
+  const rawStr = direction === 'credit' ? op.source_amount : op.amount
+  if (type === undefined || rawStr === undefined) return null
+  const counter = Money.parse(rawStr, assetOf(type, code, issuer))
+  if (counter.isZero()) return null
+  if (
+    counter.asset === ownAmount.asset &&
+    counter.decimals === ownAmount.decimals &&
+    counter.equals(ownAmount)
+  ) {
+    return null
+  }
+  return counter
 }
 
 /** Work out the kind and the other side of a credit or debit from its operation. */
@@ -146,7 +175,10 @@ function describe(
       break
     }
   }
-  return { kind: issuerAdjusted(kind, account, counterparty, direction, assetId), counterparty }
+  return {
+    kind: issuerAdjusted(kind, account, counterparty, direction, assetId),
+    counterparty,
+  }
 }
 
 /**
@@ -204,11 +236,16 @@ export function normalizeEffects(
         const direction = effect.type === 'account_credited' ? 'credit' : 'debit'
         const assetId = assetOf(effect.asset_type, effect.asset_code, effect.asset_issuer)
         const amount = effect.amount ?? '0'
+        const parsedAmount = Money.parse(amount, assetId)
+        const counterAmount = pathCounterAmount(op, direction, parsedAmount)
         push(
           effect.id,
           direction,
-          Money.parse(amount, assetId),
-          describe(op, ctx.account, direction, assetId, amount, used),
+          parsedAmount,
+          {
+            ...describe(op, ctx.account, direction, assetId, amount, used),
+            ...(counterAmount === null ? {} : { counterAmount }),
+          },
         )
         break
       }

@@ -19,6 +19,22 @@ function candidates(text: string): string[] {
   return [...out]
 }
 
+const DIGIT_RE = /^[0-9]$/
+
+/** True when `haystack` contains `needle` at a non-digit boundary. */
+function containsOutsideNumber(haystack: string, needle: string): boolean {
+  if (haystack.length <= needle.length) return false
+  let from = 0
+  for (;;) {
+    const idx = haystack.indexOf(needle, from)
+    if (idx === -1) return false
+    const before = idx > 0 ? haystack[idx - 1]! : ''
+    const after = idx + needle.length < haystack.length ? haystack[idx + needle.length]! : ''
+    if (!DIGIT_RE.test(before) && !DIGIT_RE.test(after)) return true
+    from = idx + 1
+  }
+}
+
 /**
  * Corroborating identifier signal: a memo token or run of tokens normalises to a
  * candidate's reference. False positives are possible when a short or common
@@ -38,7 +54,7 @@ export const memoContainedStrategy: MatchStrategy = {
     if (memoNorm === asked) return null
 
     const found = candidates(movement.memo.value).some((c) => c === ref && c !== memoNorm)
-    const inside = !found && memoNorm.includes(ref) && memoNorm.length > ref.length
+    const inside = !found && containsOutsideNumber(memoNorm, ref)
     if (!found && !inside) return null
     return {
       strategy: 'memo_contained',

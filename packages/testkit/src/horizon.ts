@@ -4,7 +4,7 @@
  * serves the feeds the Horizon sources read, so tests can run them offline.
  */
 import { expect } from 'vitest'
-import type { HorizonAccount, HorizonEffect, HorizonOperation, HorizonTransaction } from '@nostro-labs/nostro'
+import type { HorizonAccount, HorizonEffect, HorizonLedgerRecord, HorizonOperation, HorizonTransaction } from '@nostro-labs/nostro'
 import { HorizonClient } from '@nostro-labs/nostro'
 
 /** A TOID for operation `op` of the first transaction in `ledger`. */
@@ -45,6 +45,7 @@ export class FakeHorizon {
   /** Account entries served at `/accounts/{id}`, with `Latest-Ledger`. */
   accounts = new Map<string, HorizonAccount>()
   latestLedger = 1
+  baseReserveInStroops = 5_000_000
   /** Oldest ledger whose history is still kept. 0 means no retention window. */
   elderLedger = 0
   gone = new Set<string>()
@@ -94,6 +95,38 @@ export class FakeHorizon {
     if ((m = url.pathname.match(/^\/accounts\/(\w+)$/))) {
       const entry = this.accounts.get(m[1]!)
       return entry === undefined ? notFound() : respond(entry, 200, { 'latest-ledger': String(this.latestLedger) })
+    }
+    if (url.pathname === '/accounts') {
+      const sponsor = q.get('sponsor')
+      const matches = [...this.accounts.values()]
+        .filter((acc) => {
+          if (sponsor === null) return true
+          return acc.sponsor === sponsor || acc.balances.some((b) => b.sponsor === sponsor)
+        })
+        .map((acc) => ({ ...acc, paging_token: acc.paging_token ?? acc.id }))
+        .sort((x, y) => (x.paging_token < y.paging_token ? -1 : x.paging_token > y.paging_token ? 1 : 0))
+      const cursor = q.get('cursor')
+      const desc = q.get('order') === 'desc'
+      let rows = desc ? [...matches].reverse() : matches
+      if (cursor !== null) {
+        rows = rows.filter((r) => (desc ? r.paging_token < cursor : r.paging_token > cursor))
+      }
+      const limit = Number(q.get('limit') ?? 10)
+      return respond({ _embedded: { records: rows.slice(0, limit) } }, 200, {
+        'latest-ledger': String(this.latestLedger),
+      })
+    }
+    if (url.pathname === '/ledgers') {
+      const ledger: HorizonLedgerRecord = {
+        id: String(this.latestLedger),
+        paging_token: String(this.latestLedger),
+        sequence: this.latestLedger,
+        base_reserve_in_stroops: this.baseReserveInStroops,
+        base_fee_in_stroops: 100,
+      }
+      return respond({ _embedded: { records: [ledger] } }, 200, {
+        'latest-ledger': String(this.latestLedger),
+      })
     }
     if ((m = url.pathname.match(/^\/accounts\/(\w+)\/effects$/))) {
       return known(m[1]!) ? page(this.effects.filter((e) => e.account === m![1])) : notFound()

@@ -86,6 +86,9 @@ export const TENANT_TABLES = [
   'internal_transfer_links',
   'api_keys',
   'watched_accounts',
+  'discovery_rules',
+  'ignored_discovered_accounts',
+  'wallet_limits',
   'sync_state',
 ] as const
 
@@ -932,6 +935,83 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     CREATE UNIQUE INDEX exceptions_expiry_once ON ${s}.exceptions (tenant_id, expectation_id)
       WHERE code = 'EXPECTATION_EXPIRED' AND status = 'open';
     CREATE INDEX IF NOT EXISTS expectations_expiry ON ${s}.expectations (tenant_id, status, expires_at);
+  `,
+  // #181, #183, #184, #185: path-payment counter amounts, indexed expectation
+  // memos, sponsor discovery rules & ignored list, wallet limits & WALLET_PROBLEM.
+  (s) => `
+    ALTER TABLE ${s}.movements ADD COLUMN IF NOT EXISTS counter_asset text;
+    ALTER TABLE ${s}.movements ADD COLUMN IF NOT EXISTS counter_decimals integer CHECK (counter_decimals IS NULL OR counter_decimals BETWEEN 0 AND 38);
+    ALTER TABLE ${s}.movements ADD COLUMN IF NOT EXISTS counter_amount numeric(40, 0) CHECK (counter_amount IS NULL OR counter_amount > 0);
+    ALTER TABLE ${s}.movements DROP CONSTRAINT IF EXISTS movements_counter_triplet_check;
+    ALTER TABLE ${s}.movements ADD CONSTRAINT movements_counter_triplet_check
+      CHECK ((counter_asset IS NULL) = (counter_decimals IS NULL) AND (counter_decimals IS NULL) = (counter_amount IS NULL));
+    CREATE INDEX IF NOT EXISTS movements_counter_asset ON ${s}.movements (tenant_id, counter_asset, seq) WHERE counter_asset IS NOT NULL;
+
+    CREATE INDEX IF NOT EXISTS expectations_memo ON ${s}.expectations (tenant_id, memo_type, memo_value)
+      WHERE memo_type IS NOT NULL AND memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS expectations_memo_text ON ${s}.expectations (tenant_id, memo_type, memo_text)
+      WHERE memo_type = 'text' AND memo_text IS NOT NULL;
+
+    DO $do$
+    DECLARE c text;
+    BEGIN
+      FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = '${s}.watched_accounts'::regclass AND contype = 'c'
+      LOOP
+        EXECUTE format('ALTER TABLE ${s}.watched_accounts DROP CONSTRAINT %I', c);
+      END LOOP;
+    END $do$;
+    ALTER TABLE ${s}.watched_accounts ADD CONSTRAINT watched_accounts_source_check CHECK (source IN ('config', 'api', 'discovered'));
+
+    CREATE TABLE IF NOT EXISTS ${s}.discovery_rules (
+      id           text NOT NULL UNIQUE,
+      tenant_id    text NOT NULL,
+      sponsor      text NOT NULL,
+      max_accounts integer NOT NULL CHECK (max_accounts >= 1),
+      last_run_at  timestamptz,
+      last_count   integer,
+      last_error   text,
+      created_at   timestamptz NOT NULL,
+      updated_at   timestamptz NOT NULL,
+      PRIMARY KEY (tenant_id, sponsor)
+    );
+
+    CREATE TABLE IF NOT EXISTS ${s}.ignored_discovered_accounts (
+      tenant_id  text NOT NULL,
+      account    text NOT NULL,
+      removed_at timestamptz NOT NULL,
+      PRIMARY KEY (tenant_id, account)
+    );
+
+    CREATE TABLE IF NOT EXISTS ${s}.wallet_limits (
+      id           text NOT NULL UNIQUE,
+      tenant_id    text NOT NULL,
+      account      text NOT NULL,
+      asset        text NOT NULL,
+      min_decimals integer CHECK (min_decimals IS NULL OR min_decimals BETWEEN 0 AND 38),
+      min_amount   numeric(40, 0),
+      max_decimals integer CHECK (max_decimals IS NULL OR max_decimals BETWEEN 0 AND 38),
+      max_amount   numeric(40, 0),
+      created_at   timestamptz NOT NULL,
+      updated_at   timestamptz NOT NULL,
+      PRIMARY KEY (tenant_id, account, asset),
+      CHECK (min_amount IS NOT NULL OR max_amount IS NOT NULL)
+    );
+
+    ${rlsPolicySql(s, RLS_TENANT_SETTING, ['discovery_rules', 'ignored_discovered_accounts', 'wallet_limits'])}
+
+    DO $do$
+    DECLARE c text;
+    BEGIN
+      FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = '${s}.exceptions'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%code%'
+      LOOP
+        EXECUTE format('ALTER TABLE ${s}.exceptions DROP CONSTRAINT %I', c);
+      END LOOP;
+    END $do$;
+    ALTER TABLE ${s}.exceptions ADD CONSTRAINT exceptions_code_check CHECK (code IN (${list(CORE_EXCEPTION_CODES)}));
   `,
 ]
 

@@ -31,6 +31,8 @@ import type {
   Movement,
   MovementKind,
   Side,
+  WalletLimit,
+  DiscoveryRule,
 } from './types.js'
 
 export interface MemoJson {
@@ -52,6 +54,8 @@ export interface MovementJson {
   readonly kind: MovementKind
   readonly amount: string
   readonly asset: AssetId
+  readonly counterAmount: string | null
+  readonly counterAsset: AssetId | null
   readonly counterparty: string | null
   readonly muxedId: string | null
   readonly memo: MemoJson | null
@@ -158,6 +162,8 @@ export function movementJson(m: Movement): MovementJson {
     kind: m.kind,
     amount: m.amount.toString(),
     asset: m.amount.asset,
+    counterAmount: m.counterAmount === null ? null : m.counterAmount.toString(),
+    counterAsset: m.counterAmount === null ? null : m.counterAmount.asset,
     counterparty: m.counterparty,
     muxedId: m.muxedId === null ? null : m.muxedId.toString(),
     memo: memoJson(m.memo),
@@ -325,6 +331,8 @@ export function movementFromJson(j: MovementJson, tenantId = ''): Movement {
     direction: j.direction,
     kind: j.kind,
     amount: moneyFromJson(j.amount, j.asset),
+    counterAmount:
+      j.counterAmount != null && j.counterAsset != null ? moneyFromJson(j.counterAmount, j.counterAsset) : null,
     counterparty: j.counterparty,
     muxedId: j.muxedId === null ? null : BigInt(j.muxedId),
     memo: memoFromJson(j.memo),
@@ -440,4 +448,50 @@ export function scheduleFromJson(j: ScheduleJson, tenantId = ''): Schedule {
 export function refundLinkJson(link: RefundLink) {
   return {id:link.id,creditMovementId:link.creditMovementId,refundMovementId:link.refundMovementId,
     asset:link.amount.asset,amount:link.amount.toString(),residualAmount:link.residualAmount.toString(),createdAt:link.createdAt.toISOString()}
+}
+
+export interface WalletLimitJson {
+  readonly id: string
+  readonly account: string
+  readonly asset: AssetId
+  readonly minAmount: string | null
+  readonly maxAmount: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export function walletLimitJson(l: WalletLimit): WalletLimitJson {
+  return {
+    id: l.id,
+    account: l.account,
+    asset: l.asset,
+    minAmount: l.minAmount === null ? null : l.minAmount.toString(),
+    maxAmount: l.maxAmount === null ? null : l.maxAmount.toString(),
+    createdAt: l.createdAt.toISOString(),
+    updatedAt: l.updatedAt.toISOString(),
+  }
+}
+
+export interface DiscoveryRuleJson {
+  readonly id: string
+  readonly sponsor: string
+  readonly maxAccounts: number
+  readonly lastRunAt: string | null
+  readonly lastCount: number | null
+  readonly lastError: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export function discoveryRuleJson(r: DiscoveryRule): DiscoveryRuleJson {
+  return {
+    id: r.id,
+    sponsor: r.sponsor,
+    maxAccounts: r.maxAccounts,
+    lastRunAt: iso(r.lastRunAt),
+    lastCount: r.lastCount,
+    lastError: r.lastError,
+    createdAt: r.createdAt.toISOString(),
+    updatedAt: r.updatedAt.toISOString(),
+  }
 }

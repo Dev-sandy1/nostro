@@ -51,13 +51,14 @@ import {
   rewindConsumer,
   rewindJson,
   trialBalance,
+  walletLimitJson,
 } from '@nostro-labs/nostro'
 import type { Authenticate, Principal } from './auth.js'
 import { ROUTE_SCOPES } from './scopes.js'
 import { buildOpenApi } from './openapi.js'
 import { HttpProblem } from './problem.js'
 import { checkSchema } from './validate.js'
-import { UINT64, accountBody, accountParams, amendExpectationBody, batchResolveBody, cancelExpectationBody, consumerParams, createRoundBody, expectationBody, idParams, postJournalBody, query, removeAccountQuery, replayBody, resolveBody, scheduleBody } from './schemas.js'
+import { UINT64, accountBody, accountParams, amendExpectationBody, batchResolveBody, cancelExpectationBody, consumerParams, createRoundBody, expectationBody, idParams, postJournalBody, query, removeAccountQuery, replayBody, resolveBody, scheduleBody, walletLimitBody, walletLimitsQuery, removeWalletLimitQuery } from './schemas.js'
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -409,13 +410,25 @@ export function createServer(options: ServerOptions): FastifyInstance {
           fromLedger?: number
           toLedger?: number
           counterparty?: string
+          counterAsset?: string
           kind?: MovementKind
         }
       }>(
         '/movements',
         { schema: { querystring: query.movements } },
-        async ({ tenantId, query: q }) =>
-          page(
+        async ({ tenantId, query: q }) => {
+          let counterAsset: AssetId | undefined
+          if (q.counterAsset !== undefined) {
+            try {
+              counterAsset = q.counterAsset === 'native' ? NATIVE : parseAsset(q.counterAsset)
+            } catch (err) {
+              if (err instanceof InvalidAssetError) {
+                throw new HttpProblem(400, 'invalid_request', `counterAsset must be "native" or CODE:ISSUER: ${err.message}`)
+              }
+              throw err
+            }
+          }
+          return page(
             await store.listMovements({
               tenantId,
               limit: q.limit,
@@ -429,11 +442,13 @@ export function createServer(options: ServerOptions): FastifyInstance {
               ...(q.fromLedger === undefined ? {} : { fromLedger: q.fromLedger }),
               ...(q.toLedger === undefined ? {} : { toLedger: q.toLedger }),
               ...(q.counterparty === undefined ? {} : { counterparty: q.counterparty }),
+              ...(counterAsset === undefined ? {} : { counterAsset }),
               ...(q.kind === undefined ? {} : { kind: q.kind }),
             }),
             q.limit,
             movementJson,
-          ),
+          )
+        },
       )
 
       v1.get<{ Params: { id: string } }>('/movements/:id', { schema: { params: idParams } }, async ({ tenantId, params }) => {
@@ -1110,6 +1125,91 @@ export function createServer(options: ServerOptions): FastifyInstance {
             }
             throw err
           }
+        },
+      )
+
+      // ---- Wallet balance limits (issue #181) ------------------------------
+
+      v1.get<{ Querystring: { account?: string; asset?: string } }>(
+        '/limits',
+        { schema: { querystring: walletLimitsQuery } },
+        async ({ tenantId, query: q }) => {
+          let assetId: AssetId | undefined
+          if (q.asset !== undefined) {
+            try {
+              assetId = q.asset === 'native' ? NATIVE : parseAsset(q.asset)
+            } catch (err) {
+              if (err instanceof InvalidAssetError) {
+                throw new HttpProblem(400, 'invalid_request', `asset must be "native" or CODE:ISSUER: ${err.message}`)
+              }
+              throw err
+            }
+          }
+          const limits = await store.listWalletLimits({
+            tenantId,
+            ...(q.account === undefined ? {} : { account: q.account }),
+            ...(assetId === undefined ? {} : { asset: assetId }),
+          })
+          return { data: limits.map(walletLimitJson) }
+        },
+      )
+
+      const upsertLimit = async (
+        tenantId: string,
+        body: { account: string; asset: string; minAmount?: string | null; maxAmount?: string | null },
+      ) => {
+        let assetId: AssetId
+        try {
+          assetId = body.asset === 'native' ? NATIVE : parseAsset(body.asset)
+        } catch (err) {
+          if (err instanceof InvalidAssetError) {
+            throw new HttpProblem(422, 'invalid_expectation', `asset must be "native" or CODE:ISSUER: ${err.message}`)
+          }
+          throw err
+        }
+        let minAmount: Money | null = null
+        let maxAmount: Money | null = null
+        try {
+          if (body.minAmount != null) minAmount = Money.parse(body.minAmount, assetId)
+          if (body.maxAmount != null) maxAmount = Money.parse(body.maxAmount, assetId)
+        } catch (err) {
+          if (err instanceof PrecisionError) throw new HttpProblem(422, 'invalid_expectation', err.message)
+          throw err
+        }
+        const saved = await store.transaction((tx) =>
+          tx.setWalletLimit({ tenantId, account: body.account, asset: assetId, minAmount, maxAmount }),
+        )
+        return walletLimitJson(saved)
+      }
+
+      v1.put<{ Body: { account: string; asset: string; minAmount?: string | null; maxAmount?: string | null } }>(
+        '/limits',
+        { schema: { body: walletLimitBody } },
+        async ({ tenantId, body }) => upsertLimit(tenantId, body),
+      )
+
+      v1.post<{ Body: { account: string; asset: string; minAmount?: string | null; maxAmount?: string | null } }>(
+        '/limits',
+        { schema: { body: walletLimitBody } },
+        async ({ tenantId, body }) => upsertLimit(tenantId, body),
+      )
+
+      v1.delete<{ Querystring: { account: string; asset: string } }>(
+        '/limits',
+        { schema: { querystring: removeWalletLimitQuery } },
+        async ({ tenantId, query: q }, reply) => {
+          let assetId: AssetId
+          try {
+            assetId = q.asset === 'native' ? NATIVE : parseAsset(q.asset)
+          } catch (err) {
+            if (err instanceof InvalidAssetError) {
+              throw new HttpProblem(400, 'invalid_request', `asset must be "native" or CODE:ISSUER: ${err.message}`)
+            }
+            throw err
+          }
+          const removed = await store.transaction((tx) => tx.removeWalletLimit(tenantId, q.account, assetId))
+          if (!removed) throw new HttpProblem(404, 'not_found', `No wallet limit for ${q.account} on ${assetId}.`)
+          return reply.code(204).send()
         },
       )
     },

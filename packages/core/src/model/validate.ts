@@ -12,12 +12,14 @@ import type {
   NewAccountEntity,
   NewAccountOpening,
   NewAllocation,
+  NewDiscoveryRule,
   NewEntity,
   NewException,
   NewExpectation,
   NewInternalTransferLink,
   NewJournalEntry,
   NewMovement,
+  NewWalletLimit,
 } from "./types.js";
 import {
   EXCEPTION_CODES,
@@ -204,6 +206,7 @@ export function assertValidNewMovement(m: NewMovement): void {
     );
   }
   positive("amount", m.amount);
+  if (m.counterAmount != null) positive("counterAmount", m.counterAmount);
   if (m.counterparty != null) {
     const c = m.counterparty;
     if (!(ACCOUNT_RE.test(c) || MUXED_RE.test(c) || CONTRACT_RE.test(c))) {
@@ -393,4 +396,34 @@ export function assertValidNewJournalEntry(e: NewJournalEntry): void {
     if (line.exceptionId != null)
       text(`lines[${i}].exceptionId`, line.exceptionId);
   });
+}
+
+export function assertValidNewWalletLimit(limit: NewWalletLimit): void {
+  text("tenantId", limit.tenantId);
+  account("account", limit.account);
+  text("asset", limit.asset);
+  const min = limit.minAmount ?? null;
+  const max = limit.maxAmount ?? null;
+  if (min === null && max === null) {
+    throw new ValidationError("limit", "at least one of minAmount or maxAmount must be set");
+  }
+  if (min !== null) {
+    if (min.asset !== limit.asset) throw new ValidationError("minAmount", "asset must match limit.asset");
+    if (min.raw < 0n) throw new ValidationError("minAmount", "must be non-negative");
+  }
+  if (max !== null) {
+    if (max.asset !== limit.asset) throw new ValidationError("maxAmount", "asset must match limit.asset");
+    if (max.raw < 0n) throw new ValidationError("maxAmount", "must be non-negative");
+  }
+  if (min !== null && max !== null && min.compare(max) > 0) {
+    throw new ValidationError("minAmount", "cannot exceed maxAmount");
+  }
+}
+
+export function assertValidNewDiscoveryRule(rule: NewDiscoveryRule): void {
+  text("tenantId", rule.tenantId);
+  classicAccount("sponsor", rule.sponsor);
+  if (rule.maxAccounts !== undefined && (!Number.isSafeInteger(rule.maxAccounts) || rule.maxAccounts < 1)) {
+    throw new ValidationError("maxAccounts", "must be a positive integer");
+  }
 }

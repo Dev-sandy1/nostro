@@ -37,6 +37,7 @@ import type {
   NewAccountEntity,
   NewAccountOpening,
   NewAllocation,
+  NewDiscoveryRule,
   NewEntity,
   NewInternalTransferLink,
   NewException,
@@ -44,21 +45,26 @@ import type {
   NewSchedule,
   NewJournalEntry,
   NewMovement,
+  NewWalletLimit,
   MovementValuation,
   NewMovementValuation,
   ValuationQuery,
   OpeningBalance,
+  DiscoveryRule,
+  WalletLimit,
 } from '../model/index.js'
 import {
   assertValidNewJournalEntry,
   assertValidNewAccountEntity,
   assertValidNewAccountOpening,
+  assertValidNewDiscoveryRule,
   assertValidNewEntity,
   assertValidNewInternalTransferLink,
   assertValidNewAllocation,
   assertValidNewException,
   assertValidNewExpectation,
   assertValidNewMovement,
+  assertValidNewWalletLimit,
   ValidationError,
 } from '../model/index.js'
 import type {
@@ -72,6 +78,7 @@ import type {
   SumAllocationsQuery,
   ExceptionQuery,
   ExpectationQuery,
+  WalletLimitQuery,
 
   InsertMovementsResult,
   JournalQuery,
@@ -143,6 +150,8 @@ interface State {
   readonly expectationRefs: Map<string, string>
   /** (tenant, normalised key) → expectation ids. A key can name several invoices. */
   readonly expectationKeys: Map<string, readonly string[]>
+  /** (tenant, memo_type, memo_key) → expectation ids. Indexed exact memo lookup (#185). */
+  readonly expectationMemos: Map<string, readonly string[]>
   readonly allocations: Map<string, Allocation>
   /** Keyed by (tenant, movement). One decision record per decided movement. */
   readonly decisions: Map<string, DecisionRecord>
@@ -152,6 +161,12 @@ interface State {
   readonly apiKeys: Map<string, ApiKeyRow>
   /** (tenant, account) → the watched account. */
   readonly watched: Map<string, WatchedAccountRow>
+  /** (tenant, account) → ignored discovered accounts (#183). */
+  readonly ignoredDiscovered: Map<string, Date>
+  /** (tenant, sponsor) → discovery rule (#183). */
+  readonly discoveryRules: Map<string, DiscoveryRule>
+  /** (tenant, account, asset) → wallet limit (#181). */
+  readonly walletLimits: Map<string, WalletLimit>
   /** (tenant, network, source, account) → sync state. */
   readonly syncState: Map<string, SyncStateRow>
   journalSeq: number
@@ -190,12 +205,16 @@ function emptyState(): State {
       schedules: new Map(),
     expectationRefs: new Map(),
     expectationKeys: new Map(),
+    expectationMemos: new Map(),
     allocations: new Map(),
     decisions: new Map(),
     exceptions: new Map(),
     cursors: new Map(),
     apiKeys: new Map(),
     watched: new Map(),
+    ignoredDiscovered: new Map(),
+    discoveryRules: new Map(),
+    walletLimits: new Map(),
     syncState: new Map(),
     journalSeq: 0,
     journal: new Map(),
@@ -227,12 +246,16 @@ function cloneState(s: State): State {
     schedules: new Map(s.schedules),
     expectationRefs: new Map(s.expectationRefs),
     expectationKeys: new Map(s.expectationKeys),
+    expectationMemos: new Map(s.expectationMemos),
     allocations: new Map(s.allocations),
     decisions: new Map(s.decisions),
     exceptions: new Map(s.exceptions),
     cursors: new Map(s.cursors),
     apiKeys: new Map(s.apiKeys),
     watched: new Map(s.watched),
+    ignoredDiscovered: new Map(s.ignoredDiscovered),
+    discoveryRules: new Map(s.discoveryRules),
+    walletLimits: new Map(s.walletLimits),
     syncState: new Map(s.syncState),
     journalSeq: s.journalSeq,
     journal: new Map(s.journal),
@@ -265,11 +288,19 @@ const internalTransferKey = (l: Pick<InternalTransferLink, 'tenantId' | 'network
 const copyDate = (d: Date): Date => new Date(d.getTime())
 const copyOpeningBalance = (b: OpeningBalance): OpeningBalance => Object.freeze({ amount: b.amount, lastModifiedLedger: b.lastModifiedLedger })
 
+const memoIndexKey = (tenantId: string, memo: { readonly type: string; readonly value: string | bigint }) =>
+  key(tenantId, memo.type, String(memo.value))
+
 const addReferenceKeys = (state: State, e: Expectation): void => {
   for (const normalized of expectationReferenceKeys(e.reference, e.memo)) {
     const indexKey = key(e.tenantId, normalized)
     const ids = state.expectationKeys.get(indexKey) ?? []
     if (!ids.includes(e.id)) state.expectationKeys.set(indexKey, [...ids, e.id])
+  }
+  if (e.memo !== null) {
+    const mk = memoIndexKey(e.tenantId, e.memo)
+    const ids = state.expectationMemos.get(mk) ?? []
+    if (!ids.includes(e.id)) state.expectationMemos.set(mk, [...ids, e.id])
   }
 }
 
@@ -279,6 +310,12 @@ const removeReferenceKeys = (state: State, e: Expectation): void => {
     const ids = (state.expectationKeys.get(indexKey) ?? []).filter((id) => id !== e.id)
     if (ids.length === 0) state.expectationKeys.delete(indexKey)
     else state.expectationKeys.set(indexKey, ids)
+  }
+  if (e.memo !== null) {
+    const mk = memoIndexKey(e.tenantId, e.memo)
+    const ids = (state.expectationMemos.get(mk) ?? []).filter((id) => id !== e.id)
+    if (ids.length === 0) state.expectationMemos.delete(mk)
+    else state.expectationMemos.set(mk, ids)
   }
 }
 
@@ -317,6 +354,7 @@ abstract class MemoryReader implements StoreReader {
       if (q.entityId !== undefined && m.entityId !== q.entityId) continue
       if (q.txHash !== undefined && m.txHash !== q.txHash) continue
       if (q.counterparty !== undefined && m.counterparty !== q.counterparty) continue
+      if (q.counterAsset !== undefined && m.counterAmount?.asset !== q.counterAsset) continue
       if (q.kind !== undefined && m.kind !== q.kind) continue
       if (q.fromLedger !== undefined && m.ledger < q.fromLedger) continue
       if (q.toLedger !== undefined && m.ledger >= q.toLedger) continue
@@ -370,8 +408,14 @@ abstract class MemoryReader implements StoreReader {
     this.check()
     if (q.ids?.length === 0) return []
     const ids = q.ids === undefined ? null : new Set(q.ids)
+    const source: Iterable<Expectation> =
+      q.memo !== undefined
+        ? (this.snapshot().expectationMemos.get(memoIndexKey(q.tenantId, q.memo)) ?? [])
+            .map((id) => this.snapshot().expectations.get(id))
+            .filter((e): e is Expectation => e !== undefined)
+        : this.snapshot().expectations.values()
     const out: Expectation[] = []
-    for (const e of this.snapshot().expectations.values()) {
+    for (const e of source) {
       if (e.tenantId !== q.tenantId) continue
       if (ids !== null && !ids.has(e.id)) continue
       if (q.account !== undefined && e.account !== q.account) continue
@@ -380,6 +424,7 @@ abstract class MemoryReader implements StoreReader {
       if (q.status !== undefined && !q.status.includes(e.status)) continue
       if (q.expiresBefore && (!e.expiresAt || e.expiresAt > q.expiresBefore)) continue
       if (q.muxedId !== undefined && e.muxedId !== q.muxedId) continue
+      if (q.memo !== undefined && (e.memo === null || e.memo.type !== q.memo.type || e.memo.value !== q.memo.value)) continue
       if (q.afterSeq !== undefined && e.seq <= q.afterSeq) continue
       out.push(e)
       if (q.limit !== undefined && out.length >= q.limit) break
@@ -661,6 +706,40 @@ abstract class MemoryReader implements StoreReader {
       .sort((a, b) => a.addedAt.getTime() - b.addedAt.getTime() || (a.account < b.account ? -1 : 1))
   }
 
+  async listIgnoredDiscoveredAccounts(tenantId: string): Promise<string[]> {
+    this.check()
+    const out: string[] = []
+    for (const k of this.snapshot().ignoredDiscovered.keys()) {
+      const [t, account] = JSON.parse(k) as [string, string]
+      if (t === tenantId && account !== undefined) out.push(account)
+    }
+    return out.sort()
+  }
+
+  async listDiscoveryRules(tenantId: string): Promise<DiscoveryRule[]> {
+    this.check()
+    return [...this.snapshot().discoveryRules.values()]
+      .filter((r) => r.tenantId === tenantId)
+      .sort((a, b) => (a.sponsor < b.sponsor ? -1 : a.sponsor > b.sponsor ? 1 : 0))
+  }
+
+  async getDiscoveryRule(tenantId: string, sponsor: string): Promise<DiscoveryRule | null> {
+    this.check()
+    return this.snapshot().discoveryRules.get(key(tenantId, sponsor)) ?? null
+  }
+
+  async listWalletLimits(q: WalletLimitQuery): Promise<WalletLimit[]> {
+    this.check()
+    return [...this.snapshot().walletLimits.values()]
+      .filter(
+        (l) =>
+          l.tenantId === q.tenantId &&
+          (q.account === undefined || l.account === q.account) &&
+          (q.asset === undefined || l.asset === q.asset),
+      )
+      .sort((a, b) => (a.account < b.account ? -1 : a.account > b.account ? 1 : a.asset < b.asset ? -1 : a.asset > b.asset ? 1 : 0))
+  }
+
   async listSyncState(tenantId: string): Promise<SyncStateRow[]> {
     this.check()
     return [...this.snapshot().syncState.values()]
@@ -884,6 +963,7 @@ class MemoryTx extends MemoryReader implements StoreTx {
         direction: n.direction,
         kind: n.kind,
         amount: n.amount,
+        counterAmount: n.counterAmount ?? null,
         counterparty: n.counterparty ?? null,
         muxedId: n.muxedId ?? null,
         memo: n.memo == null ? null : Object.freeze(storedMemo(n.memo)),
@@ -991,6 +1071,9 @@ class MemoryTx extends MemoryReader implements StoreTx {
   async addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow> {
     this.check()
     const k = key(row.tenantId, row.account)
+    if (row.source !== 'discovered') {
+      this.draft.ignoredDiscovered.delete(k)
+    }
     const existing = this.draft.watched.get(k)
     if (existing !== undefined) return existing
     const stored: WatchedAccountRow = Object.freeze({ ...row, addedAt: copyDate(row.addedAt) })
@@ -1000,7 +1083,94 @@ class MemoryTx extends MemoryReader implements StoreTx {
 
   async removeWatchedAccount(tenantId: string, account: string): Promise<boolean> {
     this.check()
-    return this.draft.watched.delete(key(tenantId, account))
+    const k = key(tenantId, account)
+    const existing = this.draft.watched.get(k)
+    if (existing === undefined) return false
+    this.draft.watched.delete(k)
+    if (existing.source === 'discovered') {
+      this.draft.ignoredDiscovered.set(k, this.now())
+    }
+    return true
+  }
+
+  async addDiscoveryRule(n: NewDiscoveryRule): Promise<DiscoveryRule> {
+    this.check()
+    assertValidNewDiscoveryRule(n)
+    const k = key(n.tenantId, n.sponsor)
+    const existing = this.draft.discoveryRules.get(k)
+    const now = this.now()
+    if (existing !== undefined) {
+      const updated: DiscoveryRule = Object.freeze({
+        ...existing,
+        maxAccounts: n.maxAccounts ?? existing.maxAccounts,
+        updatedAt: now,
+      })
+      this.draft.discoveryRules.set(k, updated)
+      return updated
+    }
+    const record: DiscoveryRule = Object.freeze({
+      id: this.ids(),
+      tenantId: n.tenantId,
+      sponsor: n.sponsor,
+      maxAccounts: n.maxAccounts ?? 1_000,
+      lastRunAt: null,
+      lastCount: null,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now,
+    })
+    this.draft.discoveryRules.set(k, record)
+    return record
+  }
+
+  async removeDiscoveryRule(tenantId: string, sponsor: string): Promise<boolean> {
+    this.check()
+    return this.draft.discoveryRules.delete(key(tenantId, sponsor))
+  }
+
+  async recordDiscoveryRun(
+    tenantId: string,
+    sponsor: string,
+    result: { readonly at: Date; readonly count: number; readonly error: string | null },
+  ): Promise<DiscoveryRule | null> {
+    this.check()
+    const k = key(tenantId, sponsor)
+    const existing = this.draft.discoveryRules.get(k)
+    if (existing === undefined) return null
+    const updated: DiscoveryRule = Object.freeze({
+      ...existing,
+      lastRunAt: copyDate(result.at),
+      lastCount: result.count,
+      lastError: result.error,
+      updatedAt: this.now(),
+    })
+    this.draft.discoveryRules.set(k, updated)
+    return updated
+  }
+
+  async setWalletLimit(n: NewWalletLimit): Promise<WalletLimit> {
+    this.check()
+    assertValidNewWalletLimit(n)
+    const k = key(n.tenantId, n.account, n.asset)
+    const existing = this.draft.walletLimits.get(k)
+    const now = this.now()
+    const record: WalletLimit = Object.freeze({
+      id: existing?.id ?? this.ids(),
+      tenantId: n.tenantId,
+      account: n.account,
+      asset: n.asset,
+      minAmount: n.minAmount ?? null,
+      maxAmount: n.maxAmount ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    })
+    this.draft.walletLimits.set(k, record)
+    return record
+  }
+
+  async removeWalletLimit(tenantId: string, account: string, assetId: string): Promise<boolean> {
+    this.check()
+    return this.draft.walletLimits.delete(key(tenantId, account, assetId))
   }
 
   async recordSyncState(state: SyncStateRow): Promise<void> {
@@ -1743,6 +1913,8 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
     for (const r of s.valuations.values()) touch(r.tenantId, r.valuedAt)
     for (const r of s.apiKeys.values()) touch(r.tenantId, r.createdAt)
     for (const r of s.watched.values()) touch(r.tenantId, r.addedAt)
+    for (const r of s.discoveryRules.values()) touch(r.tenantId, r.createdAt)
+    for (const r of s.walletLimits.values()) touch(r.tenantId, r.createdAt)
     for (const r of s.syncState.values()) touch(r.tenantId, r.lastAttemptAt)
     for (const r of s.deliveryAttempts.values()) touch(r.tenantId, r.at)
     for (const r of s.rewinds.values()) touch(r.tenantId, r.at)
@@ -1869,6 +2041,9 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
       addCount('export_batches', batchCount)
       addCount('exports', 0)
       addCount('accrual_modes', 0)
+      dropMapValues('wallet_limits', draft.walletLimits)
+      dropMapValues('discovery_rules', draft.discoveryRules)
+      dropMapByTenantPrefix('ignored_discovered_accounts', draft.ignoredDiscovered)
       dropMapValues('sync_state', draft.syncState)
       dropMapValues('watched_accounts', draft.watched)
       dropMapValues('api_keys', draft.apiKeys)

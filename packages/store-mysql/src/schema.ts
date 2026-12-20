@@ -721,6 +721,59 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        GENERATED ALWAYS AS (CASE WHEN code = 'EXPECTATION_EXPIRED' AND status = 'open' THEN expectation_id END) STORED`,
     `CREATE INDEX expectations_expiry ON ${s}.expectations (tenant_id, status, expires_at)`,
   ],
+  // #181, #183, #184, #185: path-payment counter amounts, indexed expectation
+  // memos, sponsor discovery rules & ignored list, wallet limits & WALLET_PROBLEM.
+  (s) => [
+    `ALTER TABLE ${s}.movements
+       ADD COLUMN counter_asset VARCHAR(191) NULL,
+       ADD COLUMN counter_decimals INT NULL,
+       ADD COLUMN counter_amount ${MONEY} NULL,
+       ADD CONSTRAINT movements_counter_decimals_check CHECK (counter_decimals IS NULL OR counter_decimals BETWEEN 0 AND 38),
+       ADD CONSTRAINT movements_counter_amount_check CHECK (counter_amount IS NULL OR counter_amount > 0),
+       ADD CONSTRAINT movements_counter_triplet_check CHECK ((counter_asset IS NULL) = (counter_decimals IS NULL) AND (counter_decimals IS NULL) = (counter_amount IS NULL))`,
+    `CREATE INDEX movements_counter_asset ON ${s}.movements (tenant_id, counter_asset, seq)`,
+    `CREATE INDEX expectations_memo ON ${s}.expectations (tenant_id, memo_type, memo_value)`,
+    `CREATE INDEX expectations_memo_text ON ${s}.expectations (tenant_id, memo_type, memo_text(191))`,
+    `ALTER TABLE ${s}.watched_accounts DROP CHECK watched_accounts_source_check`,
+    `ALTER TABLE ${s}.watched_accounts ADD CONSTRAINT watched_accounts_source_check CHECK (source IN ('config', 'api', 'discovered'))`,
+    `CREATE TABLE IF NOT EXISTS ${s}.discovery_rules (
+       id           ${T} NOT NULL UNIQUE,
+       tenant_id    ${T} NOT NULL,
+       sponsor      ${T} NOT NULL,
+       max_accounts INT NOT NULL,
+       last_run_at  ${TIME} NULL,
+       last_count   INT NULL,
+       last_error   TEXT NULL,
+       created_at   ${TIME} NOT NULL,
+       updated_at   ${TIME} NOT NULL,
+       PRIMARY KEY (tenant_id, sponsor),
+       CHECK (max_accounts >= 1)
+     )${ENGINE}`,
+    `CREATE TABLE IF NOT EXISTS ${s}.ignored_discovered_accounts (
+       tenant_id  ${T} NOT NULL,
+       account    ${T} NOT NULL,
+       removed_at ${TIME} NOT NULL,
+       PRIMARY KEY (tenant_id, account)
+     )${ENGINE}`,
+    `CREATE TABLE IF NOT EXISTS ${s}.wallet_limits (
+       id           ${T} NOT NULL UNIQUE,
+       tenant_id    ${T} NOT NULL,
+       account      ${T} NOT NULL,
+       asset        ${T} NOT NULL,
+       min_decimals INT NULL,
+       min_amount   ${MONEY} NULL,
+       max_decimals INT NULL,
+       max_amount   ${MONEY} NULL,
+       created_at   ${TIME} NOT NULL,
+       updated_at   ${TIME} NOT NULL,
+       PRIMARY KEY (tenant_id, account, asset),
+       CHECK (min_decimals IS NULL OR min_decimals BETWEEN 0 AND 38),
+       CHECK (max_decimals IS NULL OR max_decimals BETWEEN 0 AND 38),
+       CHECK (min_amount IS NOT NULL OR max_amount IS NOT NULL)
+     )${ENGINE}`,
+    `ALTER TABLE ${s}.exceptions DROP CHECK exceptions_code_check`,
+    `ALTER TABLE ${s}.exceptions ADD CONSTRAINT exceptions_code_check CHECK (code IN (${list(CORE_EXCEPTION_CODES)}))`,
+  ],
 ]
 
 export const SCHEMA_LISTS = {
