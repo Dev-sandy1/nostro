@@ -30,6 +30,9 @@ import { movements } from './commands/movements.js'
 import { open } from './commands/open.js'
 import { post } from './commands/post.js'
 import { pruneEventsCommand } from './commands/prune-events.js'
+import { dumpCommand } from './commands/dump.js'
+import { loadCommand } from './commands/load.js'
+import { tenants } from './commands/tenants.js'
 import { period } from './commands/period.js'
 import { reconcile } from './commands/reconcile.js'
 import { replay } from './commands/replay.js'
@@ -74,6 +77,9 @@ export const COMMANDS: readonly Command[] = [
   exportJournal,
   journalCommand,
   pruneEventsCommand,
+  dumpCommand,
+  loadCommand,
+  tenants,
   serve,
   configCommand,
 ]
