@@ -5,11 +5,11 @@
  * own cursor. Run both sources for every watched account, or the balance
  * invariant will be short by every fee the account paid.
  */
-import type { MovementSource, PullRequest, PullResult, SourceGap, PulledSourceRecord } from '../../ingest/index.js'
+import type { MovementSource, NetworkIdentity, PullRequest, PullResult, SourceGap, PulledSourceRecord } from '../../ingest/index.js'
 import type { HorizonClient, Page } from './client.js'
 import { HorizonError } from './client.js'
 import type { NormalizeContext } from './normalize.js'
-import { normalizeEffects, normalizeFee } from './normalize.js'
+import { normalizeEffects, normalizeFee, unknownHorizonTypes } from './normalize.js'
 import type { HorizonEffect, HorizonOperation, HorizonTransaction } from './records.js'
 import { ledgerOfToid, operationIdOf } from './records.js'
 
@@ -34,6 +34,16 @@ export interface HorizonEffectsSourceOptions extends HorizonSourceOptions {
   readonly lookupBudget?: number
   /** Most effect pages to read to finish one oversized operation. Default 50. */
   readonly maxPagesPerOperation?: number
+  /**
+   * How long an operation Horizon answers 404 for may be "not there yet"
+   * rather than gone, measured from its effect's `created_at` (#168). A
+   * younger one ends the batch before it and the next round reads it again;
+   * an older one is recorded with `enrichment: 'missing'`. `0` records it
+   * as missing at once. Default 5 minutes.
+   */
+  readonly enrichmentGraceMs?: number
+  /** The clock for the grace period. Default `() => new Date()`. */
+  readonly now?: () => Date
 }
 
 /** A cursor that reads from the start; used when an account has no history yet. */
@@ -70,12 +80,9 @@ function cursorLedger(cursor: string | null): number | null {
 }
 
 /**
- * Detect a retention gap without adding a call to an ordinary pull. A page
- * that begins far past the cursor, or a first sync whose history does not
- * begin with `account_created`, is the only reason to read GET /. An account
- * created inside the window always starts its effects with `account_created`;
- * the fees feed alone cannot tell an old account from a new one, so it only
- * checks stored cursors.
+ * Detect a retention gap. Uses `completeThrough` when available: a cursor
+ * below `completeThrough` is not a gap even if stale. Falls back to the
+ * old cursor-versus-elder check for streams from before this feature.
  */
 async function retentionGap(
   client: HorizonClient,
@@ -83,8 +90,13 @@ async function retentionGap(
   firstLedger: number,
   firstType: string | null,
   earliest: boolean,
+  completeThrough?: number,
 ): Promise<SourceGap | null> {
   const from = cursorLedger(cursor)
+  // If we have a watermark, a cursor below it is not a gap.
+  if (completeThrough !== undefined && from !== null && from < completeThrough) {
+    return null
+  }
   const stale = from !== null && firstLedger - from > LEDGER_JUMP
   const firstSync = earliest && cursor === null && firstType !== 'account_created'
   if (!stale && !firstSync) return null
@@ -157,6 +169,8 @@ export class HorizonEffectsSource implements MovementSource {
   private readonly start: 'earliest' | 'latest'
   private readonly lookupBudget: number
   private readonly maxPagesPerOperation: number
+  private readonly enrichmentGraceMs: number
+  private readonly now: () => Date
 
   constructor(options: HorizonEffectsSourceOptions) {
     this.client = options.client
@@ -164,6 +178,8 @@ export class HorizonEffectsSource implements MovementSource {
     this.start = options.start ?? 'earliest'
     this.lookupBudget = Math.max(1, options.lookupBudget ?? 50)
     this.maxPagesPerOperation = options.maxPagesPerOperation ?? 50
+    this.enrichmentGraceMs = Math.max(0, options.enrichmentGraceMs ?? 5 * 60 * 1000)
+    this.now = options.now ?? (() => new Date())
   }
 
   /** Capture the effects position to pass as the exclusive cursor on a later live pull. */
@@ -174,6 +190,11 @@ export class HorizonEffectsSource implements MovementSource {
   async historyWindow(): Promise<{ elderLedger: number; latestLedger: number }> {
     const root = await this.client.root()
     return { elderLedger: root.history_elder_ledger, latestLedger: root.history_latest_ledger }
+  }
+
+  async networkIdentity(): Promise<NetworkIdentity | null> {
+    const root = await this.client.root()
+    return typeof root.network_passphrase === 'string' ? { passphrase: root.network_passphrase } : null
   }
 
   async pull({ tenantId, account, cursor, limit, includeSourceRecords }: HorizonPullRequest): Promise<HorizonEffectsPullResult> {
@@ -199,7 +220,7 @@ export class HorizonEffectsSource implements MovementSource {
     let caughtUp = page.records.length < limit
     let records = caughtUp ? [...page.records] : await this.wholeOperations(path, page.records, limit)
 
-    const { operations, stopAt } = await this.enrich(account, records)
+    const { operations, stopAt, waiting } = await this.enrich(account, records)
     if (stopAt !== null) {
       records = records.filter((r) => BigInt(operationIdOf(r)) < stopAt)
       if (includeSourceRecords) {
@@ -209,8 +230,25 @@ export class HorizonEffectsSource implements MovementSource {
       caughtUp = false
     }
 
+    // A full page whose records are all kept proves every record of the account
+    // up to the ledger before its last record has been read (#166). This costs
+    // no extra request; a short page gives no watermark.
+    const completeThrough = page.records.length === limit && stopAt === null && records.length > 0
+      ? ledgerOfToid(operationIdOf(records[records.length - 1]!)) - 1
+      : undefined
+    if (records.length === 0) {
+      // The first operation is still on its way: hold the stream where it was.
+      return {
+        movements: [], cursor: from, caughtUp: false,
+        ...(includeSourceRecords ? { movementSourceRecords: [], sourceRecords: { effects: [], operations: [] } } : {}),
+        ...(gap === null ? {} : { gap }),
+        ...(waiting === null ? {} : { waiting }),
+      }
+    }
+
     const ctx: NormalizeContext = { tenantId, network: this.network, source: this.name, account }
     const movements = normalizeEffects(records, operations, ctx)
+    const unknown = unknownHorizonTypes(records, operations, ctx)
     const sourceRecords: PulledSourceRecord[] = includeSourceRecords ? [
       ...records.map((record) => ({ kind: 'effect' as const, id: record.id, json: withoutLinks(record),
         movementExternalIds: movements.filter((m) => m.externalId === record.id || m.externalId.startsWith(`${record.id}:`)).map((m) => m.externalId) })),
@@ -223,7 +261,12 @@ export class HorizonEffectsSource implements MovementSource {
       ...(includeSourceRecords ? { sourceRecords: { effects: records, operations: [...operations.values()] } } : {}),
       cursor: records[records.length - 1]!.paging_token,
       caughtUp,
+      ...(completeThrough === undefined ? {} : { completeThrough }),
       ...(gap === null ? {} : { gap }),
+      ...(waiting === null ? {} : { waiting }),
+      ...(unknown.length === 0 ? {} : {
+        unknownTypes: unknown.map((u) => ({ reason: u.reason, type: u.type, operationId: u.operationId, record: withoutLinks(u.record) })),
+      }),
     }
   }
 
@@ -264,16 +307,17 @@ export class HorizonEffectsSource implements MovementSource {
    * Fetch the joined operation for every operation that moved value. Reads
    * the account's operations feed over the range first, then looks up the
    * rest one by one. Returns `stopAt` when the lookup budget ran out first.
+   * Also stops, with `waiting`, before a recent operation Horizon cannot find yet.
    */
   private async enrich(
     account: string,
     records: readonly HorizonEffect[],
-  ): Promise<{ operations: Map<string, HorizonOperation>; stopAt: bigint | null }> {
+  ): Promise<{ operations: Map<string, HorizonOperation>; stopAt: bigint | null; waiting: { operationId: string; ledger: number } | null }> {
     const operations = new Map<string, HorizonOperation>()
     const needed = [...new Set(records.filter((r) => VALUE_EFFECTS.has(r.type)).map(operationIdOf))]
       .map(BigInt)
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-    if (needed.length === 0) return { operations, stopAt: null }
+    if (needed.length === 0) return { operations, stopAt: null, waiting: null }
 
     const wanted = new Set(needed.map(String))
     const last = needed[needed.length - 1]!
@@ -293,16 +337,24 @@ export class HorizonEffectsSource implements MovementSource {
     let budget = this.lookupBudget
     for (const id of needed) {
       if (operations.has(String(id))) continue
-      if (budget === 0) return { operations, stopAt: id }
+      if (budget === 0) return { operations, stopAt: id, waiting: null }
       budget -= 1
       try {
         operations.set(String(id), await this.client.get<HorizonOperation>(`/operations/${id}`, { join: 'transactions' }))
       } catch (err) {
-        // Horizon no longer has it: the movement is recorded with enrichment missing.
         if (!isNotFound(err)) throw err
+        // A 404 for a recent operation may mean this Horizon server has not read
+        // its ledger yet (#168): end the batch before it and read it again next
+        // round. Past the grace period it is gone, and the movement is recorded
+        // with enrichment missing.
+        const effect = records.find((r) => BigInt(operationIdOf(r)) === id)
+        const age = effect === undefined ? Infinity : this.now().getTime() - new Date(effect.created_at).getTime()
+        if (age < this.enrichmentGraceMs) {
+          return { operations, stopAt: id, waiting: { operationId: String(id), ledger: ledgerOfToid(String(id)) } }
+        }
       }
     }
-    return { operations, stopAt: null }
+    return { operations, stopAt: null, waiting: null }
   }
 }
 
@@ -326,6 +378,11 @@ export class HorizonFeesSource implements MovementSource {
   async historyWindow(): Promise<{ elderLedger: number; latestLedger: number }> {
     const root = await this.client.root()
     return { elderLedger: root.history_elder_ledger, latestLedger: root.history_latest_ledger }
+  }
+
+  async networkIdentity(): Promise<NetworkIdentity | null> {
+    const root = await this.client.root()
+    return typeof root.network_passphrase === 'string' ? { passphrase: root.network_passphrase } : null
   }
 
   async pull({ tenantId, account, cursor, limit, includeSourceRecords }: HorizonPullRequest): Promise<HorizonFeesPullResult> {

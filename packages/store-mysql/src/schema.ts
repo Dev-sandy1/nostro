@@ -800,6 +800,10 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
   (s) => [
     `CREATE INDEX movements_memo_value ON ${s}.movements (tenant_id, memo_value)`,
     `CREATE INDEX movements_memo_text ON ${s}.movements (tenant_id, memo_text(28))`,
+  (s) => [
+    `CREATE TABLE ${s}.networks (
+      label ${T} NOT NULL PRIMARY KEY, passphrase TEXT NOT NULL, pinned_at ${TIME} NOT NULL
+    )${ENGINE}`,
   ],
 ]
 

@@ -46,6 +46,11 @@ export interface AccountSyncReport {
   /** Another writer advanced the cursor mid-batch; this batch was discarded. */
   readonly contended: boolean
   readonly error: Error | null
+  /**
+   * Set when the stream stopped before a recent operation the source could
+   * not find yet (#168). The next round reads it again; this is not an error.
+   */
+  readonly waiting?: { readonly operationId: string; readonly ledger: number }
 }
 
 export interface SyncReport {
@@ -69,6 +74,7 @@ export async function sync(options: SyncOptions): Promise<SyncReport> {
   const batchSize = options.batchSize ?? 200
   const maxBatches = options.maxBatches ?? 10
   const reports: AccountSyncReport[] = []
+  await checkNetwork(options.store, options.source)
   for (const account of options.accounts) {
     reports.push(await syncAccount(options, account, batchSize, maxBatches))
   }
@@ -89,6 +95,7 @@ async function syncAccount(
   maxBatches: number,
 ): Promise<AccountSyncReport> {
   const key: CursorKey = { tenantId, network: source.network, source: source.name, account }
+
   let batches = 0
   let inserted = 0
   let duplicates = 0
@@ -97,6 +104,7 @@ async function syncAccount(
   let caughtUp = false
   let contended = false
   let error: Error | null = null
+  let waiting: { readonly operationId: string; readonly ledger: number } | null = null
   let cursor = await store.getCursor(key)
 
   try {
@@ -155,6 +163,33 @@ async function syncAccount(
             },
           })
         }
+        // Types the source does not know (#169): one open exception per account
+        // and type, written with the cursor so a restart cannot lose it.
+        const unknown = new Map((pulled.unknownTypes ?? []).map((u) => [`${u.reason}\u0000${u.type}`, u]))
+        if (unknown.size > 0) {
+          const open = await tx.listExceptions({ tenantId, code: 'SOURCE_GAP_DETECTED', status: 'open' })
+          for (const e of open) {
+            const evidence = e.evidence as { reason?: unknown; type?: unknown } | null
+            if (e.account === account && typeof evidence?.reason === 'string' && typeof evidence.type === 'string') {
+              unknown.delete(`${evidence.reason}\u0000${evidence.type}`)
+            }
+          }
+          for (const u of unknown.values()) {
+            const what = u.reason === 'unknown_effect' ? 'effect' : 'operation'
+            await tx.openException({
+              tenantId,
+              code: 'SOURCE_GAP_DETECTED',
+              account,
+              detail:
+                `${source.name} returned ${what} type "${u.type}", which nostro does not know. ` +
+                (u.reason === 'unknown_effect'
+                  ? 'No movement was recorded for it; check whether it moved value.'
+                  : 'Its movements were recorded as plain transfers with no counterparty.'),
+              evidence: { reason: u.reason, type: u.type, source: source.name, operationId: u.operationId, record: u.record },
+            })
+            gapOpened = true
+          }
+        }
         if (pulled.cursor !== null && pulled.cursor !== from) await tx.setCursor(key, pulled.cursor)
         return { ...written, gapOpened }
       })
@@ -165,13 +200,60 @@ async function syncAccount(
       if (result.gapOpened) gaps += 1
       cursor = pulled.cursor
       caughtUp = pulled.caughtUp
+      if (pulled.waiting !== undefined) {
+        waiting = pulled.waiting
+        break
+      }
     }
   } catch (err) {
     if (err instanceof CursorContendedError) contended = true
     else error = err instanceof Error ? err : new Error(String(err))
   }
 
-  return { account, batches, inserted, duplicates, conflicts, gaps, cursor, caughtUp, contended, error }
+  return { account, batches, inserted, duplicates, conflicts, gaps, cursor, caughtUp, contended, error, ...(waiting === null ? {} : { waiting }) }
+}
+
+/** The passphrases of the public networks; other labels keep the first one seen. */
+export const NETWORK_PASSPHRASES: Readonly<Record<string, string>> = Object.freeze({
+  public: 'Public Global Stellar Network ; September 2015',
+  testnet: 'Test SDF Network ; September 2015',
+})
+
+/** The source serves a different chain than the one this database knows under its label (#167). */
+export class NetworkChangedError extends Error {
+  public readonly code = 'NETWORK_CHANGED'
+  constructor(
+    public readonly network: string,
+    public readonly expected: string,
+    public readonly actual: string,
+  ) {
+    super(
+      `Network "${network}" is pinned to "${expected}", but the server answers for "${actual}". ` +
+        `Nothing was written. If this is the wrong server, fix its URL; if the network was reset, ` +
+        `start a new database or a new tenant, because the stored records belong to the old chain.`,
+    )
+    this.name = 'NetworkChangedError'
+  }
+}
+
+/**
+ * Check, before a round reads anything, that the source serves the chain this
+ * database knows under the label, and pin the label on first use. Sources that
+ * cannot identify their chain, or cannot be reached, are not checked.
+ */
+export async function checkNetwork(store: Store, source: MovementSource): Promise<void> {
+  // A server that cannot be reached is not a different chain: the pulls report
+  // that failure per account, as before.
+  const identity = await source.networkIdentity?.().catch(() => null) ?? null
+  if (identity === null) return
+  const pinned = await store.getNetwork(source.network)
+  const expected = NETWORK_PASSPHRASES[source.network] ?? pinned?.passphrase
+  if (expected !== undefined && expected !== identity.passphrase) {
+    throw new NetworkChangedError(source.network, expected, identity.passphrase)
+  }
+  if (pinned === null) {
+    await store.transaction((tx) => tx.pinNetwork({ label: source.network, passphrase: identity.passphrase }))
+  }
 }
 
 /** A source must only return movements for the stream it was asked about. */

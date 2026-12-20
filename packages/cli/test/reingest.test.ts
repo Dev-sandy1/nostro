@@ -24,4 +24,29 @@ describe('nostro reingest', () => {
     const help = await nostro(cwd, ['reingest', '--help'])
     expect(help.stdout).toContain('--json prints each outcome')
   })
+
+  it('prints differences and unchecked ledgers as text, and rejects incomplete ranges', async () => {
+    const cwd = await migrated()
+    const horizon = new FakeHorizon()
+    horizon.payment(10, A, B, '5')
+    const text = await nostro(cwd, ['reingest', '--account', A, '--from', '10', '--to', '20'], { fetch: horizon.fetch })
+    expect(text.code).toBe(1)
+    expect(text.stdout).toMatch(/^MISSING horizon .* ledger 10$/m)
+    expect(text.stdout).toContain('Not checked: ledgers 11-20')
+
+    await nostro(cwd, ['reingest', '--account', A, '--from', '10', '--to', '10', '--apply'], { fetch: horizon.fetch })
+    const clean = await nostro(cwd, ['reingest', '--account', A, '--from', '10', '--to', '10'], { fetch: horizon.fetch })
+    expect(clean.code).toBe(0)
+    expect(clean.stdout).toContain('No differences found in the checked Horizon window.')
+
+    for (const [args, message] of [
+      [['--account', A], 'reingest needs --from and --to ledger numbers'],
+      [['--account', A, '--from', '10', '--to', '9'], '--to must be greater than or equal to --from'],
+      [['--account', A, '--account', B, '--from', '1', '--to', '2'], 'reingest needs exactly one --account'],
+    ] as const) {
+      const run = await nostro(cwd, ['reingest', ...args])
+      expect(run.code, message).toBe(2)
+      expect(run.stderr).toContain(message)
+    }
+  })
 })

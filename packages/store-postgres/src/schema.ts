@@ -1049,6 +1049,13 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
   (s) => `
     CREATE INDEX IF NOT EXISTS movements_memo_value ON ${s}.movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
     CREATE INDEX IF NOT EXISTS movements_memo_text ON ${s}.movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  (s) => `
+    -- Each network label is pinned to one chain, shared by all tenants (#167).
+    CREATE TABLE ${s}.networks (
+      label      text PRIMARY KEY,
+      passphrase text NOT NULL,
+      pinned_at  timestamptz NOT NULL
+    );
   `,
 ]
 

@@ -1085,6 +1085,13 @@ PRIMARY KEY (tenant_id, destination)
   `
     CREATE INDEX IF NOT EXISTS movements_memo_value ON movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
     CREATE INDEX IF NOT EXISTS movements_memo_text ON movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  `
+    -- Each network label is pinned to one chain, shared by all tenants (#167).
+    CREATE TABLE networks (
+      label      TEXT PRIMARY KEY,
+      passphrase TEXT NOT NULL,
+      pinned_at  INTEGER NOT NULL
+    );
   `,
 ]
 

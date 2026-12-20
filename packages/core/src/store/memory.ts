@@ -49,7 +49,7 @@ import type {
   ValuationQuery,
   OpeningBalance,
 } from '../model/index.js'
-import type { SourceRecord, MovementSourceRecord } from './store.js'
+import type { SourceRecord, MovementSourceRecord, NetworkPin } from './store.js'
 import {
   assertValidNewJournalEntry,
   assertValidNewAccountEntity,
@@ -148,6 +148,7 @@ interface State {
   readonly accountOpenings: Map<string, AccountOpening>
   readonly movements: Map<string, Movement>
   readonly sourceRecords: Map<string, SourceRecord>
+  readonly networks: Map<string, NetworkPin>
   readonly movementSourceRecords: Map<string, Set<string>>
   /** Dedupe key → movement id. */
   readonly movementKeys: Map<string, string>
@@ -206,6 +207,7 @@ function emptyState(): State {
     accountOpenings: new Map(),
     movements: new Map(),
     sourceRecords: new Map(),
+    networks: new Map(),
     movementSourceRecords: new Map(),
     movementKeys: new Map(),
     expectations: new Map(),
@@ -248,6 +250,7 @@ function cloneState(s: State): State {
     accountOpenings: new Map(s.accountOpenings),
     movements: new Map(s.movements),
     sourceRecords: new Map(s.sourceRecords),
+    networks: new Map(s.networks),
     movementSourceRecords: new Map([...s.movementSourceRecords].map(([k, v]) => [k, new Set(v)])),
     movementKeys: new Map(s.movementKeys),
     expectations: new Map(s.expectations),
@@ -352,6 +355,11 @@ abstract class MemoryReader implements StoreReader {
     this.check()
     const m = this.snapshot().movements.get(id)
     return m !== undefined && m.tenantId === tenantId ? m : null
+  }
+
+  async getNetwork(label: string): Promise<NetworkPin | null> {
+    this.check()
+    return this.snapshot().networks.get(label) ?? null
   }
 
   async listMovementSourceRecords(tenantId: string, movementId: string): Promise<SourceRecord[]> {
@@ -1027,6 +1035,12 @@ class MemoryTx extends MemoryReader implements StoreTx {
     })
     this.draft.accountOpenings.set(k, record)
     return record
+  }
+
+  async pinNetwork(pin: { readonly label: string; readonly passphrase: string }): Promise<void> {
+    this.check()
+    if (this.draft.networks.has(pin.label)) return
+    this.draft.networks.set(pin.label, Object.freeze({ label: pin.label, passphrase: pin.passphrase, pinnedAt: this.now() }))
   }
 
   async insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void> {
