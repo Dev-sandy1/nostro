@@ -7,7 +7,10 @@ handle what nostro would not decide alone.
 ## What it does
 
 1. **Create an invoice** — records an expectation through the library (explained below).
-2. **Show what to pay** — the memo and the M... address, so the payer can quote the invoice.
+2. **Show what to pay** — `paymentRequest()` gives the account, the M... address, the memo to send,
+   the amount and a SEP-7 `web+stellar:pay` link. It picks the memo by the same rules `reconcile()`
+   matches on, so a payer who uses it settles the invoice (see `docs/matching.md`). The same details
+   come from `GET /v1/expectations/{id}/payment-request?network=testnet` when you use the HTTP API.
 3. **Receive a webhook** — verifies the signature on the raw body, deduplicates on the event id,
    and updates the invoice's status from `expectation.settled`, `expectation.partially_paid` and
    `expectation.cancelled`.

@@ -184,6 +184,49 @@ Ids are not permanent: `nostro amend ... --muxed-id none` (or `muxedId: null`) c
 can be reassigned. Uniqueness is checked against current rows, not a high-water mark, so clearing the
 highest id can make a later issue reuse it.
 
+### Telling the payer what to send
+
+A payment settles an expectation when the payer uses the right address, memo and amount.
+`paymentRequest()` says what those are, so they can go on the invoice:
+
+```ts
+import { paymentRequestFor } from '@nostro-labs/nostro'
+const request = await paymentRequestFor({ store, tenantId, expectationId, network: 'testnet' })
+// { account, muxedAddress, memo, amount, asset, uri, warnings }
+```
+
+Over HTTP it is `GET /v1/expectations/{id}/payment-request?network=testnet`, and on the command line
+`nostro payment-request INV-1042 --network testnet`. Both clients have it (`getPaymentRequest`,
+`get_payment_request`).
+
+The memo is chosen by these rules, in order, each of which `reconcile()` matches on its own:
+
+| The expectation has | The payer sends | Matched by |
+|---|---|---|
+| a memo | that memo, of its type | `memo_text`, `memo_id` or `memo_hash` |
+| a muxed id, no memo | `MEMO_ID` equal to the muxed id, to the `G...` account; or no memo, to the `M...` address | `memo_id`, `muxed_id` |
+| neither, and a reference of at most 28 bytes | `MEMO_TEXT` equal to the reference | `memo_text` |
+| neither, and a longer reference | nothing can identify it: the result has no memo and a `no_memo` warning | amount alone, which never settles |
+
+Some wallets cannot pay an `M...` address, so the request gives both: `muxedAddress` for wallets that
+can, and the `G...` account with a `MEMO_ID` for those that cannot. A text memo holds at most 28 bytes
+of UTF-8; give a long reference a muxed id or a memo, or it cannot be paid unattended.
+
+`amount` is what is still owed: the expected amount less what has been allocated, so a partly paid
+invoice asks only for the rest.
+
+`uri` is a [SEP-7](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0007.md)
+`web+stellar:pay` link. It always names the `G...` account with the memo above, because SEP-7 asks for
+"a valid account ID or payment address" and does not mention muxed accounts. A hash memo, stored as
+hex, is sent base64 as SEP-7 asks. `network` is required, because an expectation does not record one:
+`public` or `testnet`, where testnet adds `network_passphrase=Test SDF Network ; September 2015`. A
+contract token has no link (`uri: null`, with a `no_link` warning), because SEP-7 names assets by code
+and issuer. The link is not signed: nostro holds no keys.
+
+A debit expectation is refused (HTTP 422 `not_payable`): it is money you pay. A settled or cancelled
+one is refused too (HTTP 409 `expectation_closed`). An expectation past its `expiresAt` still gets a
+request, with an `expired` warning, because a payment now will not settle it.
+
 ### Amend and cancel
 
 `nostro amend <reference> --reason <why> ...` (or `POST /v1/expectations/:id/amend`) calls the store

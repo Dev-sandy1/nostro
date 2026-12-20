@@ -1080,6 +1080,40 @@
       "usage": "--account <G...> [--network <name>] [--note <text>] [options]"
     },
     {
+      "name": "payment-request",
+      "options": {
+        "api": {
+          "type": "string"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "network": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        }
+      },
+      "summary": "Print what a customer needs to pay an expectation: account, memo, amount and a SEP-7 link",
+      "supportsJson": true,
+      "supportsJsonl": false,
+      "usage": "<reference> --network <public|testnet> [options]"
+    },
+    {
       "name": "period",
       "options": {
         "accept-open": {

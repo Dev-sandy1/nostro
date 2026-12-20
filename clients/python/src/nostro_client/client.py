@@ -494,6 +494,20 @@ class Client:
         """GET /v1/expectations/{id} -- with its allocations."""
         return self._request("GET", f"/v1/expectations/{urllib.parse.quote(id, safe='')}")
 
+    def get_payment_request(self, id: str, *, network: str) -> dict[str, Any]:
+        """GET /v1/expectations/{id}/payment-request?network=... -- what a payer needs.
+
+        The account, the M... address if there is one, the memo to send, the
+        amount still owed, the asset, an unsigned SEP-7 ``web+stellar:pay``
+        link (``None`` for a contract token) and a list of warnings.
+        ``network`` is ``"public"`` or ``"testnet"``.
+        """
+        return self._request(
+            "GET",
+            f"/v1/expectations/{urllib.parse.quote(id, safe='')}/payment-request",
+            params={"network": network},
+        )
+
     def get_expectation_by_reference(self, reference: str) -> dict[str, Any]:
         """GET /v1/expectations/by-reference?reference=..."""
         return self._request("GET", "/v1/expectations/by-reference", params={"reference": reference})

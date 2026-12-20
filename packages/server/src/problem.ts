@@ -31,6 +31,8 @@ export type ProblemCode =
   | 'invalid_export'
   | 'internal'
   | 'not_supported'
+  | 'not_payable'
+  | 'expectation_closed'
   | 'too_many_requests'
 
 export interface Problem {

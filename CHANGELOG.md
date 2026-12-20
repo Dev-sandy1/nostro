@@ -5,6 +5,15 @@ before 1.0, a minor version may change the API.
 
 ## Unreleased
 
+- **Payment requests (#254).** `paymentRequest()` turns an expectation and a network into what a
+  payer needs: the `G...` account, the `M...` address if there is one, the memo to send, the amount
+  still owed, the asset, an unsigned SEP-7 `web+stellar:pay` link and a list of warnings. The memo is
+  the expectation's own, else its muxed id as `MEMO_ID`, else its reference as `MEMO_TEXT` when it
+  fits in 28 bytes, else none with a `no_memo` warning. A contract token has no link. Served as
+  `GET /v1/expectations/{id}/payment-request?network=public|testnet` (422 `not_payable` for a debit,
+  409 `expectation_closed` for a settled or cancelled expectation), `nostro payment-request
+  <reference> --network <name>`, `getPaymentRequest()` in `@nostro-labs/client` and
+  `get_payment_request()` in the Python client.
 - **Stellar RPC source for SEP-41 token movements.** `RpcTokenEventsSource` reads `getEvents` from
   a Stellar RPC endpoint, decodes base64 XDR without a new runtime dependency, and normalises
   `transfer`, `mint`, `burn` and `clawback` events into the same `Movement` records as Horizon. It is

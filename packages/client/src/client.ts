@@ -45,6 +45,8 @@ import type {
   ExportAccountingBody,
   ExportFormat,
   GetExpectationByReferenceParams,
+  GetPaymentRequestParams,
+  PaymentRequest,
   IncomeStatementParams,
   IncomeStatementReport,
   IntercompanyParams,
@@ -136,6 +138,8 @@ export interface NostroClient {
   /** `{ expectation, allocations }`; parse either record with `*FromJson`. */
   getExpectationByReference(params: GetExpectationByReferenceParams): Promise<ExpectationDetail>
   getExpectation(id: string): Promise<ExpectationDetail>
+  /** Account, memo, amount still owed and a SEP-7 link for an expectation, for an invoice. */
+  getPaymentRequest(id: string, params: GetPaymentRequestParams): Promise<PaymentRequest>
   cancelExpectation(id: string, body: CancelExpectationBody): Promise<ExpectationJson>
   amendExpectation(id: string, body: AmendExpectationBody): Promise<ExpectationJson>
   listExceptions(params?: ListExceptionsParams): PageIterable<ExceptionJson>
@@ -393,6 +397,10 @@ class Client implements NostroClient {
 
   getExpectation(id: string): Promise<ExpectationDetail> {
     return this.request({ method: 'GET', path: `/v1/expectations/${encodeURIComponent(id)}` })
+  }
+
+  getPaymentRequest(id: string, params: GetPaymentRequestParams): Promise<PaymentRequest> {
+    return this.request({ method: 'GET', path: `/v1/expectations/${encodeURIComponent(id)}/payment-request`, query: { ...params } })
   }
 
   cancelExpectation(id: string, body: CancelExpectationBody): Promise<ExpectationJson> {

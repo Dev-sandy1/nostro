@@ -327,6 +327,23 @@ export function buildOpenApi() {
           responses: { '200': ok('ExpectationDetail'), '404': problem('No such expectation in this tenant (`not_found`).'), ...errors },
         },
       },
+      '/v1/expectations/{id}/payment-request': {
+        get: {
+          operationId: 'getPaymentRequest',
+          summary: 'What a payer needs to settle an expectation: account, memo, amount and a SEP-7 link',
+          description:
+            'The memo is the one the expectation asks for; else its muxed id as MEMO_ID; else its reference as MEMO_TEXT when it fits in 28 bytes; ' +
+            'else none, with a `no_memo` warning. The link names the G... account with that memo, and is not signed.',
+          parameters: [idParam('expectation'), ...parameters(query.paymentRequest as any)],
+          responses: {
+            '200': ok('PaymentRequest'),
+            '404': problem('No such expectation in this tenant (`not_found`).'),
+            '409': problem('The expectation is settled or cancelled (`expectation_closed`).'),
+            '422': problem('The expectation is a debit: money you pay, not money you ask for (`not_payable`).'),
+            ...errors,
+          },
+        },
+      },
       '/v1/allocations/{id}/reverse': {
         post: {
           operationId: 'reverseAllocation',
