@@ -3,7 +3,7 @@
  * server validates requests with. Served at `GET /v1/openapi.json`.
  */
 import { readFileSync } from 'node:fs'
-import { accountParams, batchResolveBody, components, createRoundBody, expectationBody, postJournalBody, query, ref, removeAccountQuery, replayBody, resolveBody } from './schemas.js'
+import { accountParams, batchResolveBody, components, createRoundBody, createTokenBody, expectationBody, postJournalBody, query, ref, removeAccountQuery, replayBody, resolveBody } from './schemas.js'
 import { ROUTE_SCOPES } from './scopes.js'
 
 /** This package's version, which is the API's. */
@@ -146,6 +146,32 @@ export function buildOpenApi() {
               headers: { location: { schema: { type: 'string' } } },
               content: { 'application/json': { schema: ref('WatchedAccount') } },
             },
+            ...errors,
+          },
+        },
+      },
+      '/v1/claimable-balances': {
+        get: {
+          operationId: 'listClaimableBalances',
+          summary: 'Waiting (or historical) claimable balances for watched accounts (#180)',
+          parameters: parameters(query.claimableBalances as unknown as { properties: Record<string, object> }),
+          responses: { '200': ok('ClaimableBalancePage'), ...errors },
+        },
+      },
+      '/v1/tokens': {
+        get: {
+          operationId: 'listTokens',
+          summary: 'Registered tokens (#178)',
+          parameters: parameters(query.tokens as unknown as { properties: Record<string, object> }),
+          responses: { '200': ok('TokenList'), ...errors },
+        },
+        post: {
+          operationId: 'registerToken',
+          summary: 'Register a token and fix its decimals (#178)',
+          requestBody: { required: true, content: { 'application/json': { schema: createTokenBody } } },
+          responses: {
+            '201': ok('TokenRegistration', 'Registered'),
+            '422': problem('Invalid token fields (`invalid_expectation`).'),
             ...errors,
           },
         },
@@ -571,6 +597,7 @@ export function buildOpenApi() {
       'expectation.created': webhookOp('expectation.created', 'ExpectationCreatedEvent', 'A new expectation was recorded'),
       'movement.recorded': webhookOp('movement.recorded', 'MovementRecordedEvent', 'A new movement was ingested'),
       'journal.posted': webhookOp('journal.posted', 'JournalPostedEvent', 'A journal entry was posted'),
+      'claimable_balance.waiting': webhookOp('claimable_balance.waiting', 'ClaimableBalanceWaitingEvent', 'A waiting claimable balance in a shown asset was discovered'),
     },
     components: {
       securitySchemes: {

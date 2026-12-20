@@ -5,7 +5,7 @@
  */
 import { parseArgs } from "node:util";
 import type { ParseArgsConfig } from "node:util";
-import { isAccountId, isValidAccountId } from "@nostro-labs/nostro";
+import { isAccountId, isValidAccountId, isValidClassicAccountId, isValidContractAddress, parseMuxedAddress } from "@nostro-labs/nostro";
 import type { HorizonRateLimit } from "@nostro-labs/nostro";
 import { stringSetting, stringsSetting } from "./config.js";
 export { CliError, UsageError } from "./errors.js";
@@ -186,19 +186,32 @@ export function accounts(args: Args, io: Io): string[] {
   const list = stringsSetting("accounts", args, io).value;
   if (list.length === 0) {
     throw new UsageError(
-      "Name at least one account: --account G... or --account C... (or set NOSTRO_ACCOUNTS).",
+      "Name at least one account: --account G... (or set NOSTRO_ACCOUNTS).",
     );
   }
   const CONTRACT_RE = /^C[A-Z2-7]{55}$/;
   const MUXED_RE = /^M[A-Z2-7]{68}$/;
   for (const a of list) {
-    const structurallyValid = isAccountId(a) || CONTRACT_RE.test(a) || MUXED_RE.test(a);
-    if (!structurallyValid) {
+    if (CONTRACT_RE.test(a) || isValidContractAddress(a)) {
       throw new UsageError(
-        `${JSON.stringify(a)} is not a G... account id or a C... contract address.`,
+        `${JSON.stringify(a)} is a contract address (C...); Horizon only indexes classic G... accounts.`,
       );
     }
-    if (!isValidAccountId(a)) {
+    if (MUXED_RE.test(a)) {
+      if (!isValidAccountId(a)) {
+        throw new UsageError(`${JSON.stringify(a)} has an invalid checksum; check the account id.`);
+      }
+      const { account } = parseMuxedAddress(a);
+      throw new UsageError(
+        `${JSON.stringify(a)} is a muxed address (M...); Horizon only indexes classic G... accounts. Use ${account} instead.`,
+      );
+    }
+    if (!isAccountId(a)) {
+      throw new UsageError(
+        `${JSON.stringify(a)} is not a G... account id.`,
+      );
+    }
+    if (!isValidClassicAccountId(a)) {
       throw new UsageError(
         `${JSON.stringify(a)} has an invalid checksum; check the account id.`,
       );

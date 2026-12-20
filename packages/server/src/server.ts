@@ -9,7 +9,7 @@
 import { Readable } from 'node:stream'
 import Fastify from 'fastify'
 import type { FastifyError, FastifyInstance, FastifyServerOptions } from 'fastify'
-import type { AssetId, Disposition, ExceptionCode, ExceptionDecision, ExceptionStatus, ExpectationChanges, ExpectationStatus, LineRole, Memo, MovementKind, NewExpectation, NewSchedule, Store } from '@nostro-labs/nostro'
+import type { AssetId, ClaimableStatus, Disposition, ExceptionCode, ExceptionDecision, ExceptionStatus, ExpectationChanges, ExpectationStatus, LineRole, Memo, MovementKind, NewExpectation, NewSchedule, Store } from '@nostro-labs/nostro'
 import {
   ConsumerPositionConflict,
   ConstraintError,
@@ -20,12 +20,16 @@ import {
   NATIVE,
   NotFoundError,
   PrecisionError,
+  UnregisteredTokenError,
   ValidationError,
   accountLedger,
   DEFAULT_STRATEGIES,
   allocationJson,
   balanceSheet,
+  claimableBalanceJson,
   consumerStatusJson,
+  contractAsset,
+  contractIdOf,
   decideException,
   decideExceptions,
   movementDetail,
@@ -36,25 +40,32 @@ import {
   explainMovement,
   getConsumerStatus,
   incomeStatement,
+  isContractAsset,
+  isNative,
   journalCsvRows,
   journalEntryJson,
   moveAccount,
   movementJson,
+  normalizeReference,
   outboxEventJson,
   expectationMatches,
   parseAsset,
+  passphraseOf,
   postManualEntry,
+  relevantAssets,
   replayDecisions,
   resolutionJson,
+  resolveAssetForAmount,
   rewindConsumer,
   rewindJson,
+  tokenJson,
   trialBalance,
 } from '@nostro-labs/nostro'
 import type { Authenticate, Principal } from './auth.js'
 import { ROUTE_SCOPES } from './scopes.js'
 import { buildOpenApi } from './openapi.js'
 import { HttpProblem } from './problem.js'
-import { UINT64, accountBody, accountParams, amendExpectationBody, batchResolveBody, cancelExpectationBody, consumerParams, createRoundBody, expectationBody, idParams, postJournalBody, query, removeAccountQuery, replayBody, resolveBody, scheduleBody } from './schemas.js'
+import { UINT64, accountBody, accountParams, amendExpectationBody, batchResolveBody, cancelExpectationBody, consumerParams, createRoundBody, createTokenBody, expectationBody, idParams, postJournalBody, query, removeAccountQuery, replayBody, resolveBody, scheduleBody } from './schemas.js'
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -190,14 +201,18 @@ function uint64(field: string, value: string): bigint {
 }
 
 interface ScheduleBody { referencePattern:string; account:string; amount:string; asset?:string; direction?:'credit'|'debit'; memo?:{type:'text'|'id'|'hash'|'return'; value:string}; payers?:string[]; cadence:{kind:'daily'}|{kind:'weekly';day:number}|{kind:'monthly';day:number}; startAt:string; endAt?:string }
-function toNewSchedule(tenantId: string, b: ScheduleBody): NewSchedule {
-  let asset: AssetId
-  try { asset = b.asset === undefined || b.asset === 'native' ? NATIVE : parseAsset(b.asset) } catch (err) {
-    if (err instanceof InvalidAssetError) throw invalid(`asset must be "native" or CODE:ISSUER: ${err.message}`)
+async function toNewSchedule(store: Store, tenantId: string, b: ScheduleBody): Promise<NewSchedule> {
+  let resolved: { asset: AssetId; decimals: number }
+  try {
+    resolved = await resolveAssetForAmount(store, b.asset)
+  } catch (err) {
+    if (err instanceof InvalidAssetError || err instanceof UnregisteredTokenError) {
+      throw invalid(err.message)
+    }
     throw err
   }
   let amount: Money
-  try { amount = Money.parse(b.amount, asset) } catch (err) {
+  try { amount = Money.parse(b.amount, resolved.asset, resolved.decimals) } catch (err) {
     if (err instanceof PrecisionError) throw invalid(`amount: ${err.message}`)
     throw err
   }
@@ -216,17 +231,19 @@ function toNewSchedule(tenantId: string, b: ScheduleBody): NewSchedule {
   return { tenantId, referencePattern:b.referencePattern, account:b.account, direction:b.direction ?? 'credit', amount, ...(memo ? { memo } : {}), payers:b.payers ?? [], cadence, startAt:new Date(b.startAt), ...(b.endAt ? { endAt:new Date(b.endAt) } : {}) }
 }
 
-function toNewExpectation(tenantId: string, b: ExpectationBody): NewExpectation {
-  let asset: AssetId
+async function toNewExpectation(store: Store, tenantId: string, b: ExpectationBody): Promise<NewExpectation> {
+  let resolved: { asset: AssetId; decimals: number }
   try {
-    asset = b.asset === undefined || b.asset === 'native' ? NATIVE : parseAsset(b.asset)
+    resolved = await resolveAssetForAmount(store, b.asset)
   } catch (err) {
-    if (err instanceof InvalidAssetError) throw invalid(`asset must be "native" or CODE:ISSUER: ${err.message}`)
+    if (err instanceof InvalidAssetError || err instanceof UnregisteredTokenError) {
+      throw invalid(err.message)
+    }
     throw err
   }
   let amount: Money
   try {
-    amount = Money.parse(b.amount, asset)
+    amount = Money.parse(b.amount, resolved.asset, resolved.decimals)
   } catch (err) {
     if (err instanceof PrecisionError) throw invalid(`amount: ${err.message}`)
     throw err
@@ -480,7 +497,8 @@ export function createServer(options: ServerOptions): FastifyInstance {
           preValidation: async (request) => onlyStrings({ ...(request.body as object | null), cadence: undefined }, ''),
         },
         async (request, reply) => {
-          const created = await store.transaction((tx) => tx.insertSchedule(toNewSchedule(request.tenantId, request.body)))
+          const input = await toNewSchedule(store, request.tenantId, request.body)
+          const created = await store.transaction((tx) => tx.insertSchedule(input))
           return reply.code(201).header('location', `/v1/schedules/${created.id}`).send(scheduleJson(created))
         },
       )
@@ -537,7 +555,8 @@ export function createServer(options: ServerOptions): FastifyInstance {
         '/expectations',
         { schema: { body: expectationBody }, preValidation: async (request) => onlyStrings(request.body, '') },
         async (request, reply) => {
-          const created = await store.transaction((tx) => tx.insertExpectation(toNewExpectation(request.tenantId, request.body)))
+          const input = await toNewExpectation(store, request.tenantId, request.body)
+          const created = await store.transaction((tx) => tx.insertExpectation(input))
           return reply.code(201).header('location', `/v1/expectations/${created.id}`).send(expectationJson(created))
         },
       )
@@ -558,7 +577,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
               const allowed = new Set(['reference', 'account', 'amount', 'asset', 'direction', 'muxedId', 'memo', 'payers', 'dueAt', 'expiresAt', 'metadata'])
               const extra = Object.keys(item).find((key) => !allowed.has(key))
               if (extra !== undefined) throw invalid(`Unknown expectation field ${extra}.`)
-              input = toNewExpectation(tenantId, item)
+              input = await toNewExpectation(store, tenantId, item)
             } catch (err) {
               if (err instanceof HttpProblem || err instanceof ValidationError || err instanceof PrecisionError) {
                 const reference = item !== null && typeof item === 'object' && typeof item.reference === 'string' ? item.reference : null
@@ -815,21 +834,160 @@ export function createServer(options: ServerOptions): FastifyInstance {
           page(await store.listJournalEntries({ tenantId, limit: q.limit, ...after(q), ...dates(q), ...entityFilter(q) }), q.limit, journalEntryJson),
       )
 
+      v1.get<{
+        Querystring: Paging & { account?: string; network?: string; status?: ClaimableStatus; all?: string }
+      }>(
+        '/claimable-balances',
+        { schema: { querystring: query.claimableBalances } },
+        async ({ tenantId, query: q }) => {
+          const showAll = q.all === 'true'
+          const collected: Array<
+            ReturnType<typeof claimableBalanceJson> & {
+              readonly matchingExpectation: {
+                readonly id: string
+                readonly reference: string
+                readonly amount: string
+                readonly asset: string
+                readonly status: ExpectationStatus
+              } | null
+            }
+          > = []
+          const relevantCache = new Map<string, ReadonlySet<AssetId>>()
+          const openExpectationsCache = new Map<string, Awaited<ReturnType<typeof store.listExpectations>>>()
+          const matchingFor = async (account: string, memo: Memo | null) => {
+            if (memo === null) return null
+            let open = openExpectationsCache.get(account)
+            if (open === undefined) {
+              open = await store.listExpectations({ tenantId, account, status: ['open', 'partially_paid'] })
+              openExpectationsCache.set(account, open)
+            }
+            if (memo.type === 'text') {
+              const norm = normalizeReference(memo.value)
+              if (norm === '') return null
+              const match = open.find((e) => normalizeReference(e.reference) === norm || (e.memo?.type === 'text' && normalizeReference(e.memo.value) === norm))
+              return match ? { id: match.id, reference: match.reference, amount: match.amount.toString(), asset: match.amount.asset, status: match.status } : null
+            }
+            if (memo.type === 'id') {
+              const match = open.find((e) => e.muxedId === memo.value || (e.memo?.type === 'id' && e.memo.value === memo.value))
+              return match ? { id: match.id, reference: match.reference, amount: match.amount.toString(), asset: match.amount.asset, status: match.status } : null
+            }
+            if (memo.type === 'hash') {
+              const match = open.find((e) => e.memo?.type === 'hash' && e.memo.value === memo.value)
+              return match ? { id: match.id, reference: match.reference, amount: match.amount.toString(), asset: match.amount.asset, status: match.status } : null
+            }
+            return null
+          }
+          let cursor = q.after
+          let more = false
+          for (;;) {
+            const batch = await store.listClaimableBalances({
+              tenantId,
+              limit: q.limit,
+              ...(cursor === undefined ? {} : { afterSeq: cursor }),
+              ...(q.account === undefined ? {} : { account: q.account }),
+              ...(q.network === undefined ? {} : { network: q.network }),
+              ...(q.status === undefined ? {} : { status: [q.status] }),
+            })
+            if (batch.length === 0) break
+            for (const row of batch) {
+              if (!showAll) {
+                let rel = relevantCache.get(row.account)
+                if (rel === undefined) {
+                  rel = await relevantAssets(store, tenantId, row.account)
+                  relevantCache.set(row.account, rel)
+                }
+                if (!rel.has(row.asset)) continue
+              }
+              if (collected.length >= q.limit) {
+                more = true
+                break
+              }
+              collected.push({
+                ...claimableBalanceJson(row),
+                matchingExpectation: await matchingFor(row.account, row.memo),
+              })
+            }
+            if (more || batch.length < q.limit) break
+            cursor = batch[batch.length - 1]!.seq
+          }
+          return {
+            data: collected,
+            next: collected.length === q.limit && (more || collected.length > 0) ? collected[collected.length - 1]!.seq : null,
+          }
+        },
+      )
+
+      v1.get<{ Querystring: { network?: string; limit?: number } }>(
+        '/tokens',
+        { schema: { querystring: query.tokens } },
+        async ({ query: q }) => {
+          const tokens = await store.listTokenRegistrations({
+            ...(q.network === undefined ? {} : { network: q.network }),
+            ...(q.limit === undefined ? {} : { limit: q.limit }),
+          })
+          return { data: tokens.map(tokenJson) }
+        },
+      )
+
+      v1.post<{ Body: { network: string; asset: string; decimals: number; canonicalAsset?: string; contractId?: string; symbol?: string; name?: string } }>(
+        '/tokens',
+        { schema: { body: createTokenBody } },
+        async ({ body }, reply) => {
+          try {
+            const parsedAsset = parseAsset(body.asset)
+            const canonical = body.canonicalAsset === undefined ? null : parseAsset(body.canonicalAsset)
+            const passphrase = passphraseOf(body.network)
+            const derivedSac = !isNative(parsedAsset) && !isContractAsset(parsedAsset) && passphrase !== null
+              ? contractIdOf(parsedAsset, passphrase)
+              : null
+            const reg = await store.transaction(async (tx) => {
+              const saved = await tx.upsertTokenRegistration({
+                network: body.network,
+                asset: parsedAsset,
+                canonicalAsset: canonical,
+                contractId: body.contractId ?? derivedSac,
+                decimals: body.decimals,
+                symbol: body.symbol ?? null,
+                name: body.name ?? null,
+              })
+              if (derivedSac !== null) {
+                await tx.upsertTokenRegistration({
+                  network: body.network,
+                  asset: contractAsset(derivedSac),
+                  canonicalAsset: parsedAsset,
+                  contractId: derivedSac,
+                  decimals: body.decimals,
+                  symbol: body.symbol ?? null,
+                  name: body.name ?? null,
+                })
+              }
+              return saved
+            })
+            return reply.code(201).send(tokenJson(reg))
+          } catch (err) {
+            if (err instanceof InvalidAssetError || err instanceof ValidationError) {
+              throw invalid(err.message)
+            }
+            throw err
+          }
+        },
+      )
+
       v1.post<{ Body: PostJournalBody }>(
         '/journal',
         { schema: { body: postJournalBody }, preValidation: async (request) => onlyStrings(request.body, '') },
         async ({ tenantId, body }, reply) => {
           try {
-            const lines = body.lines.map((l) => {
-              const assetId = l.asset === undefined || l.asset === 'native' ? NATIVE : parseAsset(l.asset)
-              const amount = Money.parse(l.amount, assetId)
+            const lines = await Promise.all(body.lines.map(async (l) => {
+              const resolved = await resolveAssetForAmount(store, l.asset)
+              const amount = Money.parse(l.amount, resolved.asset, resolved.decimals)
               return {
                 account: l.account,
                 role: l.role,
                 side: l.side,
                 amount,
               }
-            })
+            }))
             const entry = await postManualEntry({
               store,
               tenantId,
@@ -844,7 +1002,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
             reply.status(201)
             return journalEntryJson(entry)
           } catch (err) {
-            if (err instanceof ValidationError || err instanceof PrecisionError || err instanceof InvalidAssetError) {
+            if (err instanceof ValidationError || err instanceof PrecisionError || err instanceof InvalidAssetError || err instanceof UnregisteredTokenError) {
               throw new HttpProblem(422, 'invalid_request', err.message)
             }
             if (err instanceof ConstraintError) {

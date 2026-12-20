@@ -1,6 +1,6 @@
 import type { DoctorOptions, DoctorReport, Finding } from '@nostro-labs/nostro'
-import { HorizonBalanceSource, doctor as runDoctor } from '@nostro-labs/nostro'
-import { COMMON, NETWORK, UsageError, accounts, flag, integer, network, positionals, strings, tenant } from '../args.js'
+import { HorizonBalanceSource, StellarRpcClient, doctor as runDoctor, readTokenBalance } from '@nostro-labs/nostro'
+import { COMMON, NETWORK, UsageError, accounts, flag, integer, network, positionals, string, strings, tenant } from '../args.js'
 import type { Command } from '../command.js'
 import { COMMON_HELP, NETWORK_HELP, horizonClient, movementSources, withStore } from '../command.js'
 import { assetLabel, when } from '../format.js'
@@ -68,12 +68,13 @@ while sync and reconcile are running.
 
 Options:
   --attest            Also check balances against the chain, for each --account
+  --rpc <url>         Soroban RPC URL for attesting registered contract token balances
   --events            Also check the event log (I4); the log can be large
 ${NETWORK_HELP}
   --attempts <n>      Comparisons made before a balance mismatch is reported (default 3, about
                       a ledger apart)
 ${COMMON_HELP}`,
-  options: { ...COMMON, ...NETWORK, attest: { type: 'boolean' }, events: { type: 'boolean' }, attempts: { type: 'string' } },
+  options: { ...COMMON, ...NETWORK, attest: { type: 'boolean' }, rpc: { type: 'string' }, events: { type: 'boolean' }, attempts: { type: 'string' } },
   async run(args, io) {
     positionals(args, 0)
     const tenantId = tenant(args, io)
@@ -82,16 +83,29 @@ ${COMMON_HELP}`,
     if (!attest && strings(args, 'account').length > 0) {
       throw new UsageError('--account is for --attest; without it no balance would be checked.')
     }
+    const rpcUrl = string(args, 'rpc') ?? io.env.NOSTRO_RPC_URL
+    if (!attest && string(args, 'rpc') !== undefined) {
+      throw new UsageError('--rpc is for --attest; without it no balance would be checked.')
+    }
     const attempts = integer(args, 'attempts', 3, 1, 100)
 
     let checks: DoctorOptions['attest']
     if (attest) {
       const net = network(args, io)
       const client = horizonClient(net, io)
+      const rpcClient = rpcUrl === undefined
+        ? null
+        : new StellarRpcClient({ url: rpcUrl, ...(io.fetch === undefined ? {} : { fetch: io.fetch }) })
       checks = {
         balances: new HorizonBalanceSource({ client, network: net.name }),
         sources: movementSources(client, net),
         accounts: accounts(args, io),
+        ...(rpcClient === null
+          ? {}
+          : {
+              tokenBalance: (address, contractId) =>
+                readTokenBalance({ client: rpcClient, contractId, address }),
+            }),
         attempts,
       }
     }
@@ -124,11 +138,13 @@ ${COMMON_HELP}`,
           c.ledger === null ? '' : String(c.ledger),
           c.status === 'issuer'
             ? 'issuer: not attested'
-            : c.status === 'supply_match'
-              ? 'supply match'
-              : c.status === 'supply_mismatch'
-                ? 'supply mismatch'
-                : c.status,
+            : c.status === 'not_attested'
+              ? 'not attested'
+              : c.status === 'supply_match'
+                ? 'supply match'
+                : c.status === 'supply_mismatch'
+                  ? 'supply mismatch'
+                  : c.status,
         ]),
       ])}`
     }

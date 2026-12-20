@@ -10,7 +10,7 @@
  * Snapshots are JSON-safe by construction: amounts are decimal strings, ids
  * are decimal strings, and dates are ISO 8601 instants.
  */
-import { Money } from '../money/index.js'
+import { Money, moneyFromJson } from '../money/index.js'
 import type { AssetId } from '../money/index.js'
 import type { Decision, DecideOptions } from './engine.js'
 import { DEFAULT_STRATEGIES } from './strategies/index.js'
@@ -41,6 +41,10 @@ export function resolvedOptions(options: DecideOptions = {}): DecisionOptionsJso
 }
 
 export function decisionResult(decision: Decision): Json {
+  const memoSource =
+    decision.outcome !== 'ignore' && decision.memoSource !== undefined
+      ? { memoSource: decision.memoSource }
+      : {}
   switch (decision.outcome) {
     case 'allocate':
       return {
@@ -50,6 +54,7 @@ export function decisionResult(decision: Decision): Json {
         residual: decision.residual === null ? null : decision.residual.toString(),
         strategy: decision.strategy,
         score: decision.score,
+        ...memoSource,
       }
     case 'exception':
       return {
@@ -58,6 +63,7 @@ export function decisionResult(decision: Decision): Json {
         expectationId: decision.expectationId,
         amount: decision.amount === null ? null : decision.amount.toString(),
         detail: decision.detail,
+        ...memoSource,
       }
     case 'ignore':
       return { outcome: 'ignore', reason: decision.reason }
@@ -101,13 +107,14 @@ function memoOf(raw: MovementJson['memo']): Memo | null {
 }
 
 function movementOf(raw: DecisionInputsJson['movement']): Movement {
-  const { tenantId, amount, asset, memo, muxedId, occurredAt, createdAt, ...rest } = raw
+  const { tenantId, amount, asset, memo, origin, muxedId, occurredAt, createdAt, ...rest } = raw
   return {
     ...rest,
     tenantId,
-    amount: Money.parse(amount, asset),
+    amount: moneyFromJson(amount, asset),
     muxedId: muxedId === null ? null : BigInt(muxedId),
     memo: memoOf(memo),
+    origin: origin === undefined || origin === null ? null : { ...origin, memo: memoOf(origin.memo) },
     occurredAt: new Date(occurredAt),
     createdAt: new Date(createdAt),
   }
@@ -119,7 +126,7 @@ function expectationOf(raw: DecisionCandidateJson['expectation']): Expectation {
   return {
     ...rest,
     tenantId,
-    amount: Money.parse(amount, asset),
+    amount: moneyFromJson(amount, asset),
     muxedId: muxedId === null ? null : BigInt(muxedId),
     memo: memoOf(memo),
     payers: [...payers],

@@ -5,6 +5,28 @@ before 1.0, a minor version may change the API.
 
 ## Unreleased
 
+- **Contract token registry, SAC identity and RPC balance attestation (#178).** Added
+  `contractIdOf(asset, passphrase)` to derive Stellar Asset Contract ids, a `token_registrations`
+  table across all stores fixing `decimals` and canonicalising registered SAC aliases to
+  `CODE:ISSUER`, Soroban RPC metadata/balance simulation (`simulateTransaction` with unsigned
+  envelopes), `nostro token add` / `nostro token list`, `nostro doctor --attest --rpc <url>` (and
+  `not attested` when `--rpc` is omitted), `--asset contract:C...` in `nostro expect` and the HTTP
+  API, and clear refusal of `C...` and `M...` addresses on Horizon account flags.
+- **Claimed claimable balance origin matching (#179).** Claimed balances enrich `movement.origin`
+  (`balanceId`, `creator`, `memo`, `txHash`, `ledger`) from `/claimable_balances/{id}/operations`,
+  counting against `lookupBudget` and recording pruned creations without `ENRICHMENT_MISSING`.
+  Matching tries `origin.memo` first (except when the creator claims its own balance back) and
+  falls back to the claim memo, recording `memoSource` on the decision; `nostro show`, API
+  responses, and movement CSV exports include `origin`.
+- **Waiting claimable balances (#180).** Added `claimable_balances` across all stores,
+  `refreshClaimableBalances()` (at most once every 10 minutes after `sync()`), claim window
+  extraction over nested `and`/`or`/`not`/time predicates, `claimable_balance.waiting` outbox
+  events for shown assets only, `nostro claimable`, and `GET /v1/claimable-balances`.
+- **Second-Horizon confirmation for large payments (#182).** Added `MovementConfirmer`,
+  `HorizonMovementConfirmer`, `confirmPendingMovements()`, `movement_confirmations` across all
+  stores, and `--confirm-horizon` / `--confirm-above` on `reconcile` and `serve`. Mismatches open
+  `SOURCE_GAP_DETECTED` at once; `absent` and `unavailable` retry and open `SOURCE_GAP_DETECTED`
+  after 15 minutes; unconfirmed movements stay `pending` without filling the pending page.
 - **Library loops with `AbortSignal` support.** `syncUntilCaughtUp()`, `reconcileUntilDone()`,
   `postUntilDone()` and `deliverUntilDone()` are the bounded loops the CLI wrote around `sync()`,
   `reconcile()`, `postJournal()` and `deliverWebhooks()`, moved into `@nostro-labs/nostro` so a

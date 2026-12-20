@@ -4,7 +4,7 @@
  * use this, so the two cannot drift apart.
  */
 import type { Movement } from '../model/index.js'
-import { allocationJson, exceptionJson, journalEntryJson, movementJson, refundLinkJson } from '../model/json.js'
+import { allocationJson, confirmationJson, exceptionJson, journalEntryJson, movementJson, refundLinkJson } from '../model/json.js'
 import type { StoreReader } from '../store/index.js'
 
 export interface MovementDetailOptions {
@@ -22,5 +22,6 @@ export async function movementDetail({ store, tenantId, movement }: MovementDeta
     exceptions: (await store.listExceptions({ tenantId, movementId })).map(exceptionJson),
     journal: (await store.listJournalEntries({ tenantId, movementId })).map(journalEntryJson),
     decision: (await store.getDecision(tenantId, movementId))?.snapshot ?? null,
+    confirmation: confirmationJson(await store.getMovementConfirmation(tenantId, movementId)),
   }
 }

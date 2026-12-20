@@ -18,6 +18,7 @@ import type {
   BatchCreateResult,
   BatchResolution,
   CancelExpectationBody,
+  ClaimableBalanceEntry,
   ConsumerStatus,
   CreateExpectationBody,
   CreateScheduleBody,
@@ -29,11 +30,13 @@ import type {
   IncomeStatementReport,
   JournalCsvParams,
   JsonObject,
+  ListClaimableBalancesParams,
   ListExceptionsParams,
   ListExpectationsParams,
   ListJournalEntriesParams,
   ListMovementsParams,
   ListSchedulesParams,
+  ListTokensParams,
   MovementJson,
   MoveAccountBody,
   MoveAccountResult,
@@ -42,6 +45,7 @@ import type {
   PagingParams,
   PostJournalEntryBody,
   Query,
+  RegisterTokenBody,
   ReplayDecisionsParams,
   ReplayWebhookBody,
   ResolveExceptionsBody,
@@ -52,6 +56,7 @@ import type {
   ExceptionJson,
   ExpectationJson,
   JournalEntryJson,
+  TokenRegistrationJson,
   TrialBalanceParams,
   TrialBalanceReport,
   TriggerRoundBody,
@@ -86,6 +91,9 @@ export interface NostroClient {
   listAccounts(): PageIterable<JsonObject>
   watchAccount(body: WatchAccountBody): Promise<JsonObject>
   unwatchAccount(account: string, params?: UnwatchAccountParams): Promise<void>
+  listClaimableBalances(params?: ListClaimableBalancesParams): PageIterable<ClaimableBalanceEntry>
+  listTokens(params?: ListTokensParams): Promise<{ readonly data: TokenRegistrationJson[] }>
+  registerToken(body: RegisterTokenBody): Promise<TokenRegistrationJson>
   listMovements(params?: ListMovementsParams): PageIterable<MovementJson>
   /** `{ movement, allocations, exceptions, journal, refunds, decision }`. */
   getMovement(id: string): Promise<MovementDetail>
@@ -239,6 +247,18 @@ class Client implements NostroClient {
 
   unwatchAccount(account: string, params: UnwatchAccountParams = {}): Promise<void> {
     return this.request({ method: 'DELETE', path: `/v1/accounts/${encodeURIComponent(account)}`, query: { ...params } })
+  }
+
+  listClaimableBalances(params: ListClaimableBalancesParams = {}): PageIterable<ClaimableBalanceEntry> {
+    return this.paged('/v1/claimable-balances', { ...params })
+  }
+
+  listTokens(params: ListTokensParams = {}): Promise<{ readonly data: TokenRegistrationJson[] }> {
+    return this.request({ method: 'GET', path: '/v1/tokens', query: { ...params } })
+  }
+
+  registerToken(body: RegisterTokenBody): Promise<TokenRegistrationJson> {
+    return this.request({ method: 'POST', path: '/v1/tokens', body })
   }
 
   listMovements(params: ListMovementsParams = {}): PageIterable<MovementJson> {

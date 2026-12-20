@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Expectation, NewExpectation } from '@nostro-labs/nostro'
-import { ConstraintError, ValidationError } from '@nostro-labs/nostro'
+import { ConstraintError, UnregisteredTokenError, ValidationError, resolveAssetForAmount } from '@nostro-labs/nostro'
 import type { Args } from '../args.js'
 import { COMMON, CliError, UsageError, flag, positionals, string, tenant } from '../args.js'
 import type { Command } from '../command.js'
@@ -219,9 +219,13 @@ ${COMMON_HELP}`,
       for (const row of parsed.rows) {
         let expectation: NewExpectation
         try {
-          expectation = expectationOf(rowArgs(row.cells), tenantId)
+          const rawAsset = row.cells.get('asset')
+          const resolved = rawAsset === undefined || rawAsset === ''
+            ? undefined
+            : await resolveAssetForAmount(store, rawAsset)
+          expectation = expectationOf(rowArgs(row.cells), tenantId, resolved)
         } catch (err) {
-          if (err instanceof UsageError) {
+          if (err instanceof UsageError || err instanceof UnregisteredTokenError) {
             refused.push({ line: row.line, error: err.message })
             continue
           }

@@ -20,6 +20,11 @@ export const MOVEMENT_CSV_COLUMNS = [
   'counterparty',
   'muxed_id',
   'memo_type',
+  'origin_balance_id',
+  'origin_creator',
+  'origin_memo_type',
+  'origin_tx_hash',
+  'origin_ledger',
   'ledger',
   'tx_hash',
   'operation_id',
@@ -30,6 +35,7 @@ export const MOVEMENT_CSV_COLUMNS = [
 ] as const
 
 export const MOVEMENT_MEMO_COLUMN = 'memo_value'
+export const MOVEMENT_ORIGIN_MEMO_COLUMN = 'origin_memo_value'
 
 export const EXPECTATION_CSV_COLUMNS = [
   'id',
@@ -133,7 +139,7 @@ function memoValue(memo: Memo | null): string | bigint | null {
 export async function* movementCsvRows(options: MovementCsvOptions): AsyncGenerator<string> {
   const { store, tenantId } = options
   const columns: readonly string[] = options.includeMemo
-    ? [...MOVEMENT_CSV_COLUMNS, MOVEMENT_MEMO_COLUMN]
+    ? [...MOVEMENT_CSV_COLUMNS, MOVEMENT_MEMO_COLUMN, MOVEMENT_ORIGIN_MEMO_COLUMN]
     : MOVEMENT_CSV_COLUMNS
   yield csvRow(columns)
 
@@ -144,6 +150,7 @@ export async function* movementCsvRows(options: MovementCsvOptions): AsyncGenera
   )) {
     for (const movement of page) {
       if (!inRange(movement.occurredAt, options)) continue
+      const origin = movement.origin ?? null
       const cells = [
         csvCell(movement.id),
         csvCell(movement.seq),
@@ -160,6 +167,11 @@ export async function* movementCsvRows(options: MovementCsvOptions): AsyncGenera
         textCell(movement.counterparty),
         csvCell(movement.muxedId),
         csvCell(memoType(movement.memo)),
+        csvCell(origin?.balanceId ?? null),
+        textCell(origin?.creator ?? null),
+        csvCell(memoType(origin?.memo ?? null)),
+        csvCell(origin?.txHash ?? null),
+        csvCell(origin?.ledger ?? null),
         csvCell(movement.ledger),
         csvCell(movement.txHash),
         csvCell(movement.operationId),
@@ -171,6 +183,8 @@ export async function* movementCsvRows(options: MovementCsvOptions): AsyncGenera
       if (options.includeMemo) {
         const value = memoValue(movement.memo)
         cells.push(typeof value === 'string' ? textCell(value) : csvCell(value))
+        const originVal = memoValue(origin?.memo ?? null)
+        cells.push(typeof originVal === 'string' ? textCell(originVal) : csvCell(originVal))
       }
       yield csvRow(cells)
     }

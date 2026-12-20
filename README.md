@@ -127,12 +127,14 @@ it: [docs/invariants.md](./docs/invariants.md).
 
 ```sh
 nostro migrate                                       # create ./nostro.db (or --db postgres://... / mysql://...)
-nostro sync --account G...                           # ingest every effect and fee, until caught up
+nostro token add <C...|CODE:ISSUER>                  # register a contract token or classic SAC
+nostro sync --account G...                           # ingest every effect, fee, and waiting claimable balance
+nostro claimable                                     # list waiting claimable balances against open invoices
 nostro expect INV-1042 --account G... --amount 25    # record what you are owed
 nostro reconcile                                     # decide every pending movement, and post it
 nostro exceptions                                    # what needs a person, and why
 nostro resolve <id> --apply INV-1042 --note "..."    # that payment was for this invoice
-nostro doctor --attest --account G...                # check the books, and the balances on chain
+nostro doctor --attest --account G... [--rpc <url>]  # check the books, and balances on Horizon/RPC
 nostro export --output journal.csv                   # the journal, a row per line
 ```
 

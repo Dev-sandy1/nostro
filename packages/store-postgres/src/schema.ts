@@ -134,6 +134,7 @@ const EVENT_TYPES = list([
   'expectation.created',
   'movement.recorded',
   'journal.posted',
+  'claimable_balance.waiting',
 ])
 const EXCEPTION_CODES = list([
   'UNMATCHED_NO_CANDIDATE',
@@ -818,6 +819,86 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     CREATE INDEX IF NOT EXISTS movements_kind ON ${s}.movements (tenant_id, kind, seq);
   `,
   (s) => `
+    DO $do$
+    DECLARE c text;
+    BEGIN
+      FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = '${s}.events'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%type%'
+      LOOP
+        EXECUTE format('ALTER TABLE ${s}.events DROP CONSTRAINT %I', c);
+      END LOOP;
+    END $do$;
+    ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}));
+  `,
+  // Movement origins (#179), the token registry (#178), waiting claimable
+  // balances (#180) and second-Horizon confirmations (#182).
+  (s) => `
+    ALTER TABLE ${s}.movements ADD COLUMN origin_balance_id text;
+    ALTER TABLE ${s}.movements ADD COLUMN origin_creator text;
+    ALTER TABLE ${s}.movements ADD COLUMN origin_memo_type text CHECK (origin_memo_type IS NULL OR origin_memo_type IN ('text','id','hash','return'));
+    ALTER TABLE ${s}.movements ADD COLUMN origin_memo_value text;
+    ALTER TABLE ${s}.movements ADD COLUMN origin_memo_text bytea;
+    ALTER TABLE ${s}.movements ADD COLUMN origin_tx_hash text;
+    ALTER TABLE ${s}.movements ADD COLUMN origin_ledger bigint CHECK (origin_ledger IS NULL OR origin_ledger >= 1);
+    CREATE INDEX IF NOT EXISTS movements_origin_balance
+      ON ${s}.movements (tenant_id, network, origin_balance_id)
+      WHERE origin_balance_id IS NOT NULL;
+
+    CREATE TABLE ${s}.token_registrations (
+      network         text NOT NULL,
+      asset           text NOT NULL,
+      canonical_asset text,
+      contract_id     text,
+      decimals        integer NOT NULL CHECK (decimals BETWEEN 0 AND 38),
+      symbol          text,
+      name            text,
+      created_at      timestamptz NOT NULL,
+      updated_at      timestamptz NOT NULL,
+      PRIMARY KEY (network, asset)
+    );
+    CREATE INDEX IF NOT EXISTS token_registrations_network ON ${s}.token_registrations (network, asset);
+
+    CREATE TABLE ${s}.claimable_balances (
+      seq             bigserial PRIMARY KEY,
+      id              text NOT NULL UNIQUE,
+      tenant_id       text NOT NULL,
+      network         text NOT NULL,
+      account         text NOT NULL,
+      balance_id      text NOT NULL,
+      asset           text NOT NULL,
+      decimals        integer NOT NULL CHECK (decimals BETWEEN 0 AND 38),
+      amount          text NOT NULL CHECK (amount ~ '^[1-9][0-9]*$'),
+      creator         text,
+      memo_type       text CHECK (memo_type IS NULL OR memo_type IN ('text','id','hash','return')),
+      memo_value      text,
+      memo_text       bytea,
+      tx_hash         text,
+      ledger          bigint CHECK (ledger IS NULL OR ledger >= 1),
+      claimable_from  timestamptz,
+      claimable_until timestamptz,
+      conditions      jsonb,
+      status          text NOT NULL CHECK (status IN ('waiting','claimed','gone')),
+      created_at      timestamptz NOT NULL,
+      updated_at      timestamptz NOT NULL,
+      UNIQUE (tenant_id, network, balance_id)
+    );
+    CREATE INDEX IF NOT EXISTS claimable_balances_queue ON ${s}.claimable_balances (tenant_id, network, status, seq);
+    CREATE INDEX IF NOT EXISTS claimable_balances_account ON ${s}.claimable_balances (tenant_id, network, account, seq);
+
+    CREATE TABLE ${s}.movement_confirmations (
+      tenant_id        text NOT NULL,
+      movement_id      text NOT NULL UNIQUE REFERENCES ${s}.movements (id),
+      status           text NOT NULL CHECK (status IN ('confirmed','different','absent','unavailable')),
+      horizon          text NOT NULL,
+      checked_at       timestamptz NOT NULL,
+      first_attempt_at timestamptz NOT NULL,
+      attempts         integer NOT NULL CHECK (attempts >= 1),
+      evidence         jsonb,
+      PRIMARY KEY (tenant_id, movement_id)
+    );
+    CREATE INDEX IF NOT EXISTS movement_confirmations_attempts ON ${s}.movement_confirmations (tenant_id, first_attempt_at);
+
     DO $do$
     DECLARE c text;
     BEGIN

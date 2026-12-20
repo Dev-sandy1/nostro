@@ -52,4 +52,7 @@ export const ROUTE_SCOPES: Readonly<Record<string, Scope>> = {
   'POST /v1/rounds': 'accounts',
   'GET /v1/rounds/:id': 'read',
   'DELETE /v1/accounts/:account': 'accounts',
+  'GET /v1/claimable-balances': 'read',
+  'GET /v1/tokens': 'read',
+  'POST /v1/tokens': 'accounts',
 }

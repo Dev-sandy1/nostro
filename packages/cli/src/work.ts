@@ -6,7 +6,7 @@
  * `reconcileUntilDone` in `@nostro-labs/nostro`. The library owns the loop
  * logic; the CLI adds the `signal` from Ctrl-C.
  */
-import type { ExceptionCode, MovementSource, Store } from '@nostro-labs/nostro'
+import type { ConfirmAboveRule, ExceptionCode, MovementConfirmer, MovementSource, Store } from '@nostro-labs/nostro'
 import { reconcileUntilDone, syncUntilCaughtUp } from '@nostro-labs/nostro'
 
 export type { StreamProgress } from '@nostro-labs/nostro'
@@ -43,7 +43,19 @@ export interface ReconcileTotals {
 }
 
 /** Reconcile until nothing pending is left that can be decided. */
-export async function reconcileAll(store: Store, tenantId: string, limit: number, signal?: AbortSignal): Promise<ReconcileTotals> {
-  const { aborted, ...totals } = await reconcileUntilDone({ store, tenantId, limit, ...(signal === undefined ? {} : { signal }) })
+export async function reconcileAll(
+  store: Store,
+  tenantId: string,
+  limit: number,
+  signal?: AbortSignal,
+  confirm?: { readonly confirmer: MovementConfirmer; readonly confirmAbove: readonly ConfirmAboveRule[]; readonly network?: string },
+): Promise<ReconcileTotals> {
+  const { aborted, ...totals } = await reconcileUntilDone({
+    store,
+    tenantId,
+    limit,
+    ...(signal === undefined ? {} : { signal }),
+    ...(confirm === undefined ? {} : confirm),
+  })
   return totals
 }

@@ -1,5 +1,5 @@
 import type { AssetId, Expectation, Memo, NewExpectation, StoreTx } from '@nostro-labs/nostro'
-import { Money, NATIVE, isAccountId, isValidAccountId, muxedAddress, parseAsset } from '@nostro-labs/nostro'
+import { Money, NATIVE, contractAsset, isAccountId, isValidAccountId, isValidContractAddress, muxedAddress, parseAsset } from '@nostro-labs/nostro'
 import type { Args } from '../args.js'
 import { COMMON, UsageError, date, flag, positionals, string, strings, tenant } from '../args.js'
 import { withBackend } from '../backend.js'
@@ -21,10 +21,11 @@ function uint64(args: Args, name: string): bigint | undefined {
 
 function assetOf(raw: string): AssetId {
   if (raw === 'native' || raw.toUpperCase() === 'XLM') return NATIVE
+  if (isValidContractAddress(raw)) return contractAsset(raw)
   try {
     return parseAsset(raw)
   } catch {
-    throw new UsageError(`--asset must be native (or XLM) or CODE:ISSUER, not ${JSON.stringify(raw)}.`)
+    throw new UsageError(`--asset must be native (or XLM), CODE:ISSUER, or contract:C..., not ${JSON.stringify(raw)}.`)
   }
 }
 
@@ -64,7 +65,7 @@ function metadataOf(args: Args): Record<string, string> {
  * reference is the first positional, the rest are options. `nostro import`
  * builds the same options from each row, so both commands share one set of rules.
  */
-export function expectationOf(args: Args, tenantId: string): NewExpectation {
+export function expectationOf(args: Args, tenantId: string, resolvedAsset?: { readonly asset: AssetId; readonly decimals: number }): NewExpectation {
   const [reference] = positionals(args, 1)
   if (reference === undefined || reference.trim() === '') throw new UsageError('Give the reference, e.g. nostro expect INV-1042 ...')
   const account = string(args, 'account')
@@ -72,10 +73,11 @@ export function expectationOf(args: Args, tenantId: string): NewExpectation {
   if (!isValidAccountId(account)) throw new UsageError('--account has an invalid checksum; check the account id.')
   const raw = string(args, 'amount')
   if (raw === undefined) throw new UsageError('--amount is required.')
-  const asset = assetOf(string(args, 'asset') ?? 'native')
+  const asset = resolvedAsset?.asset ?? assetOf(string(args, 'asset') ?? 'native')
+  const decimals = resolvedAsset?.decimals ?? 7
   let amount: Money
   try {
-    amount = Money.parse(raw, asset)
+    amount = Money.parse(raw, asset, decimals)
   } catch (err) {
     throw new UsageError(`--amount: ${(err as Error).message}`)
   }
@@ -121,7 +123,8 @@ normalised, settles it. A muxed id or a memo id is matched exactly and is the st
 Options:
   --account <G...>    The account the money arrives at (or leaves from, with --debit)
   --amount <amount>   The amount, e.g. 25 or 25.5000000; never rounded
-  --asset <asset>     native (or XLM, the default) or CODE:ISSUER
+  --asset <asset>     native (or XLM, the default), CODE:ISSUER, or contract:C... (registered via nostro token add)
+  --network <name>    Network whose token registry to read for contract:C... assets
   --debit             Money you will pay out, rather than money you are owed
   --muxed-id <n>      The muxed (M...) id you gave the payer for this
   --issue-muxed-id    Issue the next free muxed id for this account
@@ -140,6 +143,7 @@ Dates are 2026-10-31 (midnight UTC) or an instant with its offset, 2026-10-31T17
     account: { type: 'string' },
     amount: { type: 'string' },
     asset: { type: 'string' },
+    network: { type: 'string' },
     debit: { type: 'boolean' },
     'muxed-id': { type: 'string' },
     'issue-muxed-id': { type: 'boolean' },
@@ -152,8 +156,16 @@ Dates are 2026-10-31 (midnight UTC) or an instant with its offset, 2026-10-31T17
     meta: { type: 'string', multiple: true },
   },
   async run(args, io) {
-    const expectation = expectationOf(args, tenant(args, io))
-    const recorded = await withBackend(args, io, (backend) => backend.createExpectation(expectation))
+    const tenantId = tenant(args, io)
+    const rawAsset = string(args, 'asset')
+    const netName = string(args, 'network')
+    // Validate non-asset fields up front so usage errors work without a DB.
+    if (rawAsset !== undefined) assetOf(rawAsset)
+    const recorded = await withBackend(args, io, async (backend) => {
+      const resolved = rawAsset === undefined ? undefined : await backend.resolveAsset(rawAsset, netName)
+      const expectation = expectationOf(args, tenantId, resolved)
+      return backend.createExpectation(expectation)
+    })
 
     if (flag(args, 'json')) {
       await write(io.stdout, json(expectationWithPaid(recorded, Money.zero(recorded.amount.asset, recorded.amount.decimals))))

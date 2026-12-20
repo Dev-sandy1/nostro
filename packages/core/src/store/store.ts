@@ -16,6 +16,10 @@ import type {
   AccountEntityQuery,
   AccountOpening,
   Allocation,
+  ClaimableBalance,
+  ClaimableBalanceQuery,
+  ClaimableStatus,
+  ConfirmationStatus,
   CursorKey,
   DecisionQuery,
   DecisionRecord,
@@ -32,8 +36,10 @@ import type {
   InternalTransferQuery,
   JournalEntry,
   Movement,
+  MovementConfirmation,
   MovementKind,
   NewAllocation,
+  NewClaimableBalance,
   NewDecisionSnapshot,
   NewException,
   ExpectationChanges,
@@ -41,12 +47,16 @@ import type {
   NewSchedule,
   NewJournalEntry,
   NewMovement,
+  NewMovementConfirmation,
+  NewTokenRegistration,
   MovementValuation,
+  MovementOrigin,
   NewAccountEntity,
   NewAccountOpening,
   NewEntity,
   NewInternalTransferLink,
   NewMovementValuation,
+  TokenRegistration,
   ValuationQuery,
 } from '../model/index.js'
 import type { Money } from '../money/index.js'
@@ -183,6 +193,33 @@ export interface RefundQuery {
   readonly movementIds?: readonly string[]
 }
 
+/** Tokens registered for one network, or every network (#178). */
+export interface TokenQuery {
+  readonly network?: string
+  readonly limit?: number
+}
+
+/** Confirmation rows for one tenant, filtered (#182). */
+export interface MovementConfirmationQuery {
+  readonly tenantId: string
+  /** Restrict to movements on this network, when supplied. */
+  readonly network?: string
+  /** Restrict to these movement ids; an empty list matches no rows. */
+  readonly movementIds?: readonly string[]
+  /** Only rows in these statuses; absent means every row. */
+  readonly status?: readonly ConfirmationStatus[]
+  /** Rows whose confirmation was first attempted before this instant. */
+  readonly firstAttemptBefore?: Date
+  readonly limit?: number
+}
+
+/** The result of storing one waiting balance (#180). */
+export interface ClaimableUpsertResult {
+  readonly record: ClaimableBalance
+  /** True when this row became newly waiting and asked to be announced. */
+  readonly announced: boolean
+}
+
 /**
  * An API key as the store keeps it. The plain key is never here: only its
  * SHA-256 digest, as lowercase hex. Scopes are opaque to the store; the
@@ -254,6 +291,21 @@ export interface StoreReader extends JournalReader {
   accrualGetMode(tenantId: string): Promise<boolean>
   getMovement(tenantId: string, id: string): Promise<Movement | null>
   listMovements(query: MovementQuery): Promise<Movement[]>
+  /**
+   * The movement that settled a claimable balance, found through its origin
+   * (#179): the claim's credit whose `origin.balanceId` is this balance.
+   */
+  findMovementByOriginBalance(tenantId: string, network: string, balanceId: string): Promise<Movement | null>
+  /**
+   * The registered token for an asset id (#178). A classic asset and its
+   * `contract:C...` SAC alias share decimals, so both keys read the same facts.
+   */
+  getTokenRegistration(network: string, asset: AssetId): Promise<TokenRegistration | null>
+  listTokenRegistrations(query: TokenQuery): Promise<TokenRegistration[]>
+  getClaimableBalance(tenantId: string, network: string, balanceId: string): Promise<ClaimableBalance | null>
+  listClaimableBalances(query: ClaimableBalanceQuery): Promise<ClaimableBalance[]>
+  getMovementConfirmation(tenantId: string, movementId: string): Promise<MovementConfirmation | null>
+  listMovementConfirmations(query: MovementConfirmationQuery): Promise<MovementConfirmation[]>
   getExpectation(tenantId: string, id: string): Promise<Expectation | null>
   getExpectationByReference(tenantId: string, reference: string): Promise<Expectation | null>
   /**
@@ -404,6 +456,39 @@ export interface StoreTx extends StoreReader, JournalTx {
   /** Writes an `exception.resolved` or `exception.dismissed` event. */
   resolveException(tenantId: string, id: string, resolution: Resolution): Promise<ExceptionRecord>
   insertValuations(batch: readonly NewMovementValuation[]): Promise<void>
+
+  /**
+   * Register a token (#178). Idempotent per `(network, asset)`: the first
+   * registration fixes `decimals` and `canonicalAsset` for good, and later
+   * calls only refresh `symbol`, `name` and `contractId`.
+   */
+  upsertTokenRegistration(token: NewTokenRegistration): Promise<TokenRegistration>
+
+  /**
+   * Insert or refresh one waiting balance (#180). Idempotent per
+   * `(tenantId, network, balanceId)`; a row that left `waiting` is not
+   * reopened. `announce` marks a row that just became waiting as announced,
+   * and the result says whether it was.
+   */
+  upsertClaimableBalance(
+    balance: NewClaimableBalance,
+    options?: { readonly announce?: boolean },
+  ): Promise<ClaimableUpsertResult>
+
+  /** Move a waiting balance to `claimed` or `gone`. Fails for an unknown balance. */
+  setClaimableBalanceStatus(
+    tenantId: string,
+    network: string,
+    balanceId: string,
+    status: ClaimableStatus,
+  ): Promise<ClaimableBalance>
+
+  /**
+   * Record one confirmation attempt (#182). Keeps the row's first attempt and
+   * counts this one; fails with `NotFoundError` for a movement this tenant
+   * does not have.
+   */
+  recordMovementConfirmation(confirmation: NewMovementConfirmation): Promise<MovementConfirmation>
 }
 
 export interface JournalQuery {
@@ -535,7 +620,7 @@ export class StoreError extends Error {
 
 export class NotFoundError extends StoreError {
   constructor(
-    public readonly entity: 'movement' | 'expectation' | 'exception' | 'account_opening' | 'entity' | 'account_entity' | 'internal_transfer_link' | 'api_key',
+    public readonly entity: 'movement' | 'expectation' | 'exception' | 'account_opening' | 'entity' | 'account_entity' | 'internal_transfer_link' | 'api_key' | 'claimable_balance',
     public readonly id: string,
   ) {
     super('NOT_FOUND', `${entity} ${id} not found`)

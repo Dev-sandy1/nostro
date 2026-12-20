@@ -1,3 +1,4 @@
+import { refreshClaimableBalances } from '@nostro-labs/nostro'
 import { COMMON, NETWORK, RATE_LIMIT, accounts, flag, network, positionals, rateLimit, tenant } from '../args.js'
 import type { Command } from '../command.js'
 import { COMMON_HELP, NETWORK_HELP, RATE_LIMIT_HELP, horizonClient, movementSources, withStore } from '../command.js'
@@ -30,8 +31,8 @@ ${COMMON_HELP}`,
     const progress = io.stderr.isTTY === true && !asJson
 
     const client = horizonClient(net, io, rateLimit(args))
-    const results = await withStore(args, io, (store) =>
-      syncAll({
+    const results = await withStore(args, io, async (store) => {
+      const synced = await syncAll({
         store,
         tenantId,
         accounts: list,
@@ -42,8 +43,13 @@ ${COMMON_HELP}`,
           if (!progress) return
           for (const r of streams) await write(io.stderr, `${source.name} ${r.account}: ${r.inserted} new so far\n`)
         },
-      }),
-    )
+      })
+      for (const account of list) {
+        if (io.signal?.aborted === true) break
+        await refreshClaimableBalances({ store, tenantId, network: net.name, account, client })
+      }
+      return synced
+    })
 
     if (io.signal?.aborted === true) return 130
     const failed = results.some((r) => r.error !== null)

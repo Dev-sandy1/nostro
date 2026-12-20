@@ -82,7 +82,7 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
   // First, so the movements it catches up are checked below too.
   const balances = options.attest === undefined ? null : await attestBalances({ store, tenantId, ...options.attest })
   for (const c of balances ?? []) {
-    if (c.status === 'match' || c.status === 'issuer' || c.status === 'supply_match') continue
+    if (c.status === 'match' || c.status === 'issuer' || c.status === 'supply_match' || c.status === 'not_attested') continue
     if (c.status === 'supply_mismatch') {
       findings.push({
         invariant: 'I2',

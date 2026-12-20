@@ -216,12 +216,45 @@ already carrying the exception or lost to a race with payment or cancellation.
 
 These are known gaps, each planned as its own self-contained piece of work:
 
-- **Claimable balances** as a two-step create-then-claim lifecycle.
 - **Several payments in one transaction** sharing a memo.
 - **Slippage tolerance** for path payments delivering slightly less than asked.
 - **One payment covering several invoices** with no per-invoice reference. Today this is an
   exception for a person to split.
 - **Return memos on credits.** An incoming `MEMO_RETURN` still raises `MEMO_MALFORMED`; automatic refund linking applies to outgoing transfers only.
+
+## Claimed claimable balances
+
+When an account claims a claimable balance, Horizon records `claimable_balance_claimed` and
+`account_credited` on the claim transaction. `HorizonEffectsSource` fetches the create side via
+`GET /claimable_balances/{id}/operations?join=transactions` (counting against `lookupBudget`) and
+stores it on `movement.origin` (`balanceId`, `creator`, `memo`, `txHash`, `ledger`), keeping the
+claim's own `memo` and `txHash` unchanged so re-reads never conflict. `counterparty` is set to the
+creator so `known_payer` works without change.
+
+If the creator is different from the watched account and wrote a memo on the create transaction,
+matching tries `origin.memo` first and falls back to the claim's memo if `origin.memo` finds no
+identifier match; the decision record sets `memoSource` to `'origin'` or `'claim'`. If the creator
+claimed its own balance back, `origin` is stored but its memo is ignored during matching. If
+Horizon no longer keeps the creation, the claim is recorded without `origin` (not `ENRICHMENT_MISSING`).
+
+## Contract tokens and SAC identity
+
+Classic assets and `native` use 7 decimals. Contract tokens (`contract:C...`) must be registered in
+the token registry (`nostro token add <C...|CODE:ISSUER>`), which reads `decimals`, `symbol` and
+`name` over Soroban RPC via unsigned `simulateTransaction` and fixes `decimals` permanently on first
+registration. Every classic asset also computes its Stellar Asset Contract (SAC) id with
+`contractIdOf(asset, passphrase)`; payments naming a registered SAC id always resolve to the
+canonical `CODE:ISSUER` identity. Token `symbol` is strictly for display and never matches anything.
+
+## Large-payment confirmation
+
+When `reconcile` or `serve` is given `--confirm-horizon <url>` and `--confirm-above <asset>=<amount>`,
+credits at or above the threshold remain `pending` until an independent second Horizon (different
+host, identical `network_passphrase`) returns the exact same movement (`confirmed`). A mismatching
+version opens `SOURCE_GAP_DETECTED` immediately with both versions as evidence; `absent` or
+`unavailable` retries each round and opens `SOURCE_GAP_DETECTED` after 15 minutes so a person can
+apply or ignore the movement by hand. Waiting movements are paged past so they never block smaller
+payments in the pending queue.
 
 
 ## Refunds recorded by return memo

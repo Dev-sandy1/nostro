@@ -8,24 +8,31 @@
  * is ingested and left for matching to raise as an exception.
  */
 import type {
+  ClaimableStatus,
+  ConfirmationStatus,
   Memo,
   NewAccountEntity,
   NewAccountOpening,
   NewAllocation,
+  NewClaimableBalance,
   NewEntity,
   NewException,
   NewExpectation,
   NewInternalTransferLink,
   NewJournalEntry,
   NewMovement,
+  NewTokenRegistration,
+  MovementOrigin,
 } from "./types.js";
 import {
+  CLAIMABLE_STATUSES,
   EXCEPTION_CODES,
   JOURNAL_ENTRY_KINDS,
   LINE_ROLES,
   MOVEMENT_KINDS,
 } from "./types.js";
 import type { Money } from "../money/index.js";
+import { parseAsset } from "../money/index.js";
 
 export class ValidationError extends Error {
   public readonly code = "INVALID";
@@ -232,6 +239,80 @@ export function assertValidNewMovement(m: NewMovement): void {
     m.enrichment !== "missing"
   ) {
     throw new ValidationError("enrichment", 'must be "complete" or "missing"');
+  }
+  if (m.origin !== undefined && m.origin !== null) assertValidMovementOrigin(m.origin);
+}
+
+/** An origin may name a balance and its creator; its memo is any memo. */
+export function assertValidMovementOrigin(origin: MovementOrigin): void {
+  if (origin.balanceId != null) text("origin.balanceId", origin.balanceId);
+  if (origin.creator != null) classicAccount("origin.creator", origin.creator);
+  if (origin.memo != null) assertValidMemo("origin.memo", origin.memo);
+  if (origin.txHash != null) {
+    if (typeof origin.txHash !== "string" || !/^[0-9a-f]{64}$/.test(origin.txHash)) {
+      throw new ValidationError("origin.txHash", "must be 64 lowercase hex characters");
+    }
+  }
+  if (origin.ledger != null && (!Number.isSafeInteger(origin.ledger) || origin.ledger < 1)) {
+    throw new ValidationError("origin.ledger", "must be a positive integer");
+  }
+}
+
+/** A token registration fixes an asset's decimals for good (#178). */
+export function assertValidNewToken(t: NewTokenRegistration): void {
+  text("network", t.network);
+  assertAssetId("asset", t.asset);
+  if (t.canonicalAsset != null) assertAssetId("canonicalAsset", t.canonicalAsset);
+  if (t.decimals === undefined || !Number.isSafeInteger(t.decimals) || t.decimals < 0 || t.decimals > 38) {
+    throw new ValidationError("decimals", "must be an integer in [0, 38]");
+  }
+  if (t.contractId != null) {
+    if (typeof t.contractId !== "string" || !/^C[A-Z2-7]{55}$/.test(t.contractId)) {
+      throw new ValidationError("contractId", "must be a C... contract address");
+    }
+  }
+  if (t.symbol != null) text("symbol", t.symbol);
+  if (t.name != null) text("name", t.name);
+}
+
+/** A canonical asset id: `native`, `CODE:ISSUER` or `contract:C...`. */
+function assertAssetId(field: string, value: string): void {
+  try {
+    parseAsset(value);
+  } catch {
+    throw new ValidationError(field, 'must be "native", "CODE:ISSUER" or "contract:C..."');
+  }
+}
+
+/** A waiting balance is a fact about the chain, not a record of money moved (#180). */
+export function assertValidNewClaimableBalance(c: NewClaimableBalance): void {
+  text("tenantId", c.tenantId);
+  text("network", c.network);
+  classicAccount("account", c.account);
+  text("balanceId", c.balanceId);
+  positive("amount", c.amount);
+  if (c.creator != null) classicAccount("creator", c.creator);
+  if (c.memo != null) assertValidMemo("memo", c.memo);
+  if (c.txHash != null) {
+    if (typeof c.txHash !== "string" || !/^[0-9a-f]{64}$/.test(c.txHash)) {
+      throw new ValidationError("txHash", "must be 64 lowercase hex characters");
+    }
+  }
+  if (c.ledger != null && (!Number.isSafeInteger(c.ledger) || c.ledger < 1)) {
+    throw new ValidationError("ledger", "must be a positive integer");
+  }
+  if (c.claimableFrom != null) date("claimableFrom", c.claimableFrom);
+  if (c.claimableUntil != null) date("claimableUntil", c.claimableUntil);
+  const status: ClaimableStatus | undefined = c.status;
+  if (status !== undefined && !CLAIMABLE_STATUSES.includes(status)) {
+    throw new ValidationError("status", `must be one of ${CLAIMABLE_STATUSES.join(", ")}`);
+  }
+}
+
+/** A stored confirmation names one of the four outcomes a second Horizon reports (#182). */
+export function assertValidConfirmationStatus(status: ConfirmationStatus): void {
+  if (status !== "confirmed" && status !== "different" && status !== "absent" && status !== "unavailable") {
+    throw new ValidationError("status", 'must be "confirmed", "different", "absent" or "unavailable"');
   }
 }
 

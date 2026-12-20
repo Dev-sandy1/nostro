@@ -70,6 +70,21 @@ ${COMMON_HELP}`,
           return 0
         }
         const m = found.movement
+        const originLines =
+          m.origin === null
+            ? []
+            : [
+                `  origin balance ${clean(m.origin.balanceId ?? '-')}` +
+                  `${m.origin.creator ? `   creator ${clean(m.origin.creator)}` : ''}` +
+                  `${m.origin.memo ? `   memo ${clean(memoLabel(m.origin.memo))}` : ''}`,
+                ...(m.origin.txHash !== null || m.origin.ledger !== null
+                  ? [`  origin tx ${clean(m.origin.txHash ?? '-')}${m.origin.ledger === null ? '' : `   ledger ${m.origin.ledger}`}`]
+                  : []),
+              ]
+        const confirmLine =
+          detail.confirmation === null
+            ? ''
+            : `Confirmation: ${detail.confirmation.status} by ${clean(detail.confirmation.horizon)} at ${detail.confirmation.checkedAt} (${detail.confirmation.attempts} attempt(s))`
         await write(
           io.stdout,
           lines([
@@ -77,6 +92,8 @@ ${COMMON_HELP}`,
             `  ${m.direction} ${money(m.amount)}   occurred ${when(m.occurredAt)} UTC   ledger ${m.ledger}   ${m.disposition}`,
             `  counterparty ${clean(m.counterparty ?? '-')}   memo ${clean(memoLabel(m.memo) || '-')}`,
             `  account ${clean(m.account)}   transaction ${clean(m.txHash ?? '-')}`,
+            ...originLines,
+            confirmLine,
             section('Allocations', detail.allocations.map((a) => allocationLine({ expectationId: a.expectationId, strategy: a.strategy, score: a.score, amountText: `${a.amount} ${assetLabel(a.asset)}` }))),
             section('Exceptions', detail.exceptions.map((x) => `${x.code} ${x.status}: ${clean(x.detail)}`)),
             section('Journal', detail.journal.map((j) => journalLine(j))),

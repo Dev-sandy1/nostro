@@ -25,6 +25,8 @@
  * owing, which the engine already refuses; no engine change is needed.
  */
 import { recogniseRefund } from './refunds.js'
+import type { ConfirmAboveRule, MovementConfirmer } from '../ingest/confirm.js'
+import { confirmPendingMovements, needsConfirmation } from '../ingest/confirm.js'
 import type { PostOptions } from '../journal/index.js'
 import { postMovement } from '../journal/index.js'
 import type { ExceptionCode, Expectation, Movement } from '../model/index.js'
@@ -41,6 +43,11 @@ export interface ReconcileOptions extends DecideOptions, PostOptions {
   readonly tenantId: string
   /** Pending movements to take per call. Default 100. */
   readonly limit?: number
+  /** Optional second-Horizon confirmer and threshold rules (#182). */
+  readonly confirmer?: MovementConfirmer
+  readonly confirmAbove?: readonly ConfirmAboveRule[]
+  readonly network?: string
+  readonly now?: () => Date
 }
 
 export interface ReconcileReport {
@@ -71,10 +78,16 @@ async function candidatesFor(tx: StoreTx, movement: Movement): Promise<Candidate
   }
   add(await tx.listExpectations({ tenantId, account, direction, status: ['open', 'partially_paid'] }))
   if (movement.muxedId !== null) add(await tx.listExpectations({ tenantId, muxedId: movement.muxedId }))
-  if (movement.memo?.type === 'id') add(await tx.listExpectations({ tenantId, muxedId: movement.memo.value }))
-  if (movement.memo?.type === 'text') {
-    const normalized = normalizeReference(movement.memo.value)
-    if (normalized !== '') add(await tx.getExpectationsByNormalizedReference(tenantId, normalized))
+  const memos = [
+    ...(movement.origin?.memo != null && movement.origin.creator !== account ? [movement.origin.memo] : []),
+    ...(movement.memo != null ? [movement.memo] : []),
+  ]
+  for (const m of memos) {
+    if (m.type === 'id') add(await tx.listExpectations({ tenantId, muxedId: m.value }))
+    if (m.type === 'text') {
+      const normalized = normalizeReference(m.value)
+      if (normalized !== '') add(await tx.getExpectationsByNormalizedReference(tenantId, normalized))
+    }
   }
 
   const allocations = await tx.listAllocations({
@@ -252,7 +265,54 @@ async function decideOne(
 
 export async function reconcile(options: ReconcileOptions): Promise<ReconcileReport> {
   const { store, tenantId } = options
-  const pending = await store.listMovements({ tenantId, disposition: 'pending', limit: options.limit ?? 100 })
+  const limit = options.limit ?? 100
+  const confirmRules = options.confirmAbove ?? []
+
+  if (options.confirmer !== undefined && confirmRules.length > 0) {
+    await confirmPendingMovements({
+      store,
+      confirmer: options.confirmer,
+      tenantId,
+      ...(options.network === undefined ? {} : { network: options.network }),
+      rules: confirmRules,
+      limit,
+      ...(options.now === undefined ? {} : { now: options.now }),
+    })
+  }
+
+  let pending: Movement[]
+  if (confirmRules.length === 0) {
+    pending = await store.listMovements({ tenantId, disposition: 'pending', limit })
+  } else {
+    // Waiting unconfirmed movements must not fill the page of pending ones (#182):
+    // scan with `afterSeq` until we collect `limit` movements ready to decide.
+    pending = []
+    for (let afterSeq: number | undefined; pending.length < limit; ) {
+      const page = await store.listMovements({
+        tenantId,
+        disposition: 'pending',
+        limit,
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+      })
+      if (page.length === 0) break
+      const needsCheck = page.filter((m) => needsConfirmation(m, confirmRules))
+      const confMap = new Map<string, string>()
+      if (needsCheck.length > 0) {
+        const confirmations = await store.listMovementConfirmations({
+          tenantId,
+          movementIds: needsCheck.map((m) => m.id),
+        })
+        for (const c of confirmations) confMap.set(c.movementId, c.status)
+      }
+      for (const m of page) {
+        if (needsConfirmation(m, confirmRules) && confMap.get(m.id) !== 'confirmed') continue
+        pending.push(m)
+        if (pending.length >= limit) break
+      }
+      if (page.length < limit) break
+      afterSeq = page[page.length - 1]!.seq
+    }
+  }
   const counts = { allocated: 0, partial: 0, ignored: 0, skipped: 0 }
   let journalEntries = 0
   const exceptions: Partial<Record<ExceptionCode, number>> = {}

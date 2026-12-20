@@ -28,6 +28,8 @@ export interface HorizonEffect {
   readonly asset_code?: string
   readonly asset_issuer?: string
   readonly amount?: string
+  // claimable_balance_claimant: the balance the credit settled
+  readonly balance_id?: string
   // account_created
   readonly starting_balance?: string
   // trade (from the perspective of `account`)
@@ -87,6 +89,10 @@ export interface HorizonOperation {
   // payment, path payments, clawback
   readonly from?: string
   readonly to?: string
+  // claim_claimable_balance: the balance claimed
+  readonly balance_id?: string
+  // create_claimable_balance / claim_claimable_balance: the balance's sponsor, its payer
+  readonly sponsor?: string
   // create_account
   readonly funder?: string
   // create_account, account_merge

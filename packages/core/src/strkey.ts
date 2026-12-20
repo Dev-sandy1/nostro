@@ -128,3 +128,35 @@ export function isValidAccountId(value: string): boolean {
     decodeStrkey(value, VERSION_C, 32) !== null
   )
 }
+
+/** The 32-byte public key behind a G... account address, or null when it is not one. */
+export function decodeAccountAddress(value: string): Uint8Array | null {
+  return decodeStrkey(value, VERSION_G, 32)
+}
+
+/** True only for a well-formed G... classic account address. */
+export function isValidClassicAccountId(value: string): boolean {
+  return decodeAccountAddress(value) !== null
+}
+
+/** True only for a well-formed M... muxed account address. */
+export function isValidMuxedAccountId(value: string): boolean {
+  return decodeStrkey(value, VERSION_M, 40) !== null
+}
+
+/** The C... strkey of a 32-byte contract hash. */
+export function encodeContractAddress(hash: Uint8Array): string {
+  if (hash.length !== 32) throw new Error('a contract id must be 32 bytes')
+  return encodeStrkey(VERSION_C, hash)
+}
+
+/** The 32-byte hash behind a C... strkey, or null when it is not one. */
+export function decodeContractAddress(value: string): Uint8Array | null {
+  return decodeStrkey(value, VERSION_C, 32)
+}
+
+/** True only for a well-formed C... contract address. */
+export function isValidContractAddress(value: string): boolean {
+  return decodeContractAddress(value) !== null
+}
+

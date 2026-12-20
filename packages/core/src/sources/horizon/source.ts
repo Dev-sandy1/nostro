@@ -6,10 +6,12 @@
  * invariant will be short by every fee the account paid.
  */
 import type { MovementSource, PullRequest, PullResult, SourceGap } from '../../ingest/index.js'
+import type { NewMovement } from '../../model/index.js'
 import type { HorizonClient, Page } from './client.js'
 import { HorizonError } from './client.js'
 import type { NormalizeContext } from './normalize.js'
 import { normalizeEffects, normalizeFee } from './normalize.js'
+import { claimableOrigin } from './claimables.js'
 import type { HorizonEffect, HorizonOperation, HorizonTransaction } from './records.js'
 import { ledgerOfToid, operationIdOf } from './records.js'
 
@@ -43,6 +45,7 @@ const VALUE_EFFECTS = new Set([
   'account_credited',
   'account_debited',
   'account_created',
+  'claimable_balance_claimed',
   'trade',
   'liquidity_pool_trade',
   'liquidity_pool_deposited',
@@ -183,7 +186,7 @@ export class HorizonEffectsSource implements MovementSource {
     let caughtUp = page.records.length < limit
     let records = caughtUp ? [...page.records] : await this.wholeOperations(path, page.records, limit)
 
-    const { operations, stopAt } = await this.enrich(account, records)
+    const { operations, stopAt, remainingBudget } = await this.enrich(account, records)
     if (stopAt !== null) {
       records = records.filter((r) => BigInt(operationIdOf(r)) < stopAt)
       if (includeSourceRecords) {
@@ -194,8 +197,16 @@ export class HorizonEffectsSource implements MovementSource {
     }
 
     const ctx: NormalizeContext = { tenantId, network: this.network, source: this.name, account }
+    const enriched = await withClaimOrigins(this.client, normalizeEffects(records, operations, ctx), remainingBudget)
+    if (enriched.stopAt !== null) {
+      records = records.filter((r) => BigInt(operationIdOf(r)) < enriched.stopAt!)
+      if (includeSourceRecords) {
+        for (const id of operations.keys()) if (BigInt(id) >= enriched.stopAt!) operations.delete(id)
+      }
+      caughtUp = false
+    }
     return {
-      movements: normalizeEffects(records, operations, ctx),
+      movements: enriched.movements,
       ...(includeSourceRecords ? { sourceRecords: { effects: records, operations: [...operations.values()] } } : {}),
       cursor: records[records.length - 1]!.paging_token,
       caughtUp,
@@ -244,12 +255,12 @@ export class HorizonEffectsSource implements MovementSource {
   private async enrich(
     account: string,
     records: readonly HorizonEffect[],
-  ): Promise<{ operations: Map<string, HorizonOperation>; stopAt: bigint | null }> {
+  ): Promise<{ operations: Map<string, HorizonOperation>; stopAt: bigint | null; remainingBudget: number }> {
     const operations = new Map<string, HorizonOperation>()
     const needed = [...new Set(records.filter((r) => VALUE_EFFECTS.has(r.type)).map(operationIdOf))]
       .map(BigInt)
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-    if (needed.length === 0) return { operations, stopAt: null }
+    if (needed.length === 0) return { operations, stopAt: null, remainingBudget: this.lookupBudget }
 
     const wanted = new Set(needed.map(String))
     const last = needed[needed.length - 1]!
@@ -269,7 +280,7 @@ export class HorizonEffectsSource implements MovementSource {
     let budget = this.lookupBudget
     for (const id of needed) {
       if (operations.has(String(id))) continue
-      if (budget === 0) return { operations, stopAt: id }
+      if (budget === 0) return { operations, stopAt: id, remainingBudget: 0 }
       budget -= 1
       try {
         operations.set(String(id), await this.client.get<HorizonOperation>(`/operations/${id}`, { join: 'transactions' }))
@@ -278,7 +289,7 @@ export class HorizonEffectsSource implements MovementSource {
         if (!isNotFound(err)) throw err
       }
     }
-    return { operations, stopAt: null }
+    return { operations, stopAt: null, remainingBudget: budget }
   }
 }
 
@@ -321,4 +332,56 @@ export class HorizonFeesSource implements MovementSource {
       ...(gap === null ? {} : { gap }),
     }
   }
+}
+/**
+ * Fill each claim movement's origin with the create side of its balance:
+ * the payer, and the memo the payer wrote (#179). One read per claimed
+ * balance, counted against `lookupBudget`, and none at all on pages without a claim.
+ */
+async function withClaimOrigins(
+  client: HorizonClient,
+  movements: readonly NewMovement[],
+  lookupBudget: number,
+): Promise<{ readonly movements: readonly NewMovement[]; readonly stopAt: bigint | null }> {
+  const out: NewMovement[] = []
+  let budget = lookupBudget
+  const cache = new Map<string, Awaited<ReturnType<typeof claimableOrigin>>>()
+  for (const movement of movements) {
+    const balanceId = movement.origin?.balanceId ?? null
+    if (balanceId === null) {
+      out.push(movement)
+      continue
+    }
+    let origin = cache.get(balanceId) ?? null
+    if (!cache.has(balanceId)) {
+      if (budget <= 0 && movement.operationId != null && /^\d+$/.test(movement.operationId)) {
+        const stopAt = BigInt(movement.operationId)
+        return {
+          movements: out.filter((m) => m.operationId == null || !/^\d+$/.test(m.operationId) || BigInt(m.operationId) < stopAt),
+          stopAt,
+        }
+      }
+      if (budget > 0) budget -= 1
+      try {
+        origin = await claimableOrigin(client, balanceId)
+      } catch {
+        // A balance Horizon can no longer explain is recorded as-is; the claim
+        // itself is already a complete ledger fact.
+        origin = null
+      }
+      cache.set(balanceId, origin)
+    }
+    out.push({
+      ...movement,
+      origin: {
+        balanceId,
+        creator: origin?.creator ?? movement.origin?.creator ?? null,
+        memo: origin?.memo ?? null,
+        txHash: origin?.txHash ?? null,
+        ledger: origin?.ledger ?? null,
+      },
+      counterparty: movement.counterparty ?? origin?.creator ?? null,
+    })
+  }
+  return { movements: out, stopAt: null }
 }
