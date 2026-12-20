@@ -1,8 +1,10 @@
 import type { ExceptionCode, ExceptionDecision, ExceptionRecord, Movement } from '@nostro-labs/nostro'
-import { EXCEPTION_CODES, ConstraintError, NotFoundError, PrecisionError, ValidationError, decideException } from '@nostro-labs/nostro'
+import { EXCEPTION_CODES, ValidationError, PrecisionError, sumAmounts } from '@nostro-labs/nostro'
 import { COMMON, UsageError, string, tenant } from '../args.js'
+import { withBackend } from '../backend.js'
+import type { Backend } from '../backend.js'
 import type { Command } from '../command.js'
-import { COMMON_HELP, withStore } from '../command.js'
+import { COMMON_HELP } from '../command.js'
 import { assetLabel, memoLabel, money, when } from '../format.js'
 import { clean, write } from '../io.js'
 import type { Io } from '../io.js'
@@ -44,6 +46,25 @@ export function candidatesOf(evidence: unknown): Candidate[] | null {
       score: c.score,
       reasons,
     })
+  }
+  return out
+}
+
+async function refreshCandidates(backend: Backend, tenantId: string, evidence: unknown): Promise<Candidate[] | null> {
+  const base = candidatesOf(evidence)
+  if (base === null) return null
+  const out: Candidate[] = []
+  for (const c of base) {
+    try {
+      const e = await backend.getExpectationByReference(tenantId, c.reference)
+      if (e === null) { out.push(c); continue }
+      const allocations = await backend.listAllocations(tenantId, e.id)
+      const paid = sumAmounts(allocations.map((a) => a.amount), e.amount)
+      const remaining = e.amount.subtract(paid)
+      out.push({ ...c, remaining: remaining.toString(), asset: remaining.asset })
+    } catch {
+      out.push(c)
+    }
   }
   return out
 }
@@ -181,6 +202,11 @@ async function buildDecision(
   return { action: 'apply', allocations: [amount === '' ? { reference } : { reference, amount }], note }
 }
 
+function refusalMessage(err: unknown): string {
+  const e = err as { message?: string; detail?: string }
+  return clean(e.detail ?? e.message ?? String(err))
+}
+
 export const review: Command = {
   name: 'review',
   summary: 'Work through open exceptions one at a time, in a terminal',
@@ -215,50 +241,54 @@ ${COMMON_HELP}`,
       throw new UsageError(`--code takes one of ${EXCEPTION_CODES.join(', ')}; not ${JSON.stringify(code)}.`)
     }
 
-    return withStore(args, io, async (store) => {
+    return withBackend(args, io, async (backend) => {
       let seq: number | undefined
       let reviewed = 0
       let decided = 0
       let quit = false
       while (!quit) {
-        const page = await store.listExceptions({
+        const page = await backend.listExceptions({
           tenantId,
           status: 'open',
           limit: PAGE,
-          ...(code === undefined ? {} : { code: code as ExceptionCode }),
+          ...(code === undefined ? {} : { code }),
           ...(seq === undefined ? {} : { afterSeq: seq }),
         })
         if (page.length === 0) break
         for (const x of page) {
           seq = x.seq
           reviewed++
-          const movement = x.movementId === null ? null : await store.getMovement(tenantId, x.movementId)
-          const candidates = candidatesOf(x.evidence)
+          const detail = await backend.getException(tenantId, x.id)
+          const movement = detail?.movement ?? (x.movementId === null ? null : (await backend.getMovement(tenantId, x.movementId))?.movement ?? null)
+          const candidates = await refreshCandidates(backend, tenantId, x.evidence)
           await write(io.stdout, `\n${describe(x, movement, candidates)}`)
-          const action = await chooseAction(ask, io.stdout, (candidates?.length ?? 0) > 0)
-          if (action === 'quit') {
-            quit = true
-            break
-          }
-          if (action === 'skip') continue
-          const decision = await buildDecision(action, ask, io.stdout, candidates ?? [])
-          if (decision === null) {
-            quit = true
-            break
-          }
-          try {
-            const report = await decideException({ store, tenantId, exceptionId: x.id, decision })
-            decided++
-            await write(io.stdout, outcome(report))
-          } catch (err) {
-            if (err instanceof ValidationError || err instanceof PrecisionError) {
-              await write(io.stdout, `Refused: ${clean(err.message)} Nothing was changed.\n`)
-            } else if (err instanceof ConstraintError) {
-              await write(io.stdout, `Not applied: ${clean(err.message)} Someone else changed it; moving on.\n`)
-            } else if (err instanceof NotFoundError) {
-              await write(io.stdout, `Not applied: no ${clean(err.entity)} ${clean(err.id)}.\n`)
-            } else {
-              throw err
+
+          let settled = false
+          while (!settled && !quit) {
+            const action = await chooseAction(ask, io.stdout, (candidates?.length ?? 0) > 0)
+            if (action === 'quit') { quit = true; break }
+            if (action === 'skip') { settled = true; break }
+            const decision = await buildDecision(action, ask, io.stdout, candidates ?? [])
+            if (decision === null) { quit = true; break }
+            try {
+              const report = await backend.resolveException(tenantId, x.id, decision)
+              decided++
+              await write(io.stdout, outcome(report))
+              settled = true
+            } catch (err) {
+              if (err instanceof ValidationError || err instanceof PrecisionError) {
+                await write(io.stdout, `Refused: ${clean(err.message)} Nothing was changed.\n`)
+                continue
+              }
+              const e = err as { code?: string; status?: number; message?: string }
+              const current = await backend.getException(tenantId, x.id)
+              if (current === null || current.exception.status !== 'open') {
+                await write(io.stdout, `Not applied: ${refusalMessage(err)} Someone else changed it; moving on.\n`)
+                settled = true
+                break
+              }
+              await write(io.stdout, `Refused: ${refusalMessage(err)} Nothing was changed.\n`)
+              // ask again
             }
           }
         }
@@ -271,7 +301,7 @@ ${COMMON_HELP}`,
 }
 
 /** What a decision did, in the words "nostro resolve" uses. */
-function outcome(report: Awaited<ReturnType<typeof decideException>>): string {
+function outcome(report: Awaited<ReturnType<Backend['resolveException']>>): string {
   let out = ''
   for (const a of report.allocations) out += `Applied ${a.amount.toString()} ${assetLabel(a.amount.asset)}.\n`
   if (report.movement !== null) out += `Movement ${report.movement.id} is now ${report.movement.disposition}.\n`

@@ -9,6 +9,8 @@ import type {
   ExceptionDecision,
   ExceptionRecord,
   Expectation,
+  ExpectationChanges,
+  Movement,
   NewExpectation,
   ResolutionReport,
 } from '@nostro-labs/nostro'
@@ -22,7 +24,9 @@ import {
   decideException,
   decideExceptions,
   journalCsvRows,
+  movementDetail,
   parseAsset,
+  sumAmounts,
 } from '@nostro-labs/nostro'
 import type { MigratableStore, Store } from '@nostro-labs/nostro'
 import type { CreateExpectationBody } from '@nostro-labs/client'
@@ -86,20 +90,77 @@ export interface JournalFilter {
   readonly entityId?: string
 }
 
+export interface MovementFilter {
+  readonly tenantId: string
+  readonly limit: number
+  readonly afterSeq?: number
+  readonly order?: 'asc' | 'desc' | 'newest'
+  readonly disposition?: string
+  readonly account?: string
+  readonly asset?: string
+  readonly direction?: 'credit' | 'debit'
+  readonly amount?: string
+  readonly minAmount?: string
+  readonly maxAmount?: string
+  readonly decimals?: number
+  readonly txHash?: string
+  readonly counterparty?: string
+  readonly kind?: string
+  readonly memo?: string
+  readonly from?: Date
+  readonly to?: Date
+  readonly fromLedger?: number
+  readonly toLedger?: number
+}
+
+export interface MovementDetailResult {
+  readonly movement: Movement
+  readonly allocations: readonly Allocation[]
+  readonly exceptions: readonly ExceptionRecord[]
+  readonly journal: readonly unknown[]
+  readonly refunds: readonly Movement[]
+  readonly decision: unknown | null
+  readonly sourceRecords?: readonly unknown[]
+}
+
+export interface ExceptionDetailResult {
+  readonly exception: ExceptionRecord
+  readonly movement: Movement | null
+  readonly expectation: Expectation | null
+}
+
 export interface Backend {
   readonly kind: 'local' | 'remote'
   listExpectations(filter: ExpectationFilter): Promise<readonly Expectation[]>
+  getExpectation(tenantId: string, id: string): Promise<Expectation | null>
+  getExpectationByReference(tenantId: string, reference: string): Promise<Expectation | null>
   listAllocations(tenantId: string, expectationId: string): Promise<readonly Allocation[]>
   createExpectation(input: NewExpectation): Promise<Expectation>
+  cancelExpectation(tenantId: string, reference: string, reason: string): Promise<{ expectation: Expectation; paid: Money }>
+  amendExpectation(tenantId: string, reference: string, reason: string, changes: ExpectationChanges): Promise<{ expectation: Expectation; paid: Money }>
+  listMovements(filter: MovementFilter): Promise<readonly Movement[]>
+  getMovement(tenantId: string, id: string): Promise<MovementDetailResult | null>
+  listSourceRecords(tenantId: string, movementId: string): Promise<readonly unknown[]>
   listExceptions(filter: ExceptionFilter): Promise<readonly ExceptionRecord[]>
+  getException(tenantId: string, id: string): Promise<ExceptionDetailResult | null>
   resolveException(tenantId: string, exceptionId: string, decision: ExceptionDecision): Promise<ResolutionReport>
   resolveExceptions(tenantId: string, decisions: readonly { exceptionId: string; decision: ExceptionDecision }[], mode: 'atomic' | 'row'): Promise<BatchReport>
+  importExpectations(tenantId: string, items: readonly NewExpectation[], dryRun: boolean): Promise<ImportReport>
   journalCsv(filter: JournalFilter): Promise<string>
   close(): Promise<void>
 }
 
+export interface ImportReport {
+  readonly dryRun: boolean
+  readonly created: number
+  readonly wouldCreate: number
+  readonly skipped: number
+  readonly conflicts: readonly { readonly line: number; readonly reference: string; readonly reason: string }[]
+  readonly refused: readonly { readonly line: number; readonly error: string }[]
+}
+
 /** Commands that can run against the API. Everything else needs the database. */
-export const REMOTE_COMMANDS = new Set(['expectations', 'expect', 'exceptions', 'resolve', 'export', 'audit'])
+export const REMOTE_COMMANDS = new Set(['expectations', 'expect', 'exceptions', 'resolve', 'export', 'audit', 'movements', 'show', 'review', 'cancel', 'amend', 'import'])
 
 const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\]|::1)$/i
 
@@ -175,6 +236,14 @@ class LocalBackend implements Backend {
     })
   }
 
+  getExpectation(tenantId: string, id: string): Promise<Expectation | null> {
+    return this.store.getExpectation(tenantId, id)
+  }
+
+  getExpectationByReference(tenantId: string, reference: string): Promise<Expectation | null> {
+    return this.store.getExpectationByReference(tenantId, reference)
+  }
+
   listAllocations(tenantId: string, expectationId: string): Promise<readonly Allocation[]> {
     return this.store.listAllocations({ tenantId, expectationId })
   }
@@ -198,6 +267,112 @@ class LocalBackend implements Backend {
         throw err
       }
     })
+  }
+
+  async cancelExpectation(tenantId: string, reference: string, reason: string): Promise<{ expectation: Expectation; paid: Money }> {
+    const e = await this.store.getExpectationByReference(tenantId, reference)
+    if (e === null) throw new CliError(`No expectation ${reference}.`)
+    try {
+      const cancelled = await this.store.transaction((tx) => tx.cancelExpectation(tenantId, e.id, reason))
+      return { expectation: cancelled, paid: Money.zero(cancelled.amount.asset, cancelled.amount.decimals) }
+    } catch (err) {
+      if (err instanceof NotFoundError) throw new CliError(`No expectation ${reference}.`)
+      if (err instanceof ConstraintError) throw new CliError(err.message)
+      if (err instanceof ValidationError) throw new UsageError(err.message)
+      throw err
+    }
+  }
+
+  async amendExpectation(tenantId: string, reference: string, reason: string, changes: ExpectationChanges): Promise<{ expectation: Expectation; paid: Money }> {
+    const e = await this.store.getExpectationByReference(tenantId, reference)
+    if (e === null) throw new CliError(`No expectation ${reference}.`)
+    try {
+      return await this.store.transaction(async (tx) => {
+        const current = await tx.getExpectation(tenantId, e.id)
+        if (current === null) throw new NotFoundError('expectation', e.id)
+        const amended = await tx.amendExpectation(tenantId, e.id, changes, reason)
+        const allocations = await tx.listAllocations({ tenantId, expectationId: e.id })
+        return { expectation: amended, paid: sumAmounts(allocations.map((a) => a.amount), amended.amount) }
+      })
+    } catch (err) {
+      if (err instanceof NotFoundError) throw new CliError(`No expectation ${reference}.`)
+      if (err instanceof ConstraintError) throw new CliError(err.message)
+      if (err instanceof ValidationError) throw new UsageError(err.message)
+      throw err
+    }
+  }
+
+  async listMovements(filter: MovementFilter): Promise<readonly Movement[]> {
+    const assetId = filter.asset === undefined ? undefined : (filter.asset === 'native' ? NATIVE : parseAsset(filter.asset))
+    const parseMoney = (v: string | undefined) => (v === undefined ? undefined : Money.parse(v, assetId!, filter.decimals))
+    return this.store.listMovements({
+      tenantId: filter.tenantId,
+      limit: filter.limit,
+      ...(filter.order === undefined ? {} : { order: filter.order }),
+      ...(filter.afterSeq === undefined ? {} : { afterSeq: filter.afterSeq }),
+      ...(filter.disposition === undefined ? {} : { disposition: filter.disposition as never }),
+      ...(filter.account === undefined ? {} : { account: filter.account }),
+      ...(assetId === undefined ? {} : { asset: assetId }),
+      ...(filter.direction === undefined ? {} : { direction: filter.direction }),
+      ...(filter.amount === undefined ? {} : { amount: parseMoney(filter.amount) }),
+      ...(filter.minAmount === undefined ? {} : { minAmount: parseMoney(filter.minAmount) }),
+      ...(filter.maxAmount === undefined ? {} : { maxAmount: parseMoney(filter.maxAmount) }),
+      ...(filter.txHash === undefined ? {} : { txHash: filter.txHash }),
+      ...(filter.counterparty === undefined ? {} : { counterparty: filter.counterparty }),
+      ...(filter.kind === undefined ? {} : { kind: filter.kind as never }),
+      ...(filter.memo === undefined ? {} : { memo: filter.memo }),
+      ...(filter.from === undefined ? {} : { occurredFrom: filter.from }),
+      ...(filter.to === undefined ? {} : { occurredBefore: filter.to }),
+      ...(filter.fromLedger === undefined ? {} : { fromLedger: filter.fromLedger }),
+      ...(filter.toLedger === undefined ? {} : { toLedger: filter.toLedger }),
+    })
+  }
+
+  async getMovement(tenantId: string, id: string): Promise<MovementDetailResult | null> {
+    const movement = await this.store.getMovement(tenantId, id)
+    if (movement === null) return null
+    const detail = await movementDetail({ store: this.store, tenantId, movement })
+    const d = detail as unknown as MovementDetailResult
+    return { ...d, movement }
+  }
+
+  async listSourceRecords(tenantId: string, movementId: string): Promise<readonly unknown[]> {
+    return this.store.listMovementSourceRecords(tenantId, movementId)
+  }
+
+  async getException(tenantId: string, id: string): Promise<ExceptionDetailResult | null> {
+    const exception = await this.store.getException(tenantId, id)
+    if (exception === null) return null
+    const movement = exception.movementId === null ? null : await this.store.getMovement(tenantId, exception.movementId)
+    const expectation = exception.expectationId === null ? null : await this.store.getExpectation(tenantId, exception.expectationId)
+    return { exception, movement, expectation }
+  }
+
+  async importExpectations(tenantId: string, items: readonly NewExpectation[], dryRun: boolean): Promise<ImportReport> {
+    // Local import keeps existing all-or-nothing semantics in command; this is only used by remote.
+    const conflicts: { line: number; reference: string; reason: string }[] = []
+    const refused: { line: number; error: string }[] = []
+    const seen = new Map<string, NewExpectation>()
+    let wouldCreate = 0
+    let skipped = 0
+    for (let i = 0; i < items.length; i++) {
+      const input = items[i]!
+      const earlier = seen.get(input.reference) ?? (await this.store.getExpectationByReference(tenantId, input.reference)) ?? null
+      if (earlier === null) { seen.set(input.reference, input); wouldCreate++; continue }
+      const same = earlier.account === input.account && (earlier.direction ?? 'credit') === (input.direction ?? 'credit') && earlier.amount.toString() === input.amount.toString() && earlier.amount.asset === input.amount.asset
+      if (same) skipped++
+      else conflicts.push({ line: i + 1, reference: input.reference, reason: 'differs from the recorded expectation; the recorded expectation is unchanged' })
+    }
+    if (dryRun || refused.length > 0 || conflicts.length > 0) return { dryRun, created: 0, wouldCreate, skipped, conflicts, refused }
+    let created = 0
+    await this.store.transaction(async (tx) => {
+      for (const input of items) {
+        const existing = await tx.getExpectationByReference(tenantId, input.reference)
+        if (existing !== null) continue
+        await tx.insertExpectation(input); created++
+      }
+    })
+    return { dryRun, created, wouldCreate, skipped, conflicts, refused }
   }
 
   listExceptions(filter: ExceptionFilter): Promise<readonly ExceptionRecord[]> {
@@ -291,6 +466,28 @@ class ApiBackend implements Backend {
     return rows.map((e) => expectationFromJson(e))
   }
 
+  async getExpectation(tenantId: string, id: string): Promise<Expectation | null> {
+    void tenantId
+    try {
+      const detail = await this.client.getExpectation(id)
+      return expectationFromJson((detail as { expectation: unknown }).expectation as never)
+    } catch (err) {
+      if (typeof err === 'object' && err !== null && (err as { status?: number }).status === 404) return null
+      throw problemError(err)
+    }
+  }
+
+  async getExpectationByReference(tenantId: string, reference: string): Promise<Expectation | null> {
+    void tenantId
+    try {
+      const detail = await this.client.getExpectationByReference({ reference })
+      return expectationFromJson((detail as { expectation: unknown }).expectation as never)
+    } catch (err) {
+      if (typeof err === 'object' && err !== null && (err as { status?: number }).status === 404) return null
+      throw problemError(err)
+    }
+  }
+
   async listAllocations(tenantId: string, expectationId: string): Promise<readonly Allocation[]> {
     void tenantId
     const detail = await this.client.getExpectation(expectationId)
@@ -298,8 +495,8 @@ class ApiBackend implements Backend {
     return allocations.map((a) => allocationFromJson(a as never))
   }
 
-  async createExpectation(input: NewExpectation): Promise<Expectation> {
-    const body: CreateExpectationBody = {
+  private toCreateBody(input: NewExpectation): CreateExpectationBody {
+    return {
       reference: input.reference,
       account: input.account,
       amount: input.amount.toString(),
@@ -318,7 +515,145 @@ class ApiBackend implements Backend {
         ? {}
         : { metadata: { ...input.metadata } }),
     }
-    return expectationFromJson(await this.client.createExpectation(body))
+  }
+
+  async createExpectation(input: NewExpectation): Promise<Expectation> {
+    try {
+      return expectationFromJson(await this.client.createExpectation(this.toCreateBody(input)))
+    } catch (err) {
+      throw problemError(err)
+    }
+  }
+
+  async cancelExpectation(tenantId: string, reference: string, reason: string): Promise<{ expectation: Expectation; paid: Money }> {
+    void tenantId
+    const current = await this.getExpectationByReference(tenantId, reference)
+    if (current === null) throw new CliError(`No expectation ${reference}.`)
+    try {
+      const cancelled = expectationFromJson(await this.client.cancelExpectation(current.id, { reason }) as never)
+      return { expectation: cancelled, paid: Money.zero(cancelled.amount.asset, cancelled.amount.decimals) }
+    } catch (err) {
+      throw problemError(err)
+    }
+  }
+
+  async amendExpectation(tenantId: string, reference: string, reason: string, changes: ExpectationChanges): Promise<{ expectation: Expectation; paid: Money }> {
+    void tenantId
+    const current = await this.getExpectationByReference(tenantId, reference)
+    if (current === null) throw new CliError(`No expectation ${reference}.`)
+    const body: Record<string, unknown> = { reason }
+    if (changes.amount !== undefined) body.amount = changes.amount.toString()
+    if (changes.muxedId !== undefined) body.muxedId = changes.muxedId === null ? null : changes.muxedId.toString()
+    if (changes.memo !== undefined) body.memo = changes.memo === null ? null : { type: changes.memo.type, value: String(changes.memo.value) }
+    if (changes.payers !== undefined) body.payers = [...changes.payers]
+    if (changes.dueAt !== undefined) body.dueAt = changes.dueAt === null ? null : changes.dueAt.toISOString()
+    if (changes.expiresAt !== undefined) body.expiresAt = changes.expiresAt === null ? null : changes.expiresAt.toISOString()
+    if (changes.metadata !== undefined) body.metadata = { ...changes.metadata }
+    try {
+      const amended = expectationFromJson(await this.client.amendExpectation(current.id, body as never) as never)
+      const allocations = await this.listAllocations(tenantId, amended.id)
+      return { expectation: amended, paid: sumAmounts(allocations.map((a) => a.amount), amended.amount) }
+    } catch (err) {
+      throw problemError(err)
+    }
+  }
+
+  async listMovements(filter: MovementFilter): Promise<readonly Movement[]> {
+    const query = {
+      limit: filter.limit,
+      ...(filter.afterSeq === undefined ? {} : { after: filter.afterSeq }),
+      ...(filter.order === undefined ? {} : { order: filter.order }),
+      ...(filter.disposition === undefined ? {} : { disposition: filter.disposition }),
+      ...(filter.account === undefined ? {} : { account: filter.account }),
+      ...(filter.asset === undefined ? {} : { asset: filter.asset }),
+      ...(filter.direction === undefined ? {} : { direction: filter.direction }),
+      ...(filter.amount === undefined ? {} : { amount: filter.amount }),
+      ...(filter.minAmount === undefined ? {} : { minAmount: filter.minAmount }),
+      ...(filter.maxAmount === undefined ? {} : { maxAmount: filter.maxAmount }),
+      ...(filter.decimals === undefined ? {} : { decimals: filter.decimals }),
+      ...(filter.txHash === undefined ? {} : { txHash: filter.txHash }),
+      ...(filter.counterparty === undefined ? {} : { counterparty: filter.counterparty }),
+      ...(filter.kind === undefined ? {} : { kind: filter.kind }),
+      ...(filter.memo === undefined ? {} : { memo: filter.memo }),
+      ...(filter.from === undefined ? {} : { from: filter.from.toISOString() }),
+      ...(filter.to === undefined ? {} : { to: filter.to.toISOString() }),
+      ...(filter.fromLedger === undefined ? {} : { fromLedger: filter.fromLedger }),
+      ...(filter.toLedger === undefined ? {} : { toLedger: filter.toLedger }),
+    }
+    const first = await this.client.listMovements(query as never).page()
+    const rows = await this.collect(first, filter.limit, (after) => this.client.listMovements({ ...(query as object), after } as never).page())
+    return rows.map((m) => movementFromJson(m as never))
+  }
+
+  async getMovement(tenantId: string, id: string): Promise<MovementDetailResult | null> {
+    void tenantId
+    try {
+      const detail = await this.client.getMovement(id) as unknown as MovementDetailResult & { movement: unknown }
+      return { ...detail, movement: movementFromJson(detail.movement as never), refunds: ((detail.refunds ?? []) as unknown[]).map((m) => movementFromJson(m as never)), allocations: ((detail.allocations ?? []) as unknown[]).map((a) => allocationFromJson(a as never)), exceptions: ((detail.exceptions ?? []) as unknown[]).map((x) => exceptionFromJson(x as never)) } as MovementDetailResult
+    } catch (err) {
+      if (typeof err === 'object' && err !== null && (err as { status?: number }).status === 404) return null
+      throw problemError(err)
+    }
+  }
+
+  async listSourceRecords(tenantId: string, movementId: string): Promise<readonly unknown[]> {
+    void tenantId
+    try {
+      return await this.client.getMovementSourceRecords(movementId) as unknown as readonly unknown[]
+    } catch (err) {
+      throw problemError(err)
+    }
+  }
+
+  async getException(tenantId: string, id: string): Promise<ExceptionDetailResult | null> {
+    void tenantId
+    try {
+      const detail = await this.client.getException(id) as unknown as { exception: unknown; movement: unknown | null; expectation: unknown | null }
+      return {
+        exception: exceptionFromJson(detail.exception as never),
+        movement: detail.movement == null ? null : movementFromJson(detail.movement as never),
+        expectation: detail.expectation == null ? null : expectationFromJson(detail.expectation as never),
+      }
+    } catch (err) {
+      if (typeof err === 'object' && err !== null && (err as { status?: number }).status === 404) return null
+      throw problemError(err)
+    }
+  }
+
+  async importExpectations(tenantId: string, items: readonly NewExpectation[], dryRun: boolean): Promise<ImportReport> {
+    void tenantId
+    if (dryRun) {
+      let wouldCreate = 0; let skipped = 0; const conflicts: { line: number; reference: string; reason: string }[] = []; const refused: { line: number; error: string }[] = []
+      const seen = new Map<string, NewExpectation>()
+      for (let i = 0; i < items.length; i++) {
+        const input = items[i]!
+        const earlier = seen.get(input.reference) ?? (await this.getExpectationByReference(tenantId, input.reference)) ?? null
+        if (earlier === null) { seen.set(input.reference, input); wouldCreate++; continue }
+        const same = earlier.account === input.account && (earlier.direction ?? 'credit') === (input.direction ?? 'credit') && earlier.amount.toString() === input.amount.toString() && earlier.amount.asset === input.amount.asset
+        if (same) skipped++
+        else conflicts.push({ line: i + 1, reference: input.reference, reason: 'differs from the recorded expectation; the recorded expectation is unchanged' })
+      }
+      return { dryRun: true, created: 0, wouldCreate, skipped, conflicts, refused }
+    }
+    let created = 0; let skipped = 0; const conflicts: { line: number; reference: string; reason: string }[] = []; const refused: { line: number; error: string }[] = []
+    for (let start = 0; start < items.length; start += 100) {
+      const chunk = items.slice(start, start + 100)
+      try {
+        const res = await this.client.batchCreateExpectations(chunk.map((i) => this.toCreateBody(i))) as unknown as { data: { index: number; reference: string | null; status: string; problem?: { code: string; detail: string } }[] }
+        for (const row of res.data ?? []) {
+          const line = start + row.index + 1
+          if (row.status === 'created') created++
+          else if (row.status === 'unchanged') skipped++
+          else if (row.status === 'conflict') conflicts.push({ line, reference: row.reference ?? '', reason: 'differs from the recorded expectation; the recorded expectation is unchanged' })
+          else refused.push({ line, error: row.problem?.detail ?? row.status })
+        }
+      } catch (err) {
+        const p = err as { detail?: string; message?: string }
+        refused.push({ line: start + 1, error: `request failed after ${created} row(s) were recorded: ${p.detail ?? p.message ?? 'unknown error'}. Run again; already recorded rows will be skipped.` })
+        return { dryRun: false, created, wouldCreate: created, skipped, conflicts, refused }
+      }
+    }
+    return { dryRun: false, created, wouldCreate: created, skipped, conflicts, refused }
   }
 
   async listExceptions(filter: ExceptionFilter): Promise<readonly ExceptionRecord[]> {

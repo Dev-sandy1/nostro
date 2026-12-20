@@ -37,12 +37,14 @@ export type PaymentRequestNetwork = (typeof PAYMENT_REQUEST_NETWORKS)[number]
  * SEP-7 assumes the public network when `network_passphrase` is absent, so
  * only testnet adds it to a link.
  */
-export const NETWORK_PASSPHRASES: Readonly<Record<PaymentRequestNetwork, string>> = {
+const PAYMENT_REQUEST_NETWORK_PASSPHRASES: Readonly<Record<PaymentRequestNetwork, string>> = {
   public: 'Public Global Stellar Network ; September 2015',
   testnet: 'Test SDF Network ; September 2015',
 }
 
 /** A text memo holds at most this many bytes of UTF-8. */
+export { PAYMENT_REQUEST_NETWORK_PASSPHRASES }
+
 export const TEXT_MEMO_MAX_BYTES = 28
 
 export type PaymentRequestWarningCode =
@@ -260,7 +262,7 @@ export function sep7PayUri(options: {
         : String(memo.value)
     params.push(['memo', value], ['memo_type', MEMO_TYPES[memo.type]])
   }
-  if (network !== 'public') params.push(['network_passphrase', NETWORK_PASSPHRASES[network]])
+  if (network !== 'public') params.push(['network_passphrase', PAYMENT_REQUEST_NETWORK_PASSPHRASES[network]])
   return `web+stellar:pay?${params.map(([k, v]) => `${k}=${encodeValue(v)}`).join('&')}`
 }
 
