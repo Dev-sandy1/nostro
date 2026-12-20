@@ -5,6 +5,15 @@ before 1.0, a minor version may change the API.
 
 ## Unreleased
 
+- **API key expiry, rotation and a request limit (#255).** `api_keys` gains `expires_at`,
+  `rate_per_minute` and `replaced_by`, with a migration in each SQL store; existing keys never
+  expire. `nostro keys create --expires <date|30d> --rate <n>`, `nostro keys rotate <id> --overlap
+  <hours>` (same tenant, label, scopes and rate; the old key expires after the overlap, 24 hours by
+  default), and `nostro keys list` shows each key as active, expired or revoked. An expired key gets
+  the same 401 as a wrong one. `createServer({ rateLimit: { perMinute } })` adds a per-key token
+  bucket checked after authentication; over the limit is `429 too_many_requests` with `Retry-After`.
+  `nostro serve --api-rate <n>` sets the default (600; 0 turns it off). Store contract: `ApiKeyRow`
+  gains `expiresAt`, `ratePerMinute` and `replacedBy`, and `StoreTx` gains `replaceApiKey()`.
 - **Stellar RPC source for SEP-41 token movements.** `RpcTokenEventsSource` reads `getEvents` from
   a Stellar RPC endpoint, decodes base64 XDR without a new runtime dependency, and normalises
   `transfer`, `mint`, `burn` and `clawback` events into the same `Movement` records as Horizon. It is

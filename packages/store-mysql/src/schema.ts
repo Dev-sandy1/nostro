@@ -787,6 +787,13 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
       CONSTRAINT movement_source_records_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id),
       CONSTRAINT movement_source_records_record_fk FOREIGN KEY (source_record_id) REFERENCES ${s}.source_records(id)
     )${ENGINE}`,
+  ],  // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
+  // Existing keys get NULL in each: they never expire and use the server's default rate.
+  (s) => [
+    `ALTER TABLE ${s}.api_keys ADD COLUMN expires_at ${TIME} NULL,
+       ADD COLUMN rate_per_minute INT NULL,
+       ADD COLUMN replaced_by ${T} NULL,
+       ADD CONSTRAINT api_keys_rate_positive CHECK (rate_per_minute IS NULL OR rate_per_minute > 0)`,
   ],
 ]
 

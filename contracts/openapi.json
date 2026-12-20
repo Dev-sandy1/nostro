@@ -4539,6 +4539,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -4628,6 +4647,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -4727,6 +4765,25 @@
               },
               "description": "The account comes from the service configuration (`config_managed`), or has open expectations and `force` was not set (`has_open_expectations`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -4813,6 +4870,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -4929,6 +5005,25 @@
                 }
               },
               "description": "A reversal reason is required."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -5079,6 +5174,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -5197,6 +5311,25 @@
                 }
               },
               "description": "`from` is a cash account (`invalid_request`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -5334,6 +5467,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -5398,6 +5550,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -5506,6 +5677,25 @@
               },
               "description": "An entity with this id already exists (`entity_exists`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -5591,6 +5781,25 @@
                 }
               },
               "description": "Unknown entity (`not_found`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -5719,6 +5928,25 @@
               },
               "description": "Account is already assigned to an entity (`account_assigned`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -5827,6 +6055,25 @@
                 }
               },
               "description": "The requested `after` position was pruned; resume after the reported sequence (`event_history_pruned`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -5987,6 +6234,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -6111,6 +6377,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -6331,6 +6616,25 @@
               },
               "description": "The batch is not valid (`invalid_resolution`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -6416,6 +6720,25 @@
                 }
               },
               "description": "No such exception in this tenant (`not_found`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -6620,6 +6943,25 @@
                 }
               },
               "description": "It cannot be carried out as asked: an unknown reference, or more decimals than the asset has (`invalid_resolution`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -6839,6 +7181,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -7065,6 +7426,25 @@
               },
               "description": "Well formed but not recordable exactly, e.g. more decimals than the asset has (`invalid_expectation`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -7249,6 +7629,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -7616,6 +8015,25 @@
               },
               "description": "The request exceeds the batch body limit."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -7704,6 +8122,25 @@
               },
               "description": "No such expectation in this tenant (`not_found`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -7789,6 +8226,25 @@
                 }
               },
               "description": "No such expectation in this tenant (`not_found`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -7906,6 +8362,25 @@
               },
               "description": "The amendment is not valid (`invalid_expectation`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -8021,6 +8496,25 @@
                 }
               },
               "description": "The cancellation is not valid (`invalid_expectation`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -8188,6 +8682,25 @@
               },
               "description": "Invalid export options or missing map entry (`invalid_export`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -8345,6 +8858,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -8525,6 +9057,25 @@
               },
               "description": "The entry is not valid: unbalanced, touches cash without movement, or invalid asset/amount (`invalid_request`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -8629,6 +9180,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -8895,6 +9465,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -9138,6 +9727,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -9224,6 +9832,25 @@
               },
               "description": "No such movement in this tenant (`not_found`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -9299,6 +9926,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -9385,6 +10031,25 @@
                 }
               },
               "description": "No such movement in this tenant (`not_found`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -9502,6 +10167,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -9578,6 +10262,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -9700,6 +10403,25 @@
               },
               "description": "Invalid key input or disallowed scope (`invalid_key`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -9786,6 +10508,25 @@
               },
               "description": "Unknown key (`not_found`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -9854,6 +10595,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -9942,6 +10702,25 @@
                 }
               },
               "description": "Blocked — resolve issues before closing"
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -10055,6 +10834,25 @@
               },
               "description": "Blockers present (journal_period_has_blockers)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -10147,6 +10945,25 @@
                 }
               },
               "description": "No active close (journal_period_not_closed)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -10255,6 +11072,25 @@
                 }
               },
               "description": "Event history was pruned past the point needed to reconstruct expectation state (`aging_history_pruned`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -10368,6 +11204,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -10476,6 +11331,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -10586,6 +11460,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -10663,6 +11556,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -10791,6 +11703,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -10903,6 +11834,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -10999,7 +11949,16 @@
                   }
                 }
               },
-              "description": "Rate limit exceeded: at most 5 requests per minute per tenant (`too_many_requests`)."
+              "description": "Rate limit exceeded: at most 5 requests per minute per tenant (`too_many_requests`). Or: This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -11096,6 +12055,25 @@
                 }
               },
               "description": "The round was not found or belongs to another tenant (`not_found`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -11197,6 +12175,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -11277,6 +12274,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -11352,6 +12368,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -11429,6 +12464,25 @@
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -11494,6 +12548,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -11603,6 +12676,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {
@@ -11745,6 +12837,25 @@
               },
               "description": "The rewind does not move backwards, or is otherwise invalid (`invalid_replay`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
@@ -11821,6 +12932,25 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
             },
             "500": {
               "content": {

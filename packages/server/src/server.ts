@@ -94,6 +94,8 @@ import {
 import { generatePlainApiKey, keyDigest, principalLabel, validateNewKeyInput } from './auth.js'
 import type { Authenticate, Principal } from './auth.js'
 import { ROUTE_SCOPES } from './scopes.js'
+import { RateLimiter } from './rate-limit.js'
+import type { RateLimitOptions } from './rate-limit.js'
 import { buildOpenApi } from './openapi.js'
 import { HttpProblem } from './problem.js'
 import { checkSchema } from './validate.js'
@@ -165,6 +167,11 @@ export interface ServerOptions {
   /** Passed to Fastify; `false` (the default) for no request log. */
   readonly logger?: FastifyServerOptions['logger']
   readonly roundRunner?: RoundRunner
+  /**
+   * Limit requests per API key with a token bucket, checked after
+   * authentication and before the handler. Absent: no limit at all.
+   */
+  readonly rateLimit?: RateLimitOptions
 }
 
 const UINT64_MAX = (1n << 64n) - 1n
@@ -445,6 +452,7 @@ function toNewExpectation(tenantId: string, b: ExpectationBody): NewExpectation 
 
 export function createServer(options: ServerOptions): FastifyInstance {
   const { store, authenticate } = options
+  const limiter = options.rateLimit === undefined ? undefined : new RateLimiter(options.rateLimit)
   const app = Fastify({
     logger: options.logger ?? false,
     bodyLimit: 64 * 1024,
@@ -484,6 +492,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
       problem = new HttpProblem(500, 'internal', 'The request could not be completed.')
     }
     if (problem.status === 401) void reply.header('www-authenticate', 'Bearer')
+    for (const [name, value] of Object.entries(problem.headers)) void reply.header(name, value)
     return reply.code(problem.status).type('application/problem+json').send(problem.toJSON())
   })
   app.setNotFoundHandler((request, reply) =>
@@ -504,6 +513,14 @@ export function createServer(options: ServerOptions): FastifyInstance {
         const token = header?.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : ''
         const principal = token === '' ? null : await authenticate(token)
         if (principal === null) throw new HttpProblem(401, 'unauthorized', 'Send Authorization: Bearer <API key>.')
+        if (limiter !== undefined) {
+          const wait = limiter.take(principal.keyId ?? `tenant:${principal.tenantId}`, principal.ratePerMinute)
+          if (wait !== null) {
+            throw new HttpProblem(429, 'too_many_requests', `This API key is over its request limit; retry in ${wait} s.`, {
+              'retry-after': String(wait),
+            })
+          }
+        }
         // Fail closed: a route with no declared scope is refused, not opened.
         const key = `${request.method} ${request.routeOptions.url}`
         const needed = ROUTE_SCOPES[key]

@@ -66,6 +66,23 @@ await app.listen({ port: 8080 })
   `nostro keys` manages them. `apiKeys()` takes keys from configuration, keeps only their digests,
   compares in constant time, and refuses keys shorter than 32 characters (`openssl rand -hex 32`).
   A wrong key and a revoked key get the same `401`. `firstOf()` tries several of these in turn.
+- **Expiry and rotation.** A stored key can have an expiry (`nostro keys create --expires 30d`). From
+  that moment it gets the same `401` as a wrong key, while `serve` keeps running; `storedKeys(store,
+  { now })` takes a clock for tests. `rotateStoredKey(store, id, { overlapMs })` (`nostro keys rotate
+  <id> --overlap <hours>`) creates a key with the same tenant, label, scopes and rate, returns it
+  once, and makes the old key expire after the overlap (24 hours by default). A revoked or expired
+  key cannot be rotated. Keys that existed before expiries never expire.
+- **Request limit.** `createServer({ ..., rateLimit: { perMinute } })` gives each key a token bucket
+  in memory that holds one minute of requests and starts full. It is checked after authentication
+  and before the handler. A key over its limit gets `429 too_many_requests` with `Retry-After` in
+  whole seconds, rounded up; other keys, of the same tenant or not, are unaffected. A stored key
+  can carry its own rate (`nostro keys create --rate <n>`); other keys, including those from
+  `NOSTRO_API_KEYS` or `--keys-file`, use `perMinute`. `nostro serve` sets it with `--api-rate`
+  (default 600; `0` turns the default off, leaving only keys with their own rate limited).
+  `createServer()` has no limit unless `rateLimit` is given, so library users see no change. The
+  count is per process: two `serve` processes behind one load balancer each count on their own, so
+  together they let a key through at up to twice its rate. `--rate-limit` is unrelated: it paces
+  requests to Horizon.
 - **Scopes.** Each key carries scopes, and each route needs one: `read` (every GET except events, webhooks, audit, and operator keys), `events` (`GET /v1/events`), `webhooks` (consumer status, attempts and replay),
   `expectations` (create, cancel, amend), `exceptions` (resolve), `journal` (post, move, chart),
   `accounts` (watch/unwatch accounts, create entities, assign entity accounts), `audit` (`GET /v1/audit`), and `operator` (cross-tenant key management on `/v1/operator/keys`; never granted implicitly and cannot be created over the API).

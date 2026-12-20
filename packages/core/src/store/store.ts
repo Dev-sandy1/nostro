@@ -257,6 +257,12 @@ export interface ApiKeyRow {
   readonly createdAt: Date
   readonly revokedAt: Date | null
   readonly lastUsedAt: Date | null
+  /** From this instant the key is refused, as a wrong key is. Null: it never expires. */
+  readonly expiresAt: Date | null
+  /** Requests a minute this key may send; null uses the server's default. */
+  readonly ratePerMinute: number | null
+  /** The id of the key that replaced this one in a rotation, or null. */
+  readonly replacedBy: string | null
 }
 
 export interface NewApiKeyRow {
@@ -266,6 +272,9 @@ export interface NewApiKeyRow {
   readonly digest: string
   readonly scopes: readonly string[]
   readonly createdAt: Date
+  readonly expiresAt?: Date | null
+  /** A positive whole number, or null for the server's default. */
+  readonly ratePerMinute?: number | null
 }
 
 export type ApiWritePhase = 'started' | 'finished'
@@ -483,6 +492,12 @@ export interface StoreTx extends StoreReader, JournalTx {
    * with `NotFoundError` for an unknown id.
    */
   revokeApiKey(id: string, at: Date): Promise<ApiKeyRow>
+  /**
+   * Record that `replacedBy` replaced key `id` in a rotation, and make `id`
+   * expire at `expiresAt`, or at its own expiry if that is earlier. Fails with
+   * `NotFoundError` for an unknown id.
+   */
+  replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow>
   /** Record that each key was used at its time, keeping the latest per key. Unknown ids are ignored. */
   recordApiKeyUse(uses: readonly { readonly id: string; readonly at: Date }[]): Promise<void>
   /** Append one API write audit row (`started` or `finished`). */

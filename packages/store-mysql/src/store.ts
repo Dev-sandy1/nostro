@@ -892,6 +892,9 @@ interface ApiKeyDbRow {
   created_at: Date
   revoked_at: Date | null
   last_used_at: Date | null
+  expires_at: Date | null
+  rate_per_minute: number | null
+  replaced_by: string | null
 }
 interface WatchedDbRow {
   tenant_id: string
@@ -921,6 +924,9 @@ const toApiKey = (r: ApiKeyDbRow): ApiKeyRow => ({
   createdAt: r.created_at,
   revokedAt: r.revoked_at,
   lastUsedAt: r.last_used_at,
+  expiresAt: r.expires_at ?? null,
+  ratePerMinute: r.rate_per_minute === null || r.rate_per_minute === undefined ? null : Number(r.rate_per_minute),
+  replacedBy: r.replaced_by ?? null,
 })
 const toWatched = (r: WatchedDbRow): WatchedAccountRow => ({ tenantId: r.tenant_id, account: r.account, source: r.source, addedAt: r.added_at })
 
@@ -1126,8 +1132,8 @@ class MysqlTx extends MysqlReader implements StoreTx {
     await this.run(`SAVEPOINT ${savepoint}`)
     try {
       await this.run(
-        `INSERT INTO ${this.s}.api_keys (id, tenant_id, label, digest, scopes, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-        [input.id, input.tenantId, input.label, input.digest, JSON.stringify([...input.scopes]), input.createdAt],
+        `INSERT INTO ${this.s}.api_keys (id, tenant_id, label, digest, scopes, created_at, expires_at, rate_per_minute) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [input.id, input.tenantId, input.label, input.digest, JSON.stringify([...input.scopes]), input.createdAt, input.expiresAt ?? null, input.ratePerMinute ?? null],
       )
       await this.run(`RELEASE SAVEPOINT ${savepoint}`)
     } catch (err) {
@@ -1148,6 +1154,19 @@ class MysqlTx extends MysqlReader implements StoreTx {
     if (row.revoked_at === null) {
       await this.run(`UPDATE ${this.s}.api_keys SET revoked_at = ? WHERE id = ?`, [at, id])
     }
+    const [updated] = await this.run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = ?`, [id])
+    return toApiKey(updated!)
+  }
+
+  async replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow> {
+    const [row] = await this.run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = ? FOR UPDATE`, [id])
+    if (row === undefined) throw new NotFoundError('api_key', id)
+    await this.run(`UPDATE ${this.s}.api_keys SET replaced_by = ?, expires_at = LEAST(COALESCE(expires_at, ?), ?) WHERE id = ?`, [
+      replacedBy,
+      expiresAt,
+      expiresAt,
+      id,
+    ])
     const [updated] = await this.run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = ?`, [id])
     return toApiKey(updated!)
   }

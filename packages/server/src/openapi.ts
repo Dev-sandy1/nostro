@@ -94,10 +94,22 @@ function parameters(schema: { properties: Record<string, object>; required?: rea
 const idParam = (what: string) => ({ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: `The ${what}'s id.` })
 const consumerParam = { name: 'consumer', in: 'path', required: true, schema: { type: 'string' }, description: 'The webhook consumer name.' }
 
+/** A key over its request limit. Every operation that needs a key can answer this when the server sets a limit. */
+const tooManyRequests = {
+  ...problem(
+    'This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of ' +
+      'requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).',
+  ),
+  headers: {
+    'Retry-After': { description: 'Whole seconds, rounded up, until the key may send another request.', schema: { type: 'integer', minimum: 1 } },
+  },
+}
+
 /**
  * Each operation lists the scope it needs under the bearer scheme (OpenAPI 3.1
  * allows role names on a non-OAuth security requirement). Taken from the same
- * table the server enforces, so the document cannot drift from it.
+ * table the server enforces, so the document cannot drift from it. Every such
+ * operation needs a key, so each also lists the 429 a key over its limit gets.
  */
 function withScopes<T extends { paths: Record<string, Record<string, object>> }>(doc: T): T {
   for (const [path, methods] of Object.entries(doc.paths)) {
@@ -105,6 +117,14 @@ function withScopes<T extends { paths: Record<string, Record<string, object>> }>
       const scope = ROUTE_SCOPES[`${method.toUpperCase()} ${path.replace(/\{(\w+)\}/g, ':$1')}`]
       if (scope === undefined) continue
       ;(op as { security?: unknown }).security = [{ apiKey: [scope] }]
+      const responses = (op as { responses?: Record<string, unknown> }).responses
+      if (responses !== undefined) {
+        const own = responses['429'] as { description?: string } | undefined
+        responses['429'] =
+          own === undefined
+            ? tooManyRequests
+            : { ...tooManyRequests, description: `${own.description ?? ''} Or: ${tooManyRequests.description}`.trim() }
+      }
     }
   }
   return doc

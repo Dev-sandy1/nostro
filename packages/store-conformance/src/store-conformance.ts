@@ -495,6 +495,38 @@ export function describeStoreConformance(
         )
         expect((await store.findApiKeyByDigest(digestOf(5)))?.lastUsedAt?.toISOString()).toBe('2026-05-02T00:00:00.000Z')
       })
+
+      it('gives a key no expiry, default rate and no replacement unless asked', async () => {
+        const row = await store.transaction((tx) => tx.insertApiKey(newKey('k1', { digest: digestOf(6) })))
+        expect(row).toMatchObject({ expiresAt: null, ratePerMinute: null, replacedBy: null })
+        expect(await store.findApiKeyByDigest(digestOf(6))).toMatchObject({ expiresAt: null, ratePerMinute: null, replacedBy: null })
+      })
+
+      it('stores an expiry and a rate', async () => {
+        const expiresAt = new Date('2026-06-01T12:30:00.123Z')
+        await store.transaction((tx) => tx.insertApiKey({ ...newKey('k1', { digest: digestOf(7) }), expiresAt, ratePerMinute: 120 }))
+        const row = await store.findApiKeyByDigest(digestOf(7))
+        expect(row?.expiresAt?.toISOString()).toBe(expiresAt.toISOString())
+        expect(row?.ratePerMinute).toBe(120)
+        expect((await store.listApiKeys(T))[0]).toMatchObject({ id: 'k1', ratePerMinute: 120 })
+      })
+
+      it('records a replacement and its overlap, keeping an earlier expiry, and refuses an unknown id', async () => {
+        const own = new Date('2026-07-01T00:00:00Z')
+        await store.transaction(async (tx) => {
+          await tx.insertApiKey(newKey('old', { digest: digestOf(8) }))
+          await tx.insertApiKey({ ...newKey('short', { digest: digestOf(9) }), expiresAt: own })
+          await tx.insertApiKey(newKey('new', { digest: digestOf(10) }))
+        })
+        const overlap = new Date('2026-08-01T00:00:00Z')
+        const replaced = await store.transaction((tx) => tx.replaceApiKey('old', 'new', overlap))
+        expect(replaced).toMatchObject({ id: 'old', replacedBy: 'new', revokedAt: null })
+        expect(replaced.expiresAt?.toISOString()).toBe(overlap.toISOString())
+        const kept = await store.transaction((tx) => tx.replaceApiKey('short', 'new', overlap))
+        expect(kept.expiresAt?.toISOString()).toBe(own.toISOString())
+        expect((await store.findApiKeyByDigest(digestOf(8)))?.replacedBy).toBe('new')
+        await expect(store.transaction((tx) => tx.replaceApiKey('nope', 'new', overlap))).rejects.toMatchObject({ code: 'NOT_FOUND' })
+      })
     })
 
     describe('watched accounts and sync state', () => {
