@@ -209,6 +209,7 @@ def test_get_payment_request_sends_the_network_and_quotes_the_id():
     assert request.get_method() == "GET"
     assert request.full_url == "http://example.test/v1/expectations/e%2F1/payment-request?network=testnet"
 
+
 def test_list_movements_sends_the_memo_filter():
     opener = FakeOpener(FakeResponse(b'{"data":[],"next":null}'))
     client = Client("http://example.test", API_KEY, opener=opener)
