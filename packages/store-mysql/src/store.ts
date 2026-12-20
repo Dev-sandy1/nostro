@@ -87,6 +87,7 @@ import type {
 } from '@nostro-labs/nostro'
 import {
   TENANT_DELETE_ORDER,
+  movementOrder,
   assertNoRemovalBlockers,
   validateRemoveTenantInput,
 } from '@nostro-labs/nostro'
@@ -334,8 +335,9 @@ class MysqlReader implements StoreReader {
   }
 
   async listMovements(q: MovementQuery): Promise<Movement[]> {
+    const order = movementOrder(q)
     if (q.ids?.length === 0) return []
-    const desc = q.order === 'desc'
+    const desc = order === 'desc'
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .in((p) => `id IN (${p})`, q.ids)
@@ -352,8 +354,14 @@ class MysqlReader implements StoreReader {
       .add((p) => `occurred_at >= ${p}`, q.occurredFrom)
       .add((p) => `occurred_at < ${p}`, q.occurredBefore)
       .add((p) => (desc ? `seq < ${p}` : `seq > ${p}`), q.afterSeq)
+    if (q.memo !== undefined) {
+      // Id, hash and return memos are in memo_value; a text memo's bytes are in memo_text.
+      w.params.push(q.memo, Buffer.from(q.memo, 'utf8'))
+      w.raw('(memo_value = ? OR memo_text = ?)')
+    }
     addMysqlAmountFilters(w, q)
-    const sql = `SELECT * FROM ${this.s}.movements${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`
+    const orderBy = order === 'newest' ? 'ledger DESC, seq DESC' : `seq${desc ? ' DESC' : ''}`
+    const sql = `SELECT * FROM ${this.s}.movements${w} ORDER BY ${orderBy}${w.limit(q.limit)}`
     return (await this.run<MovementRow>(sql, w.params)).map(toMovement)
   }
 

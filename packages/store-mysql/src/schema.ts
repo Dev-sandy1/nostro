@@ -788,6 +788,11 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
       CONSTRAINT movement_source_records_record_fk FOREIGN KEY (source_record_id) REFERENCES ${s}.source_records(id)
     )${ENGINE}`,
   ],
+  // Find a payment by its memo, of any type (issue #258). A text memo is at most 28 bytes.
+  (s) => [
+    `CREATE INDEX movements_memo_value ON ${s}.movements (tenant_id, memo_value)`,
+    `CREATE INDEX movements_memo_text ON ${s}.movements (tenant_id, memo_text(28))`,
+  ],
 ]
 
 export const SCHEMA_LISTS = {

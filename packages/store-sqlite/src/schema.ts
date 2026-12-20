@@ -1074,6 +1074,11 @@ PRIMARY KEY (tenant_id, destination)
     CREATE INDEX movement_source_records_record ON movement_source_records(source_record_id);
     CREATE INDEX movement_source_records_tenant ON movement_source_records(tenant_id, movement_id);
   `,
+  // Find a payment by its memo, of any type (issue #258).
+  `
+    CREATE INDEX IF NOT EXISTS movements_memo_value ON movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS movements_memo_text ON movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  `,
 ]
 
 export const SCHEMA_LISTS = {

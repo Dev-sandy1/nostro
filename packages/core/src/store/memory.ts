@@ -103,7 +103,7 @@ import {
 import { Money } from '../money/index.js'
 import { refundParts, refundCoverage } from './refunds.js'
 import { postAccrual } from './accrual.js'
-import { ConstraintError, NotFoundError, TransactionClosedError } from './store.js'
+import { ConstraintError, NotFoundError, TransactionClosedError, movementOrder } from './store.js'
 import type {
   ApiKeyRow,
   ApiWriteAuditEntry,
@@ -369,7 +369,8 @@ abstract class MemoryReader implements StoreReader {
     this.check()
     if (q.ids?.length === 0) return []
     const ids = q.ids === undefined ? null : new Set(q.ids)
-    const desc = q.order === 'desc'
+    const order = movementOrder(q)
+    const desc = order === 'desc'
     const out: Movement[] = []
     for (const m of this.snapshot().movements.values()) {
       if (m.tenantId !== q.tenantId) continue
@@ -382,6 +383,7 @@ abstract class MemoryReader implements StoreReader {
       if (q.kind !== undefined && m.kind !== q.kind) continue
       if (q.asset !== undefined && m.amount.asset !== q.asset) continue
       if (q.direction !== undefined && m.direction !== q.direction) continue
+      if (q.memo !== undefined && (m.memo === null || String(m.memo.value) !== q.memo)) continue
       if (!matchesAmountRange(m.amount, q)) continue
       if (q.fromLedger !== undefined && m.ledger < q.fromLedger) continue
       if (q.toLedger !== undefined && m.ledger >= q.toLedger) continue
@@ -390,7 +392,8 @@ abstract class MemoryReader implements StoreReader {
       if (q.afterSeq !== undefined && (desc ? m.seq >= q.afterSeq : m.seq <= q.afterSeq)) continue
       out.push(m)
     }
-    out.sort((a, b) => (desc ? b.seq - a.seq : a.seq - b.seq))
+    if (order === 'newest') out.sort((a, b) => b.ledger - a.ledger || b.seq - a.seq)
+    else out.sort((a, b) => (desc ? b.seq - a.seq : a.seq - b.seq))
     return q.limit === undefined ? out : out.slice(0, q.limit)
   }
 

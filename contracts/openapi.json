@@ -8852,6 +8852,18 @@
                 "minimum": 0,
                 "type": "integer"
               }
+            },
+            {
+              "in": "query",
+              "name": "memo",
+              "required": false,
+              "schema": {
+                "description": "Exact match on the stored memo value, of any memo type: the text of a text memo, the decimal digits of an id memo, or the 64 hex characters of a hash or return memo.",
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[^\\u0000]+$",
+                "type": "string"
+              }
             }
           ],
           "responses": {

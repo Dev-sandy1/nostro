@@ -197,9 +197,11 @@ export interface ListMovementsParams extends PagingParams {
   readonly minAmount?: string
   readonly maxAmount?: string
   readonly decimals?: number
+  /** Exact match on the stored memo value, of any memo type (text, id digits, or hash hex). */
+  readonly memo?: string
 }
 
-export interface MovementsCsvParams extends Omit<ListMovementsParams, keyof PagingParams> {
+export interface MovementsCsvParams extends Omit<ListMovementsParams, keyof PagingParams | 'memo'> {
   readonly includeMemo?: 'true' | 'false'
 }
 

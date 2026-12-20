@@ -187,3 +187,12 @@ def test_every_openapi_operation_id_has_a_client_method():
     expected = {snake(op) for op in operation_ids}
     missing = sorted(name for name in expected if not hasattr(Client, name))
     assert missing == [], f"Client is missing operationIds: {missing}"
+
+
+def test_list_movements_sends_the_memo_filter():
+    opener = FakeOpener(FakeResponse(b'{"data":[],"next":null}'))
+    client = Client("http://example.test", API_KEY, opener=opener)
+    assert client.list_movements_page(memo="INV 1042", txHash="a" * 64) == {"data": [], "next": None}
+    url = opener.requests[0].full_url
+    assert "memo=INV+1042" in url or "memo=INV%201042" in url
+    assert "txHash=" + "a" * 64 in url

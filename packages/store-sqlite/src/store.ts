@@ -102,6 +102,7 @@ import type {
 } from '@nostro-labs/nostro'
 import {
   TENANT_DELETE_ORDER,
+  movementOrder,
   assertNoRemovalBlockers,
   validateRemoveTenantInput,
 } from '@nostro-labs/nostro'
@@ -623,7 +624,8 @@ class SqliteReader implements StoreReader {
   }
 
   async listMovements(q: MovementQuery): Promise<Movement[]> {
-    const desc = q.order === 'desc'
+    const order = movementOrder(q)
+    const desc = order === 'desc'
     const w = new Where()
       .add('tenant_id = ?', q.tenantId)
       .in('id', q.ids)
@@ -640,8 +642,11 @@ class SqliteReader implements StoreReader {
       .add('occurred_at >= ?', ms(q.occurredFrom) ?? undefined)
       .add('occurred_at < ?', ms(q.occurredBefore) ?? undefined)
       .add(desc ? 'seq < ?' : 'seq > ?', q.afterSeq)
+      // Id, hash and return memos are in memo_value; a text memo's bytes are in memo_text.
+      .add('(memo_value = ? OR memo_text = ?)', q.memo, q.memo === undefined ? undefined : Buffer.from(q.memo, 'utf8'))
     addAmountFilters(w, q)
-    return this.all(`SELECT * FROM movements${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`, w.params).map(toMovement)
+    const orderBy = order === 'newest' ? 'ledger DESC, seq DESC' : `seq${desc ? ' DESC' : ''}`
+    return this.all(`SELECT * FROM movements${w} ORDER BY ${orderBy}${w.limit(q.limit)}`, w.params).map(toMovement)
   }
 
   async getExpectation(tenantId: string, id: string): Promise<Expectation | null> {
