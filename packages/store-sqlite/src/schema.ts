@@ -953,102 +953,23 @@ PRIMARY KEY (tenant_id, destination)
     CREATE INDEX IF NOT EXISTS exceptions_tenant_seq ON exceptions (tenant_id, seq);
     CREATE INDEX IF NOT EXISTS journal_entries_tenant_seq ON journal_entries (tenant_id, seq);
   `,
-  // Movement origins (#179), the token registry (#178), waiting claimable
-  // balances (#180) and second-Horizon confirmations (#182).
   `
-    ALTER TABLE movements ADD COLUMN origin_balance_id TEXT;
-    ALTER TABLE movements ADD COLUMN origin_creator TEXT;
-    ALTER TABLE movements ADD COLUMN origin_memo_type TEXT CHECK (origin_memo_type IS NULL OR origin_memo_type IN (${MEMO_TYPES}));
-    ALTER TABLE movements ADD COLUMN origin_memo_value TEXT;
-    ALTER TABLE movements ADD COLUMN origin_memo_text BLOB;
-    ALTER TABLE movements ADD COLUMN origin_tx_hash TEXT;
-    ALTER TABLE movements ADD COLUMN origin_ledger INTEGER CHECK (origin_ledger IS NULL OR origin_ledger >= 1);
-    CREATE INDEX IF NOT EXISTS movements_origin_balance
-      ON movements (tenant_id, network, origin_balance_id)
-      WHERE origin_balance_id IS NOT NULL;
-
-    CREATE TABLE token_registrations (
-      network         TEXT NOT NULL,
-      asset           TEXT NOT NULL,
-      canonical_asset TEXT,
-      contract_id     TEXT,
-      decimals        INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      symbol          TEXT,
-      name            TEXT,
-      created_at      INTEGER NOT NULL,
-      updated_at      INTEGER NOT NULL,
-      PRIMARY KEY (network, asset)
-    );
-    CREATE INDEX token_registrations_network ON token_registrations (network, asset);
-
-    CREATE TABLE claimable_balances (
-      seq              INTEGER PRIMARY KEY AUTOINCREMENT,
-      id               TEXT NOT NULL UNIQUE,
-      tenant_id        TEXT NOT NULL,
-      network          TEXT NOT NULL,
-      account          TEXT NOT NULL,
-      balance_id       TEXT NOT NULL,
-      asset            TEXT NOT NULL,
-      decimals         INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount           TEXT NOT NULL ${positive('amount')},
-      creator          TEXT,
-      memo_type        TEXT CHECK (memo_type IS NULL OR memo_type IN (${MEMO_TYPES})),
-      memo_value       TEXT,
-      memo_text        BLOB,
-      tx_hash          TEXT,
-      ledger           INTEGER CHECK (ledger IS NULL OR ledger >= 1),
-      claimable_from   INTEGER,
-      claimable_until  INTEGER,
-      conditions       TEXT CHECK (conditions IS NULL OR json_valid(conditions)),
-      status           TEXT NOT NULL CHECK (status IN ('waiting', 'claimed', 'gone')),
-      created_at       INTEGER NOT NULL,
-      updated_at       INTEGER NOT NULL,
-      UNIQUE (tenant_id, network, balance_id)
-    );
-    CREATE INDEX claimable_balances_queue ON claimable_balances (tenant_id, network, status, seq);
-    CREATE INDEX claimable_balances_account ON claimable_balances (tenant_id, network, account, seq);
-
-    CREATE TABLE movement_confirmations (
-      tenant_id       TEXT NOT NULL,
-      movement_id     TEXT NOT NULL UNIQUE REFERENCES movements (id),
-      status          TEXT NOT NULL CHECK (status IN ('confirmed', 'different', 'absent', 'unavailable')),
-      horizon         TEXT NOT NULL,
-      checked_at      INTEGER NOT NULL,
-      first_attempt_at INTEGER NOT NULL,
-      attempts        INTEGER NOT NULL CHECK (attempts >= 1),
-      evidence        TEXT CHECK (evidence IS NULL OR json_valid(evidence)),
-      PRIMARY KEY (tenant_id, movement_id)
-    );
-    CREATE INDEX movement_confirmations_attempts ON movement_confirmations (tenant_id, first_attempt_at);
+    UPDATE exceptions SET evidence = json_set(evidence, '$.expiresAt',
+      (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', expires_at / 1000.0, 'unixepoch')
+       FROM expectations WHERE id = exceptions.expectation_id AND tenant_id = exceptions.tenant_id))
+      WHERE code = 'EXPECTATION_EXPIRED';
+    DROP INDEX exceptions_expiry_once;
+    CREATE UNIQUE INDEX exceptions_expiry_once ON exceptions (tenant_id, expectation_id)
+      WHERE code = 'EXPECTATION_EXPIRED' AND status = 'open';
+    CREATE INDEX expectations_expiry ON expectations (tenant_id, status, expires_at);
   `,
-  // Add claimable_balance.waiting to the events type check (#180).
   `
-    DROP TRIGGER IF EXISTS events_no_update;
-    DROP TRIGGER IF EXISTS events_no_delete;
-    CREATE TABLE events_new (
-      seq        INTEGER PRIMARY KEY AUTOINCREMENT,
-      id         TEXT NOT NULL UNIQUE,
-      tenant_id  TEXT NOT NULL,
-      type       TEXT NOT NULL CHECK (type IN (${list(EVENT_TYPES)})),
-      subject_id TEXT NOT NULL,
-      payload    TEXT NOT NULL CHECK (json_valid(payload)),
-      created_at INTEGER NOT NULL
-    );
-    INSERT INTO events_new (seq, id, tenant_id, type, subject_id, payload, created_at)
-      SELECT seq, id, tenant_id, type, subject_id, payload, created_at FROM events;
-    DROP TABLE events;
-    ALTER TABLE events_new RENAME TO events;
-    CREATE INDEX events_tenant ON events (tenant_id, seq);
-    CREATE TRIGGER events_no_update BEFORE UPDATE ON events
-      BEGIN SELECT RAISE(ABORT, 'the event log is append-only'); END;
-    CREATE TRIGGER events_no_delete BEFORE DELETE ON events
-      WHEN nostro_event_prune_allowed() = 0
-      BEGIN SELECT RAISE(ABORT, 'the event log is append-only'); END;
-    INSERT INTO sqlite_sequence (name, seq)
-      SELECT 'events', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'events');
-    UPDATE sqlite_sequence
-       SET seq = max(seq, (SELECT coalesce(max(pruned_through), 0) FROM event_prune_state))
-     WHERE name = 'events';
+    ALTER TABLE expectations ADD COLUMN schedule_id TEXT;
+    ALTER TABLE expectations ADD COLUMN schedule_period TEXT;
+    ALTER TABLE schedules ADD COLUMN due_after_days INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE schedules ADD COLUMN expires_after_days INTEGER;
+    ALTER TABLE schedules ADD COLUMN generated_through INTEGER;
+    UPDATE expectations SET schedule_id = json_extract(metadata, '$.scheduleId'), schedule_period = json_extract(metadata, '$.schedulePeriod');
   `,
 ]
 

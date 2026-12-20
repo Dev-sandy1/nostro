@@ -137,6 +137,7 @@ import {
   amendExpectationRecord,
   checkAllocation,
   checkCancel,
+  closeExpiry,
   checkCursorValue,
   checkDisposition,
   checkJournalEntry,
@@ -460,6 +461,8 @@ const toExpectation = (r: Row): Expectation =>
     expiresAt: date(r.expires_at),
     status: r.status as Expectation['status'],
     cancelReason: r.cancel_reason as string | null,
+    scheduleId: r.schedule_id as string | null,
+    schedulePeriod: r.schedule_period as string | null,
     metadata: Object.freeze(JSON.parse(r.metadata as string) as Record<string, string>),
     fingerprintSuffix: r.fingerprint_suffix == null ? null : BigInt(r.fingerprint_suffix as string),
     createdAt: date(r.created_at)!,
@@ -492,6 +495,9 @@ const toSchedule = (r: Row): Schedule =>
   Object.freeze({
     id: r.id as string,
     tenantId: r.tenant_id as string,
+    dueAfterDays: r.due_after_days as number,
+    expiresAfterDays: r.expires_after_days as number | null,
+    generatedThrough: date(r.generated_through),
     referencePattern: r.reference_pattern as string,
     account: r.account as string,
     direction: r.direction as Direction,
@@ -789,6 +795,7 @@ w.add('tenant_id = ?', query.tenantId)
       .add('asset = ?', q.asset)
       .add('direction = ?', q.direction)
       .in('status', q.status)
+      .add('expires_at <= ?', q.expiresBefore?.getTime())
       .add('muxed_id = ?', q.muxedId === undefined ? undefined : q.muxedId.toString())
       .add('seq > ?', q.afterSeq)
     return this.all(`SELECT * FROM expectations${w} ORDER BY seq${w.limit(q.limit)}`, w.params).map(toExpectation)
@@ -1699,12 +1706,19 @@ class SqliteTx extends SqliteReader implements StoreTx {
     const row = this.one(
       `INSERT INTO schedules (
          id, tenant_id, reference_pattern, account, direction, asset, decimals, amount,
-         memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at, due_after_days, expires_after_days
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING *`,
-      [id, n.tenantId, n.referencePattern, n.account, n.direction ?? 'credit', n.amount.asset, n.amount.decimals, n.amount.raw.toString(), memoType, memoValue, memoText, JSON.stringify(n.payers ?? []), JSON.stringify(n.cadence), n.startAt.getTime(), ms(n.endAt), null, now, now],
+      [id, n.tenantId, n.referencePattern, n.account, n.direction ?? 'credit', n.amount.asset, n.amount.decimals, n.amount.raw.toString(), memoType, memoValue, memoText, JSON.stringify(n.payers ?? []), JSON.stringify(n.cadence), n.startAt.getTime(), ms(n.endAt), null, now, now, n.dueAfterDays ?? 0, n.expiresAfterDays ?? null],
     ) as Row
     return toSchedule(row)
+  }
+
+  async advanceSchedule(tenantId: string, id: string, through: Date): Promise<boolean> {
+    const result = this.db.prepare(`UPDATE schedules SET generated_through = ?
+      WHERE tenant_id = ? AND id = ? AND ended_at IS NULL
+      AND (generated_through IS NULL OR generated_through < ?)`).run(through.getTime(), tenantId, id, through.getTime())
+    return result.changes === 1
   }
 
   async endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule> {
@@ -1788,9 +1802,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
     const row = this.one(
       `INSERT INTO expectations (
          id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
-         memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata,
+         memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata, schedule_id, schedule_period,
          fingerprint_suffix, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)
        RETURNING *`,
       [
         id,
@@ -1809,6 +1823,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
         ms(n.dueAt),
         ms(n.expiresAt),
         JSON.stringify(n.metadata ?? {}),
+          n.scheduleId ?? null, n.schedulePeriod ?? null,
         fingerprintSuffix == null ? null : fingerprintSuffix.toString(),
         now,
         now,
@@ -1833,6 +1848,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
       )!,
     )
     this.emit(expectationChanged(next, null))
+    await closeExpiry(this, e, next.status)
     return next
   }
 
@@ -1875,6 +1891,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
     )
     for (const values of referenceIndexRows(saved.id, saved.tenantId, saved.reference, saved.memo)) index.run(...values)
     this.emit(expectationAmended(saved, e, reason))
+    await closeExpiry(this, e, saved.status, saved.expiresAt)
     return saved
   }
 
@@ -1913,6 +1930,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
     const updated = this.one('UPDATE expectations SET status = ?, updated_at = ? WHERE id = ? RETURNING *', [status, now, e.id])!
     const allocation = toAllocation(row)
     if (status !== e.status) this.emit(expectationChanged(toExpectation(updated), allocation))
+    await closeExpiry(this, e, status)
     return allocation
   }
 
@@ -2392,15 +2410,15 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
             break
           case 'schedule': {
             const [mt, mv, mb] = memoColumns(rec.data.memo)
-            db.prepare('INSERT INTO schedules (id, tenant_id, reference_pattern, account, direction, asset, decimals, amount, memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-              rec.data.id, tenantId, rec.data.referencePattern, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), JSON.stringify(rec.data.cadence), rec.data.startAt.getTime(), ms(rec.data.endAt), ms(rec.data.endedAt), rec.data.createdAt.getTime(), rec.data.updatedAt.getTime(),
+            db.prepare('INSERT INTO schedules (id, tenant_id, reference_pattern, account, direction, asset, decimals, amount, memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at, due_after_days, expires_after_days, generated_through) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.referencePattern, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), JSON.stringify(rec.data.cadence), rec.data.startAt.getTime(), ms(rec.data.endAt), ms(rec.data.endedAt), rec.data.createdAt.getTime(), rec.data.updatedAt.getTime(), rec.data.dueAfterDays, rec.data.expiresAfterDays, ms(rec.data.generatedThrough),
             )
             break
           }
           case 'expectation': {
             const [mt, mv, mb] = memoColumns(rec.data.memo)
-            db.prepare('INSERT INTO expectations (id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id, memo_type, memo_value, memo_text, payers, due_at, expires_at, status, cancel_reason, metadata, fingerprint_suffix, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-              rec.data.id, tenantId, rec.data.reference, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), ms(rec.data.dueAt), ms(rec.data.expiresAt), rec.data.status, rec.data.cancelReason, JSON.stringify(rec.data.metadata), rec.data.fingerprintSuffix == null ? null : rec.data.fingerprintSuffix.toString(), rec.data.createdAt.getTime(), rec.data.updatedAt.getTime(),
+            db.prepare('INSERT INTO expectations (id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id, memo_type, memo_value, memo_text, payers, due_at, expires_at, status, cancel_reason, metadata, fingerprint_suffix, created_at, updated_at, schedule_id, schedule_period) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.reference, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), ms(rec.data.dueAt), ms(rec.data.expiresAt), rec.data.status, rec.data.cancelReason, JSON.stringify(rec.data.metadata), rec.data.fingerprintSuffix == null ? null : rec.data.fingerprintSuffix.toString(), rec.data.createdAt.getTime(), rec.data.updatedAt.getTime(), rec.data.scheduleId ?? null, rec.data.schedulePeriod ?? null,
             )
             for (const normalized of expectationReferenceKeys(rec.data.reference, rec.data.memo)) {
               db.prepare('INSERT OR IGNORE INTO expectation_reference_index (tenant_id, normalized, expectation_id) VALUES (?, ?, ?)').run(tenantId, normalized, rec.data.id)

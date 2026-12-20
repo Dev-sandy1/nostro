@@ -713,73 +713,22 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
     `CREATE INDEX exceptions_tenant_seq ON ${s}.exceptions (tenant_id, seq)`,
     `CREATE INDEX journal_entries_tenant_seq ON ${s}.journal_entries (tenant_id, seq)`,
   ],
-  // Movement origins (#179), token registry (#178), claimable balances (#180), confirmations (#182).
   (s) => [
-    `ALTER TABLE ${s}.movements ADD COLUMN origin_balance_id ${T}`,
-    `ALTER TABLE ${s}.movements ADD COLUMN origin_creator ${T}`,
-    `ALTER TABLE ${s}.movements ADD COLUMN origin_memo_type ${T} CONSTRAINT movements_origin_memo_type_check CHECK (origin_memo_type IS NULL OR origin_memo_type IN (${MEMO_TYPES}))`,
-    `ALTER TABLE ${s}.movements ADD COLUMN origin_memo_value ${T}`,
-    `ALTER TABLE ${s}.movements ADD COLUMN origin_memo_text BLOB`,
-    `ALTER TABLE ${s}.movements ADD COLUMN origin_tx_hash ${T}`,
-    `ALTER TABLE ${s}.movements ADD COLUMN origin_ledger BIGINT CONSTRAINT movements_origin_ledger_check CHECK (origin_ledger IS NULL OR origin_ledger >= 1)`,
-    `CREATE INDEX movements_origin_balance ON ${s}.movements (tenant_id, network, origin_balance_id)`,
-
-    `CREATE TABLE IF NOT EXISTS ${s}.token_registrations (
-       network         ${T} NOT NULL,
-       asset           ${T} NOT NULL,
-       canonical_asset ${T},
-       contract_id     ${T},
-       decimals        SMALLINT NOT NULL CONSTRAINT token_registrations_decimals_check CHECK (decimals BETWEEN 0 AND 38),
-       symbol          ${T},
-       name            ${T},
-       created_at      ${TIME} NOT NULL,
-       updated_at      ${TIME} NOT NULL,
-       PRIMARY KEY (network, asset)
-     )${ENGINE}`,
-    `CREATE INDEX token_registrations_network ON ${s}.token_registrations (network, asset)`,
-
-    `CREATE TABLE IF NOT EXISTS ${s}.claimable_balances (
-       seq             BIGINT NOT NULL AUTO_INCREMENT UNIQUE KEY,
-       id              ${T} PRIMARY KEY,
-       tenant_id       ${T} NOT NULL,
-       network         ${T} NOT NULL,
-       account         ${T} NOT NULL,
-       balance_id      ${T} NOT NULL,
-       asset           ${T} NOT NULL,
-       decimals        SMALLINT NOT NULL CONSTRAINT claimable_balances_decimals_check CHECK (decimals BETWEEN 0 AND 38),
-       amount          ${MONEY} NOT NULL CONSTRAINT claimable_balances_amount_check CHECK (amount > 0),
-       creator         ${T},
-       memo_type       ${T} CONSTRAINT claimable_balances_memo_type_check CHECK (memo_type IS NULL OR memo_type IN (${MEMO_TYPES})),
-       memo_value      ${T},
-       memo_text       BLOB,
-       tx_hash         ${T},
-       ledger          BIGINT CONSTRAINT claimable_balances_ledger_check CHECK (ledger IS NULL OR ledger >= 1),
-       claimable_from  ${TIME},
-       claimable_until ${TIME},
-       conditions      LONGTEXT,
-       status          ${T} NOT NULL CONSTRAINT claimable_balances_status_check CHECK (status IN ('waiting', 'claimed', 'gone')),
-       created_at      ${TIME} NOT NULL,
-       updated_at      ${TIME} NOT NULL,
-       UNIQUE (tenant_id, network, balance_id)
-     )${ENGINE}`,
-    `CREATE INDEX claimable_balances_queue ON ${s}.claimable_balances (tenant_id, network, status, seq)`,
-    `CREATE INDEX claimable_balances_account ON ${s}.claimable_balances (tenant_id, network, account, seq)`,
-
-    `CREATE TABLE IF NOT EXISTS ${s}.movement_confirmations (
-       tenant_id        ${T} NOT NULL,
-       movement_id      ${T} NOT NULL UNIQUE REFERENCES ${s}.movements (id),
-       status           ${T} NOT NULL CONSTRAINT movement_confirmations_status_check CHECK (status IN ('confirmed', 'different', 'absent', 'unavailable')),
-       horizon          ${T} NOT NULL,
-       checked_at       ${TIME} NOT NULL,
-       first_attempt_at ${TIME} NOT NULL,
-       attempts         INT NOT NULL CONSTRAINT movement_confirmations_attempts_check CHECK (attempts >= 1),
-       evidence         LONGTEXT,
-       PRIMARY KEY (tenant_id, movement_id)
-     )${ENGINE}`,
-    `CREATE INDEX movement_confirmations_attempts ON ${s}.movement_confirmations (tenant_id, first_attempt_at)`,
-
-    `ALTER TABLE ${s}.events DROP CHECK events_type_check`,
-    `ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}))`,
+    `UPDATE ${s}.exceptions x JOIN ${s}.expectations e ON e.tenant_id = x.tenant_id AND e.id = x.expectation_id
+     SET x.evidence = JSON_SET(x.evidence, '$.expiresAt',
+       CONCAT(LEFT(DATE_FORMAT(e.expires_at, '%Y-%m-%dT%H:%i:%s.%f'), 23), 'Z'))
+     WHERE x.code = 'EXPECTATION_EXPIRED'`,
+    `ALTER TABLE ${s}.exceptions MODIFY COLUMN expired_expectation ${T}
+       GENERATED ALWAYS AS (CASE WHEN code = 'EXPECTATION_EXPIRED' AND status = 'open' THEN expectation_id END) STORED`,
+    `CREATE INDEX expectations_expiry ON ${s}.expectations (tenant_id, status, expires_at)`,
+  ],
+  (s) => [
+    `ALTER TABLE ${s}.expectations ADD COLUMN schedule_id TEXT`,
+    `ALTER TABLE ${s}.expectations ADD COLUMN schedule_period TEXT`,
+    `ALTER TABLE ${s}.schedules ADD COLUMN due_after_days INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE ${s}.schedules ADD COLUMN expires_after_days INTEGER`,
+    `ALTER TABLE ${s}.schedules ADD COLUMN generated_through DATETIME(6)`,
+    `UPDATE ${s}.expectations SET schedule_id = JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.scheduleId')), schedule_period = JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.schedulePeriod'))`,
   ],
 ]
 

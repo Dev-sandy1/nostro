@@ -223,6 +223,8 @@ export type ExpectationStatus = 'open' | 'partially_paid' | 'settled' | 'cancell
 export const EXPECTATION_STATUSES: readonly ExpectationStatus[] = ['open', 'partially_paid', 'settled', 'cancelled']
 
 export interface Expectation {
+  readonly scheduleId?: string | null
+  readonly schedulePeriod?: string | null
   readonly id: string
   readonly tenantId: string
   /** Store-assigned creation order, for paging. */
@@ -262,6 +264,8 @@ export interface Expectation {
 }
 
 export interface NewExpectation {
+  readonly scheduleId?: string | null
+  readonly schedulePeriod?: string | null
   readonly tenantId: string
   readonly reference: string
   readonly account: string
@@ -789,6 +793,9 @@ export type ScheduleCadence =
   | { readonly type: 'monthly'; readonly dayOfMonth: number }
 
 export interface Schedule {
+  readonly generatedThrough: Date | null
+  readonly dueAfterDays: number
+  readonly expiresAfterDays: number | null
   readonly id: string
   readonly tenantId: string
   readonly referencePattern: string
@@ -806,6 +813,8 @@ export interface Schedule {
 }
 
 export interface NewSchedule {
+  readonly dueAfterDays?: number
+  readonly expiresAfterDays?: number | null
   readonly tenantId: string
   readonly referencePattern: string
   readonly account: string
