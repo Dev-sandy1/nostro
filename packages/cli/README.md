@@ -29,6 +29,7 @@ nostro export --output journal.csv                   # the journal, a row per li
 | `expect` | Records an expectation: a reference, an account, an amount, and optionally a muxed id, a memo, payers, due and expiry dates. Never rounds an amount. |
 | `import` | Records many expectations from a CSV or JSON Lines file, all or nothing, with `--dry-run` to check first. Re-running is safe. See [Importing expectations](#importing-expectations). |
 | `expectations` | Lists expectations with what has been allocated to each. |
+| `payment-request` | Prints what a customer needs to pay an expectation: the account, the `M...` address if there is one, the memo, the amount still owed and a SEP-7 `web+stellar:pay` link. `--network public\|testnet` is required. See [docs/matching.md](../../docs/matching.md#telling-the-payer-what-to-send). |
 | `reconcile` | Matches pending movements against expectations and posts each decision to the journal. |
 | `exceptions` | Lists what reconcile would not decide alone, with the reason (and, in `--json`, the evidence). |
 | `review` | Walks through open exceptions one at a time in a terminal: shows the payment and the candidate invoices, then applies, ignores, closes or skips each, with a note. Needs a terminal; scripts use `resolve`. |

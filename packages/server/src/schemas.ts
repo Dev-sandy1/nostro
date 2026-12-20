@@ -121,6 +121,17 @@ export const query = {
       reference: { type: 'string', minLength: 1, maxLength: 256, description: 'The expectation reference.' },
     },
   } as const,
+  paymentRequest: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['network'],
+    properties: {
+      network: {
+        enum: ['public', 'testnet'],
+        description: 'The network the payment will be made on. An expectation does not record one. `testnet` adds `network_passphrase` to the link.',
+      },
+    },
+  } as const,
   exceptions: orderedListQuery(exceptionFilters),
   exceptionsCsv: {
     type: 'object',
@@ -438,6 +449,8 @@ const PROBLEM_CODES: readonly ProblemCode[] = [
   'invalid_export',
   'internal',
   'not_supported',
+  'not_payable',
+  'expectation_closed',
   'too_many_requests',
 ]
 
@@ -805,6 +818,18 @@ export const components = {
     wouldChangeExpectation: int,
     unreplayable: int,
     rows: { type: 'array', items: ref('ReplayRow') },
+  }),
+  PaymentRequest: record({
+    expectationId: str,
+    reference: str,
+    network: { enum: ['public', 'testnet'] },
+    account: { ...str, description: 'The G... account to pay.' },
+    muxedAddress: { ...nullable(str), description: 'The M... address issued for this expectation, or null without a muxed id.' },
+    memo: { ...nullable(ref('Memo')), description: 'The memo to send with a payment to `account`, or null when none can identify the payment.' },
+    amount: { ...amount, description: 'What is still owed: the expected amount less what is allocated.' },
+    asset: str,
+    uri: { ...nullable(str), description: 'An unsigned SEP-7 `web+stellar:pay` link, or null for a contract token.' },
+    warnings: { type: 'array', items: record({ code: { enum: ['no_memo', 'no_link', 'expired'] }, detail: str }) },
   }),
   ExpectationDetail: record({
     expectation: ref('Expectation'),

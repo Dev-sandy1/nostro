@@ -26,7 +26,8 @@ import {
   syncUntilCaughtUp,
   verifyWebhook,
   signWebhook,
-  muxedAddress,
+  paymentRequest,
+  paymentRequestJson,
 } from '@nostro-labs/nostro'
 
 // ---------------------------------------------------------------------------
@@ -177,7 +178,7 @@ const balanceSource = new HorizonBalanceSource({ client: fakeClient, network: NE
 const invoices = new Map()
 
 async function createInvoice({ reference, amount, muxedId }) {
-  await store.transaction((tx) =>
+  const expectation = await store.transaction((tx) =>
     tx.insertExpectation({
       tenantId: TENANT,
       reference,
@@ -186,14 +187,18 @@ async function createInvoice({ reference, amount, muxedId }) {
       ...(muxedId === undefined ? {} : { muxedId: BigInt(muxedId) }),
     }),
   )
+  // What the payer needs: the account, the memo to send, the amount and a SEP-7 link.
+  // paymentRequest() picks the memo by the same rules reconcile() matches on.
+  const pay = paymentRequestJson(paymentRequest({ expectation, network: 'testnet' }))
   const invoice = {
     id: randomUUID(),
     reference,
     amount,
     muxedId: muxedId ?? null,
     status: 'open',
-    memo: reference,
-    paymentAddress: muxedId ? muxedAddress(ACCOUNT, BigInt(muxedId)) : ACCOUNT,
+    memo: pay.memo,
+    paymentAddress: pay.muxedAddress ?? pay.account,
+    payment: pay,
     events: [],
   }
   invoices.set(reference, invoice)

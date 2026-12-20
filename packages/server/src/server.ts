@@ -42,6 +42,9 @@ import {
   NotFoundError,
   PrecisionError,
   ValidationError,
+  PaymentRequestError,
+  paymentRequestFor,
+  paymentRequestJson,
   accountLedger,
   allocationCsvRows,
   DEFAULT_STRATEGIES,
@@ -849,6 +852,23 @@ export function createServer(options: ServerOptions): FastifyInstance {
         const allocations = await store.listAllocations({ tenantId, expectationId: expectation.id })
         return { expectation: expectationJson(expectation), allocations: allocations.map(allocationJson) }
       })
+
+      v1.get<{ Params: { id: string }; Querystring: { network: 'public' | 'testnet' } }>(
+        '/expectations/:id/payment-request',
+        { schema: { params: idParams, querystring: query.paymentRequest } },
+        async ({ tenantId, params, query: q }) => {
+          try {
+            const request = await paymentRequestFor({ store, tenantId, expectationId: params.id, network: q.network })
+            if (request === null) throw new HttpProblem(404, 'not_found', `No expectation ${params.id}.`)
+            return paymentRequestJson(request)
+          } catch (err) {
+            if (!(err instanceof PaymentRequestError)) throw err
+            if (err.code === 'not_payable') throw new HttpProblem(422, 'not_payable', err.message)
+            if (err.code === 'expectation_closed') throw new HttpProblem(409, 'expectation_closed', err.message)
+            throw new HttpProblem(400, 'invalid_request', err.message)
+          }
+        },
+      )
 
       v1.post<{ Body: ExpectationBody }>(
         '/expectations',

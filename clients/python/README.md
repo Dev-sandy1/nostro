@@ -41,6 +41,16 @@ except ProblemError as err:
         print("Already recorded:", err.detail)
 ```
 
+To put payment details on an invoice, ask for the expectation's payment request: the account, the
+`M...` address if there is one, the memo to send, the amount still owed and a SEP-7 link.
+
+```python
+request = client.get_payment_request(created["id"], network="testnet")
+print(request["account"], request["memo"], request["amount"], request["uri"])
+for warning in request["warnings"]:
+    print("warning:", warning["code"], warning["detail"])
+```
+
 Query names follow the OpenAPI document exactly. Two names are Python keywords, so `from` and `to`
 are spelled `from_` and `to_` (both in query arguments and in `move_account`'s body):
 
