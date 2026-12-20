@@ -31,6 +31,8 @@ nostro export --output journal.csv                   # the journal, a row per li
 | `expectations` | Lists expectations with what has been allocated to each. |
 | `payment-request` | Prints what a customer needs to pay an expectation: the account, the `M...` address if there is one, the memo, the amount still owed and a SEP-7 `web+stellar:pay` link. `--network public\|testnet` is required. See [docs/matching.md](../../docs/matching.md#telling-the-payer-what-to-send). |
 | `reconcile` | Matches pending movements against expectations and posts each decision to the journal. |
+| `movements` | Lists payments and other movements, newest ledger first, and finds one: `--tx <hash>`, `--payer <G...>`, `--memo <value>` (exact, any memo type), `--kind`, `--from`/`--to` (dates; `--to` exclusive), `--from-ledger`/`--to-ledger`, plus disposition, account, asset and amount filters. `--after <seq>` pages in seq order. See [Finding a payment](#finding-a-payment). |
+| `show` | Traces one record: a movement id, a transaction hash, an exception id, an expectation id or reference. A hash with several movements lists them so you can pick an id. |
 | `exceptions` | Lists what reconcile would not decide alone, with the reason (and, in `--json`, the evidence). |
 | `review` | Walks through open exceptions one at a time in a terminal: shows the payment and the candidate invoices, then applies, ignores, closes or skips each, with a note. Needs a terminal; scripts use `resolve`. |
 | `resolve` | Answers an exception: `--apply <reference[=amount]>` (this payment was for that invoice), `--ignore` (not something to reconcile) or `--close`, with a required `--note`. Moves the movement, its exceptions and the journal together. |
@@ -251,8 +253,9 @@ Codes: `usage` (exit 2), `no_database`, `schema_mismatch`, `horizon`, `failed` a
 Scripts should branch on `code`, not on `message`, which is for people and may change.
 
 Lists take `--after <seq>`, which returns only records after that `seq`. To page through a list, pass
-the `seq` of the last record you received; a page shorter than `--limit` is the last one. `exceptions`
-and `expectations` also take `--jsonl`, one JSON record per line, for streaming. `--json` and `--jsonl`
+the `seq` of the last record you received; a page shorter than `--limit` is the last one. `movements`
+lists the newest ledger first; with `--after` it pages in `seq` order like the other lists. `exceptions`,
+`expectations` and `movements` also take `--jsonl`, one JSON record per line, for streaming. `--json` and `--jsonl`
 cannot be combined.
 
 The shapes are described in `schemas/output.schema.json` (JSON Schema 2020-12, shipped in the package).
@@ -260,6 +263,24 @@ The shapes are described in `schemas/output.schema.json` (JSON Schema 2020-12, s
 What counts as a breaking change: removing or renaming a field, changing an existing field's type, or
 renaming an error code. Adding a field or an error code is not breaking. Breaking changes are listed in
 CHANGELOG.md.
+
+## Finding a payment
+
+A customer says "I paid yesterday, here is the transaction hash":
+
+```sh
+nostro show 3389e9f0f1a65f19736cacf544c2e825313e8447f569233bb8db39aa607c8889   # that transaction
+nostro movements --tx 3389e9f0f1a65f19736cacf544c2e825313e8447f569233bb8db39aa607c8889
+nostro movements --memo INV-1042                     # an exact memo: text, id digits or hash hex
+nostro movements --payer G... --from 2026-10-30 --to 2026-10-31
+```
+
+`show <hash>` prints the one movement of that transaction, or lists them when there are several (a
+payment and its fee, say) and exits 1, so you can run `show <id>` with the one you want. The table
+shows each movement's transaction and, when it was paid to one, the `M...` address. A wrong memo is
+the most common reason a payment is not settled, so `--memo` matches the stored value exactly, of any
+memo type; it does not match part of a memo or a misspelling. Memos are printed escaped, so one
+carrying terminal control characters cannot rewrite the screen.
 
 ## Importing expectations
 

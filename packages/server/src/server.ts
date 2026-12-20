@@ -691,6 +691,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
           fromLedger?: number
           toLedger?: number
           counterparty?: string
+          memo?: string
           kind?: MovementKind
           asset?: string
           direction?: Direction
@@ -718,6 +719,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
               ...(q.fromLedger === undefined ? {} : { fromLedger: q.fromLedger }),
               ...(q.toLedger === undefined ? {} : { toLedger: q.toLedger }),
               ...(q.counterparty === undefined ? {} : { counterparty: q.counterparty }),
+              ...(q.memo === undefined ? {} : { memo: q.memo }),
               ...(q.kind === undefined ? {} : { kind: q.kind }),
               ...(q.direction === undefined ? {} : { direction: q.direction }),
               ...amountFilters,

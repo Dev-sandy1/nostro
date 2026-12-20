@@ -795,6 +795,11 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        ADD COLUMN replaced_by ${T} NULL,
        ADD CONSTRAINT api_keys_rate_positive CHECK (rate_per_minute IS NULL OR rate_per_minute > 0)`,
   ],
+  // Find a payment by its memo, of any type (issue #258). A text memo is at most 28 bytes.
+  (s) => [
+    `CREATE INDEX movements_memo_value ON ${s}.movements (tenant_id, memo_value)`,
+    `CREATE INDEX movements_memo_text ON ${s}.movements (tenant_id, memo_text(28))`,
+  ],
 ]
 
 export const SCHEMA_LISTS = {

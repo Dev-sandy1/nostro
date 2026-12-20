@@ -529,7 +529,7 @@
                 "name": "ListJournalEntriesParams"
               },
               {
-                "declaration": "export interface ListMovementsParams extends PagingParams { readonly disposition?: Disposition; readonly account?: string; readonly entityId?: string; readonly txHash?: string; readonly from?: string; readonly to?: string; readonly fromLedger?: number; readonly toLedger?: number; readonly counterparty?: string; readonly kind?: MovementKind; readonly asset?: string; readonly direction?: Direction; readonly amount?: string; readonly minAmount?: string; readonly maxAmount?: string; readonly decimals?: number; }",
+                "declaration": "export interface ListMovementsParams extends PagingParams { readonly disposition?: Disposition; readonly account?: string; readonly entityId?: string; readonly txHash?: string; readonly from?: string; readonly to?: string; readonly fromLedger?: number; readonly toLedger?: number; readonly counterparty?: string; readonly kind?: MovementKind; readonly asset?: string; readonly direction?: Direction; readonly amount?: string; readonly minAmount?: string; readonly maxAmount?: string; readonly decimals?: number; /** Exact match on the stored memo value, of any memo type (text, id digits, or hash hex). */ readonly memo?: string; }",
                 "kind": [
                   "interface"
                 ],
@@ -627,7 +627,7 @@
                 "name": "MovementKind"
               },
               {
-                "declaration": "export interface MovementsCsvParams extends Omit<ListMovementsParams, keyof PagingParams> { readonly includeMemo?: 'true' | 'false'; }",
+                "declaration": "export interface MovementsCsvParams extends Omit<ListMovementsParams, keyof PagingParams | 'memo'> { readonly includeMemo?: 'true' | 'false'; }",
                 "kind": [
                   "interface"
                 ],
@@ -3613,7 +3613,14 @@
                 "name": "MovementKind"
               },
               {
-                "declaration": "export interface MovementQuery { readonly tenantId: string; /** Restrict to these ids; an empty list matches no movements. */ readonly ids?: readonly string[]; readonly txHash?: string; readonly disposition?: Disposition; readonly account?: string; readonly entityId?: string; readonly counterparty?: string; readonly kind?: MovementKind; readonly asset?: AssetId; readonly direction?: Direction; readonly amount?: Money; readonly minAmount?: Money; readonly maxAmount?: Money; /** Inclusive lower bound for ledger. */ readonly fromLedger?: number; /** Exclusive upper bound for ledger. */ readonly toLedger?: number; /** Occurred on or after this instant. */ readonly occurredFrom?: Date; /** Occurred strictly before this instant. */ readonly occurredBefore?: Date; /** Return movements with `seq` greater than this (or less than this when `order` is `'desc'`). */ readonly afterSeq?: number; readonly order?: 'asc' | 'desc'; readonly limit?: number; }",
+                "kind": [
+                  "function"
+                ],
+                "name": "movementOrder",
+                "type": "(q: Pick<MovementQuery, \"order\" | \"afterSeq\">) => \"asc\" | \"desc\" | \"newest\""
+              },
+              {
+                "declaration": "export interface MovementQuery { readonly tenantId: string; /** Restrict to these ids; an empty list matches no movements. */ readonly ids?: readonly string[]; readonly txHash?: string; readonly disposition?: Disposition; readonly account?: string; readonly entityId?: string; readonly counterparty?: string; readonly kind?: MovementKind; readonly asset?: AssetId; readonly direction?: Direction; readonly amount?: Money; readonly minAmount?: Money; readonly maxAmount?: Money; /** Inclusive lower bound for ledger. */ readonly fromLedger?: number; /** Exclusive upper bound for ledger. */ readonly toLedger?: number; /** Occurred on or after this instant. */ readonly occurredFrom?: Date; /** Occurred strictly before this instant. */ readonly occurredBefore?: Date; /** * Exact match on the stored memo value, of any memo type: a text memo's * text, an id memo's decimal digits, or a hash or return memo's hex. */ readonly memo?: string; /** Return movements with `seq` greater than this (or less than this when `order` is `'desc'`). */ readonly afterSeq?: number; /** * `asc` (or its synonym `seq`) and `desc` order by `seq`. `newest` orders by * ledger descending, then `seq` descending: the most recent payment first, * even when movements were recorded out of ledger order. `newest` cannot be * combined with `afterSeq`, which pages in `seq` order. */ readonly order?: 'asc' | 'desc' | 'seq' | 'newest'; readonly limit?: number; }",
                 "kind": [
                   "interface"
                 ],

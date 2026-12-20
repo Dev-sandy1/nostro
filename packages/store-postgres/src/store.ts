@@ -101,6 +101,7 @@ import type {
 } from '@nostro-labs/nostro'
 import {
   TENANT_DELETE_ORDER,
+  movementOrder,
   assertNoRemovalBlockers,
   validateRemoveTenantInput,
 } from '@nostro-labs/nostro'
@@ -343,8 +344,9 @@ class PgReader implements StoreReader {
   }
 
   async listMovements(q: MovementQuery): Promise<Movement[]> {
+    const order = movementOrder(q)
     if (q.ids?.length === 0) return []
-    const desc = q.order === 'desc'
+    const desc = order === 'desc'
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `id = ANY(${p}::text[])`, q.ids === undefined ? undefined : [...q.ids])
@@ -361,8 +363,11 @@ class PgReader implements StoreReader {
       .add((p) => `occurred_at >= ${p}`, q.occurredFrom)
       .add((p) => `occurred_at < ${p}`, q.occurredBefore)
       .add((p) => (desc ? `seq < ${p}` : `seq > ${p}`), q.afterSeq)
+      // Id, hash and return memos are in memo_value; a text memo's bytes are in memo_text.
+      .add((p) => `(memo_value = ${p} OR memo_text = convert_to(${p}, 'UTF8'))`, q.memo)
     addPgAmountFilters(w, q)
-    const sql = `SELECT * FROM ${this.s}.movements${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`
+    const orderBy = order === 'newest' ? 'ledger DESC, seq DESC' : `seq${desc ? ' DESC' : ''}`
+    const sql = `SELECT * FROM ${this.s}.movements${w} ORDER BY ${orderBy}${w.limit(q.limit)}`
     return (await this.run<MovementRow>(sql, w.params)).map(toMovement)
   }
 

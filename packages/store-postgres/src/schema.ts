@@ -1045,6 +1045,11 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
       ADD COLUMN IF NOT EXISTS rate_per_minute integer CONSTRAINT api_keys_rate_positive CHECK (rate_per_minute IS NULL OR rate_per_minute > 0),
       ADD COLUMN IF NOT EXISTS replaced_by text;
   `,
+  // Find a payment by its memo, of any type (issue #258).
+  (s) => `
+    CREATE INDEX IF NOT EXISTS movements_memo_value ON ${s}.movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS movements_memo_text ON ${s}.movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  `,
 ]
 
 export const SCHEMA_LISTS = {

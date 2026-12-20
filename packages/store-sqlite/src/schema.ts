@@ -1081,6 +1081,11 @@ PRIMARY KEY (tenant_id, destination)
     ALTER TABLE api_keys ADD COLUMN rate_per_minute INTEGER CHECK (rate_per_minute IS NULL OR rate_per_minute > 0);
     ALTER TABLE api_keys ADD COLUMN replaced_by TEXT;
   `,
+  // Find a payment by its memo, of any type (issue #258).
+  `
+    CREATE INDEX IF NOT EXISTS movements_memo_value ON movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS movements_memo_text ON movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  `,
 ]
 
 export const SCHEMA_LISTS = {

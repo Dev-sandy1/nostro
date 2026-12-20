@@ -50,6 +50,7 @@ import type {
   ValuationQuery,
 } from '../model/index.js'
 import type { Money } from '../money/index.js'
+import { ValidationError } from '../model/validate.js'
 import type { AssetId } from '../money/index.js'
 import type { EventQuery, OutboxEvent, PruneEventsResult } from './events.js'
 import type { SchemaCheckResult } from './schema-manifest.js'
@@ -89,10 +90,35 @@ export interface MovementQuery {
   readonly occurredFrom?: Date
   /** Occurred strictly before this instant. */
   readonly occurredBefore?: Date
+  /**
+   * Exact match on the stored memo value, of any memo type: a text memo's
+   * text, an id memo's decimal digits, or a hash or return memo's hex.
+   */
+  readonly memo?: string
   /** Return movements with `seq` greater than this (or less than this when `order` is `'desc'`). */
   readonly afterSeq?: number
-  readonly order?: 'asc' | 'desc'
+  /**
+   * `asc` (or its synonym `seq`) and `desc` order by `seq`. `newest` orders by
+   * ledger descending, then `seq` descending: the most recent payment first,
+   * even when movements were recorded out of ledger order. `newest` cannot be
+   * combined with `afterSeq`, which pages in `seq` order.
+   */
+  readonly order?: 'asc' | 'desc' | 'seq' | 'newest'
   readonly limit?: number
+}
+
+/**
+ * How a movement list is ordered, from its query. Every store calls this, so
+ * all of them refuse `newest` with `afterSeq` the same way.
+ */
+export function movementOrder(q: Pick<MovementQuery, 'order' | 'afterSeq'>): 'asc' | 'desc' | 'newest' {
+  if (q.order === 'newest') {
+    if (q.afterSeq !== undefined) {
+      throw new ValidationError('order', "'newest' cannot be combined with afterSeq; page in seq order instead.")
+    }
+    return 'newest'
+  }
+  return q.order === 'desc' ? 'desc' : 'asc'
 }
 
 export interface AccountOpeningQuery {

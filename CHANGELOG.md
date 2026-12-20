@@ -23,6 +23,13 @@ before 1.0, a minor version may change the API.
   bucket checked after authentication; over the limit is `429 too_many_requests` with `Retry-After`.
   `nostro serve --api-rate <n>` sets the default (600; 0 turns it off). Store contract: `ApiKeyRow`
   gains `expiresAt`, `ratePerMinute` and `replacedBy`, and `StoreTx` gains `replaceApiKey()`.
+- **Find a payment from the CLI (#258).** `nostro movements` lists the newest ledger first (the stores
+  used to return the oldest) and takes `--tx`, `--payer`, `--kind`, `--from`, `--to`, `--from-ledger`,
+  `--to-ledger`, `--memo`, `--after <seq>` (pages in seq order) and `--jsonl`; its table gains the
+  transaction and the `M...` address. `nostro show <hash>` finds every movement of a transaction.
+  `MovementQuery` gains `order: 'seq' | 'newest'` (newest is ledger then seq, descending, and cannot be
+  combined with `afterSeq`) and `memo`, an exact match on the stored memo value of any type, with an
+  index on tenant and memo in each SQL store. `GET /v1/movements` takes `?memo=`, as do both clients.
 - **Stellar RPC source for SEP-41 token movements.** `RpcTokenEventsSource` reads `getEvents` from
   a Stellar RPC endpoint, decodes base64 XDR without a new runtime dependency, and normalises
   `transfer`, `mint`, `burn` and `clawback` events into the same `Movement` records as Horizon. It is

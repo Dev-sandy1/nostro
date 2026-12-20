@@ -101,7 +101,17 @@ const exceptionFilters = {
 
 /** Querystring schemas, by route. */
 export const query = {
-  movements: orderedListQuery(movementFilters),
+  movements: orderedListQuery({
+    ...movementFilters,
+    memo: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 64,
+      pattern: '^[^\\u0000]+$',
+      description:
+        'Exact match on the stored memo value, of any memo type: the text of a text memo, the decimal digits of an id memo, or the 64 hex characters of a hash or return memo.',
+    },
+  }),
   movementsCsv: {
     type: 'object',
     additionalProperties: false,

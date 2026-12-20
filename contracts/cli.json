@@ -983,6 +983,9 @@
         "account": {
           "type": "string"
         },
+        "after": {
+          "type": "string"
+        },
         "amount": {
           "type": "string"
         },
@@ -1007,6 +1010,12 @@
         "disposition": {
           "type": "string"
         },
+        "from": {
+          "type": "string"
+        },
+        "from-ledger": {
+          "type": "string"
+        },
         "help": {
           "short": "h",
           "type": "boolean"
@@ -1014,10 +1023,19 @@
         "json": {
           "type": "boolean"
         },
+        "jsonl": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
         "limit": {
           "type": "string"
         },
         "max-amount": {
+          "type": "string"
+        },
+        "memo": {
           "type": "string"
         },
         "min-amount": {
@@ -1026,16 +1044,28 @@
         "order": {
           "type": "string"
         },
+        "payer": {
+          "type": "string"
+        },
         "profile": {
           "type": "string"
         },
         "tenant": {
           "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "to-ledger": {
+          "type": "string"
+        },
+        "tx": {
+          "type": "string"
         }
       },
-      "summary": "List payments and other movements, newest ledger first",
+      "summary": "Find payments and other movements: newest ledger first, by hash, payer, memo or date",
       "supportsJson": true,
-      "supportsJsonl": false,
+      "supportsJsonl": true,
       "usage": "[options]"
     },
     {
@@ -1747,7 +1777,7 @@
       "summary": "Trace one payment: its movement, allocations, exceptions and journal, or an expectation's payments",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<id-or-reference> [options]"
+      "usage": "<id, transaction hash or reference> [options]"
     },
     {
       "name": "sync",

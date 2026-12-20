@@ -117,6 +117,12 @@ describe('createClient', () => {
     expect(firstPage.data.length).toBe(10)
     expect(firstPage.next).not.toBeNull()
     const movementId = firstPage.data[0]!.id
+    const withMemo = firstPage.data.find((m) => m.memo !== null)
+    if (withMemo !== undefined) {
+      const found = await client.listMovements({ memo: withMemo.memo!.value }).page()
+      expect(found.data.map((m) => m.id)).toContain(withMemo.id)
+      expect(found.data.every((m) => m.memo?.value === withMemo.memo!.value)).toBe(true)
+    }
     expect((await client.getMovement(movementId)).movement.id).toBe(movementId)
     expect((await client.explainMovement(movementId)).movementId).toBe(movementId)
     expect((await client.replayDecisions({ limit: 2 })).replayed).toBeGreaterThanOrEqual(0)
