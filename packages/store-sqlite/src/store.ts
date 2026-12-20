@@ -93,6 +93,7 @@ import type {
   NewMovementValuation,
   SourceRecord,
   MovementSourceRecord,
+  NetworkPin,
   OpeningBalance,
   ValuationQuery,
   RemoveTenantInput,
@@ -927,6 +928,11 @@ w.add('tenant_id = ?', query.tenantId)
     return row === undefined ? null : (row.value as string)
   }
 
+  async getNetwork(label: string): Promise<NetworkPin | null> {
+    const row = this.one('SELECT label, passphrase, pinned_at FROM networks WHERE label = ?', [label])
+    return row === undefined ? null : { label: String(row.label), passphrase: String(row.passphrase), pinnedAt: new Date(Number(row.pinned_at)) }
+  }
+
   async findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null> {
     const row = this.one('SELECT * FROM api_keys WHERE digest = ?', [digest])
     return row === undefined ? null : toApiKey(row)
@@ -1467,6 +1473,10 @@ class SqliteTx extends SqliteReader implements StoreTx {
       ],
     )
     return record
+  }
+
+  async pinNetwork(pin: { readonly label: string; readonly passphrase: string }): Promise<void> {
+    this.exec('INSERT INTO networks (label, passphrase, pinned_at) VALUES (?, ?, ?) ON CONFLICT (label) DO NOTHING', [pin.label, pin.passphrase, Date.now()])
   }
 
   async insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void> {

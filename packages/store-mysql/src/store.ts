@@ -79,6 +79,7 @@ import type {
   NewMovementValuation,
   SourceRecord,
   MovementSourceRecord,
+  NetworkPin,
   ValuationQuery,
   RemoveTenantInput,
   TenantAdminStore,
@@ -691,6 +692,14 @@ class MysqlReader implements StoreReader {
       [k.tenantId, k.network, k.source, k.account],
     )
     return row?.value ?? null
+  }
+
+  async getNetwork(label: string): Promise<NetworkPin | null> {
+    const [row] = await this.run<{ label: string; passphrase: string; pinned_at: Date }>(
+      `SELECT label, passphrase, pinned_at FROM ${this.s}.networks WHERE label = ?`,
+      [label],
+    )
+    return row === undefined ? null : { label: row.label, passphrase: row.passphrase, pinnedAt: new Date(row.pinned_at) }
   }
 
   async findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null> {
@@ -1434,6 +1443,10 @@ class MysqlTx extends MysqlReader implements StoreTx {
       ],
     )
     return record
+  }
+
+  async pinNetwork(pin: { readonly label: string; readonly passphrase: string }): Promise<void> {
+    await this.exec(`INSERT IGNORE INTO ${this.s}.networks (label, passphrase, pinned_at) VALUES (?, ?, ?)`, [pin.label, pin.passphrase, new Date()])
   }
 
   async insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void> {

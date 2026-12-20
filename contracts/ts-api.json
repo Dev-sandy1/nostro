@@ -951,7 +951,7 @@
                 "name": "AccountOpeningQuery"
               },
               {
-                "declaration": "export interface AccountSyncReport { readonly account: string; readonly batches: number; readonly inserted: number; readonly duplicates: number; /** Re-deliveries that disagreed with recorded facts; each opened a SOURCE_GAP_DETECTED exception. */ readonly conflicts: number; /** Retention gaps found; each opened a SOURCE_GAP_DETECTED exception. */ readonly gaps: number; /** The cursor after this sync. */ readonly cursor: string | null; readonly caughtUp: boolean; /** Another writer advanced the cursor mid-batch; this batch was discarded. */ readonly contended: boolean; readonly error: Error | null; }",
+                "declaration": "export interface AccountSyncReport { readonly account: string; readonly batches: number; readonly inserted: number; readonly duplicates: number; /** Re-deliveries that disagreed with recorded facts; each opened a SOURCE_GAP_DETECTED exception. */ readonly conflicts: number; /** Retention gaps found; each opened a SOURCE_GAP_DETECTED exception. */ readonly gaps: number; /** The cursor after this sync. */ readonly cursor: string | null; readonly caughtUp: boolean; /** Another writer advanced the cursor mid-batch; this batch was discarded. */ readonly contended: boolean; readonly error: Error | null; /** * Set when the stream stopped before a recent operation the source could * not find yet (#168). The next round reads it again; this is not an error. */ readonly waiting?: { readonly operationId: string; readonly ledger: number; }; }",
                 "kind": [
                   "interface"
                 ],
@@ -1462,6 +1462,13 @@
                 ],
                 "name": "checkMovement",
                 "type": "({ movement, allocations, exceptions, entries, refunds, transfers, poolOperation }: MovementRecords) => Finding[]"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
+                "name": "checkNetwork",
+                "type": "(store: Store, source: MovementSource) => Promise<void>"
               },
               {
                 "kind": [
@@ -2061,6 +2068,13 @@
                 "name": "DumpTenantOptions"
               },
               {
+                "declaration": "export type EffectHandling = 'value' | 'no_value';",
+                "kind": [
+                  "type"
+                ],
+                "name": "EffectHandling"
+              },
+              {
                 "kind": [
                   "variable",
                   "variable"
@@ -2590,7 +2604,7 @@
                 "type": "typeof HorizonEffectsSource"
               },
               {
-                "declaration": "export interface HorizonEffectsSourceOptions extends HorizonSourceOptions { /** * Operations to fetch one by one per pull, for effects the account's own * operations feed does not list (a maker whose offer was crossed is not a * participant in the taker's operation). When the budget runs out the * batch ends early and the next pull carries on. Default 50, minimum 1. */ readonly lookupBudget?: number; /** Most effect pages to read to finish one oversized operation. Default 50. */ readonly maxPagesPerOperation?: number; }",
+                "declaration": "export interface HorizonEffectsSourceOptions extends HorizonSourceOptions { /** * Operations to fetch one by one per pull, for effects the account's own * operations feed does not list (a maker whose offer was crossed is not a * participant in the taker's operation). When the budget runs out the * batch ends early and the next pull carries on. Default 50, minimum 1. */ readonly lookupBudget?: number; /** Most effect pages to read to finish one oversized operation. Default 50. */ readonly maxPagesPerOperation?: number; /** * How long an operation Horizon answers 404 for may be \"not there yet\" * rather than gone, measured from its effect's `created_at` (#168). A * younger one ends the batch before it and the next round reads it again; * an older one is recorded with `enrichment: 'missing'`. `0` records it * as missing at once. Default 5 minutes. */ readonly enrichmentGraceMs?: number; /** The clock for the grace period. Default `() => new Date()`. */ readonly now?: () => Date; }",
                 "kind": [
                   "interface"
                 ],
@@ -2646,7 +2660,7 @@
                 "name": "HorizonRateLimit"
               },
               {
-                "declaration": "export interface HorizonRoot { readonly history_elder_ledger: number; readonly history_latest_ledger: number; }",
+                "declaration": "export interface HorizonRoot { readonly history_elder_ledger: number; readonly history_latest_ledger: number; /** The chain's passphrase. Fakes and some proxies leave it out. */ readonly network_passphrase?: string; }",
                 "kind": [
                   "interface"
                 ],
@@ -2849,6 +2863,27 @@
                 ],
                 "name": "isIso4217",
                 "type": "(code: string) => boolean"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
+                "name": "isKnownEffect",
+                "type": "(type: string) => KnownEffect | undefined"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
+                "name": "isKnownMemoType",
+                "type": "(type: string) => boolean"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
+                "name": "isKnownOperation",
+                "type": "(type: string) => KnownOperation | undefined"
               },
               {
                 "kind": [
@@ -3185,6 +3220,52 @@
                 ],
                 "name": "kindFromPrefix",
                 "type": "(code: string) => AccountKind | null"
+              },
+              {
+                "kind": [
+                  "variable",
+                  "variable"
+                ],
+                "name": "KNOWN_EFFECTS",
+                "type": "readonly KnownEffect[]"
+              },
+              {
+                "kind": [
+                  "variable",
+                  "variable"
+                ],
+                "name": "KNOWN_MEMO_TYPES",
+                "type": "readonly string[]"
+              },
+              {
+                "kind": [
+                  "variable",
+                  "variable"
+                ],
+                "name": "KNOWN_OPERATIONS",
+                "type": "readonly KnownOperation[]"
+              },
+              {
+                "kind": [
+                  "variable",
+                  "variable"
+                ],
+                "name": "KNOWN_TYPES_HORIZON_VERSION",
+                "type": "\"23\""
+              },
+              {
+                "declaration": "export interface KnownEffect { readonly type: string; readonly handling: EffectHandling; /** Why a `no_value` effect gives no movement, or how a `value` effect is read. */ readonly reason: string; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "KnownEffect"
+              },
+              {
+                "declaration": "export interface KnownOperation { readonly type: string; /** Where the counterparty of a credit or debit comes from, or `no_sender`. */ readonly sender: 'operation' | 'asset_balance_changes' | 'no_sender'; readonly reason: string; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "KnownOperation"
               },
               {
                 "kind": [
@@ -3620,7 +3701,7 @@
                 "name": "MovementResolution"
               },
               {
-                "declaration": "export interface MovementSource { /** Stored on each movement and in the cursor key, e.g. `horizon`. */ readonly name: string; /** e.g. `testnet` or `public`. */ readonly network: string; /** History retained by the source, when it can report an upstream window. */ historyWindow?(): Promise<{ readonly elderLedger: number; readonly latestLedger: number; }>; pull(request: PullRequest): Promise<PullResult>; }",
+                "declaration": "export interface MovementSource { /** Stored on each movement and in the cursor key, e.g. `horizon`. */ readonly name: string; /** e.g. `testnet` or `public`. */ readonly network: string; /** History retained by the source, when it can report an upstream window. */ historyWindow?(): Promise<{ readonly elderLedger: number; readonly latestLedger: number; }>; /** The chain the source reads, for pinning the network label (#167). Null when it cannot tell. */ networkIdentity?(): Promise<NetworkIdentity | null>; pull(request: PullRequest): Promise<PullResult>; }",
                 "kind": [
                   "interface"
                 ],
@@ -3662,6 +3743,35 @@
                 ],
                 "name": "NATIVE",
                 "type": "AssetId"
+              },
+              {
+                "kind": [
+                  "variable",
+                  "variable"
+                ],
+                "name": "NETWORK_PASSPHRASES",
+                "type": "Readonly<Record<string, string>>"
+              },
+              {
+                "kind": [
+                  "class"
+                ],
+                "name": "NetworkChangedError",
+                "type": "typeof NetworkChangedError"
+              },
+              {
+                "declaration": "export interface NetworkIdentity { readonly passphrase: string; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "NetworkIdentity"
+              },
+              {
+                "declaration": "export interface NetworkPin { readonly label: string; readonly passphrase: string; readonly pinnedAt: Date; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "NetworkPin"
               },
               {
                 "declaration": "export interface NewAccountEntity { readonly tenantId: string; readonly network: string; readonly account: string; readonly entityId: string; }",
@@ -4205,7 +4315,7 @@
                 "name": "PullRequest"
               },
               {
-                "declaration": "export interface PullResult { readonly movements: readonly NewMovement[]; /** * Where the next pull should resume. Equal to the request's cursor when * nothing new was read. A source may return a cursor with no movements, for * example after skipping records that carry no value movement. */ readonly cursor: string | null; /** True when the feed had nothing beyond this batch at the time of the pull. */ readonly caughtUp: boolean; /** * History Horizon no longer keeps, when detected. Ingest carries on with * the movements that were returned; the caller opens a * SOURCE_GAP_DETECTED exception for a person to resolve. */ readonly gap?: SourceGap; /** Raw upstream inputs with the movement external ids they produced. */ readonly movementSourceRecords?: readonly PulledSourceRecord[]; }",
+                "declaration": "export interface PullResult { readonly movements: readonly NewMovement[]; /** * Where the next pull should resume. Equal to the request's cursor when * nothing new was read. A source may return a cursor with no movements, for * example after skipping records that carry no value movement. */ readonly cursor: string | null; /** True when the feed had nothing beyond this batch at the time of the pull. */ readonly caughtUp: boolean; /** * History Horizon no longer keeps, when detected. Ingest carries on with * the movements that were returned; the caller opens a * SOURCE_GAP_DETECTED exception for a person to resolve. */ readonly gap?: SourceGap; /** * The ledger up to which every record of this account has been read, when * the pull proves it (#166): a full page proves it up to the ledger before * its last record. Absent when the pull cannot tell. */ readonly completeThrough?: number; /** * A recent operation Horizon could not find yet (#168). The batch ended * before it, and `sync()` ends this stream for the call; the next round * reads it again instead of recording the movement without its memo. */ readonly waiting?: { readonly operationId: string; readonly ledger: number; }; /** * Effect and operation types the source does not know (#169). `sync()` * opens one SOURCE_GAP_DETECTED exception per account and type. */ readonly unknownTypes?: readonly UnknownSourceType[]; /** Raw upstream inputs with the movement external ids they produced. */ readonly movementSourceRecords?: readonly PulledSourceRecord[]; }",
                 "kind": [
                   "interface"
                 ],
@@ -4960,14 +5070,14 @@
                 "type": "typeof StoreError"
               },
               {
-                "declaration": "export interface StoreReader extends JournalReader { listMovementSourceRecords(tenantId: string, movementId: string): Promise<SourceRecord[]>; /** Read the private rematch position and latest invoice event in one round trip. */ rematchWindow(key: CursorKey): Promise<{ position: number | null; latest: number; pruned: number; }>; getEntity(tenantId: string, id: string): Promise<Entity | null>; listEntities(query: EntityQuery): Promise<Entity[]>; getAccountEntity(tenantId: string, network: string, account: string): Promise<AccountEntity | null>; listAccountEntities(query: AccountEntityQuery): Promise<AccountEntity[]>; getInternalTransferLink(tenantId: string, id: string): Promise<InternalTransferLink | null>; listInternalTransferLinks(query: InternalTransferQuery): Promise<InternalTransferLink[]>; getAccountOpening(tenantId: string, network: string, account: string): Promise<AccountOpening | null>; listAccountOpenings(query: AccountOpeningQuery): Promise<AccountOpening[]>; /** The key with this digest, revoked or not, or null. Used by the server's authentication. */ findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null>; /** Every key, or only one tenant's, oldest first. Never returns a plain key. */ listApiKeys(tenantId?: string): Promise<ApiKeyRow[]>; listWatchedAccounts(tenantId: string): Promise<WatchedAccountRow[]>; listSyncState(tenantId: string): Promise<SyncStateRow[]>; listRefundLinks(query: RefundQuery): Promise<RefundLink[]>; accrualGetMode(tenantId: string): Promise<boolean>; getMovement(tenantId: string, id: string): Promise<Movement | null>; listMovements(query: MovementQuery): Promise<Movement[]>; getExpectation(tenantId: string, id: string): Promise<Expectation | null>; getExpectationByReference(tenantId: string, reference: string): Promise<Expectation | null>; /** * Find expectations indexed under a normalised reference key: the key is * compared with both the normalised `reference` and the normalised requested * text memo. Several expectations can share a key, so this returns a list. * Settled and cancelled expectations are included; the caller decides what * a match means. An empty key matches nothing. */ getExpectationsByNormalizedReference(tenantId: string, key: string): Promise<Expectation[]>; listExpectations(query: ExpectationQuery): Promise<Expectation[]>; getSchedule(tenantId: string, id: string): Promise<Schedule | null>; listSchedules(query: ScheduleQuery): Promise<Schedule[]>; listAllocations(query: AllocationQuery): Promise<Allocation[]>; /** Sum allocated raw amounts per expectation id, computed by the store. */ sumAllocations(query: SumAllocationsQuery): Promise<Map<string, bigint>>; /** The recorded decision for a movement, including exceptions and ignores. */ getDecision(tenantId: string, movementId: string): Promise<DecisionRecord | null>; /** Decisions in decision order, bounded by an optional time range and limit. */ listDecisions(query: DecisionQuery): Promise<DecisionRecord[]>; getException(tenantId: string, id: string): Promise<ExceptionRecord | null>; listExceptions(query: ExceptionQuery): Promise<ExceptionRecord[]>; getJournalPeriod(tenantId: string): Promise<JournalPeriod | null>; /** Every close and reopen this tenant has recorded, oldest first, from the append-only history. */ listJournalPeriodHistory(tenantId: string): Promise<JournalPeriodAction[]>; getCursor(key: CursorKey): Promise<string | null>; /** The event log, in `seq` order. Events are written by the store itself; see `events.ts`. */ listEvents(query: EventQuery): Promise<OutboxEvent[]>; getValuation(tenantId: string, movementId: string): Promise<MovementValuation | null>; listValuations(query: ValuationQuery): Promise<MovementValuation[]>; /** Highest event sequence intentionally removed for this tenant, or zero. */ getEventsPrunedThrough(tenantId: string): Promise<number>; /** Highest event sequence written for this tenant, or zero. */ getLatestEventSeq(tenantId: string): Promise<number>; /** Delivery attempts, newest first. A separate, prunable table; the event log is untouched. */ listDeliveryAttempts(query: DeliveryAttemptQuery): Promise<DeliveryAttempt[]>; /** Every consumer with an outbox cursor, attempt or rewind in this tenant. */ listDeliveryConsumers(tenantId: string): Promise<string[]>; /** Rewind audit records, newest first. */ listRewinds(query: RewindQuery): Promise<Rewind[]>; /** API write audit entries, joining started and finished rows per request. */ listApiWrites(query: ApiWriteQuery): Promise<ApiWriteAuditEntry[]>; }",
+                "declaration": "export interface StoreReader extends JournalReader { listMovementSourceRecords(tenantId: string, movementId: string): Promise<SourceRecord[]>; /** Read the private rematch position and latest invoice event in one round trip. */ rematchWindow(key: CursorKey): Promise<{ position: number | null; latest: number; pruned: number; }>; getEntity(tenantId: string, id: string): Promise<Entity | null>; listEntities(query: EntityQuery): Promise<Entity[]>; getAccountEntity(tenantId: string, network: string, account: string): Promise<AccountEntity | null>; listAccountEntities(query: AccountEntityQuery): Promise<AccountEntity[]>; getInternalTransferLink(tenantId: string, id: string): Promise<InternalTransferLink | null>; listInternalTransferLinks(query: InternalTransferQuery): Promise<InternalTransferLink[]>; getAccountOpening(tenantId: string, network: string, account: string): Promise<AccountOpening | null>; listAccountOpenings(query: AccountOpeningQuery): Promise<AccountOpening[]>; /** The key with this digest, revoked or not, or null. Used by the server's authentication. */ findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null>; /** Every key, or only one tenant's, oldest first. Never returns a plain key. */ listApiKeys(tenantId?: string): Promise<ApiKeyRow[]>; listWatchedAccounts(tenantId: string): Promise<WatchedAccountRow[]>; listSyncState(tenantId: string): Promise<SyncStateRow[]>; listRefundLinks(query: RefundQuery): Promise<RefundLink[]>; accrualGetMode(tenantId: string): Promise<boolean>; getMovement(tenantId: string, id: string): Promise<Movement | null>; listMovements(query: MovementQuery): Promise<Movement[]>; getExpectation(tenantId: string, id: string): Promise<Expectation | null>; getExpectationByReference(tenantId: string, reference: string): Promise<Expectation | null>; /** * Find expectations indexed under a normalised reference key: the key is * compared with both the normalised `reference` and the normalised requested * text memo. Several expectations can share a key, so this returns a list. * Settled and cancelled expectations are included; the caller decides what * a match means. An empty key matches nothing. */ getExpectationsByNormalizedReference(tenantId: string, key: string): Promise<Expectation[]>; listExpectations(query: ExpectationQuery): Promise<Expectation[]>; getSchedule(tenantId: string, id: string): Promise<Schedule | null>; listSchedules(query: ScheduleQuery): Promise<Schedule[]>; listAllocations(query: AllocationQuery): Promise<Allocation[]>; /** Sum allocated raw amounts per expectation id, computed by the store. */ sumAllocations(query: SumAllocationsQuery): Promise<Map<string, bigint>>; /** The recorded decision for a movement, including exceptions and ignores. */ getDecision(tenantId: string, movementId: string): Promise<DecisionRecord | null>; /** Decisions in decision order, bounded by an optional time range and limit. */ listDecisions(query: DecisionQuery): Promise<DecisionRecord[]>; getException(tenantId: string, id: string): Promise<ExceptionRecord | null>; listExceptions(query: ExceptionQuery): Promise<ExceptionRecord[]>; getJournalPeriod(tenantId: string): Promise<JournalPeriod | null>; /** Every close and reopen this tenant has recorded, oldest first, from the append-only history. */ listJournalPeriodHistory(tenantId: string): Promise<JournalPeriodAction[]>; getCursor(key: CursorKey): Promise<string | null>; /** The event log, in `seq` order. Events are written by the store itself; see `events.ts`. */ listEvents(query: EventQuery): Promise<OutboxEvent[]>; getValuation(tenantId: string, movementId: string): Promise<MovementValuation | null>; listValuations(query: ValuationQuery): Promise<MovementValuation[]>; /** Highest event sequence intentionally removed for this tenant, or zero. */ getEventsPrunedThrough(tenantId: string): Promise<number>; /** Highest event sequence written for this tenant, or zero. */ getLatestEventSeq(tenantId: string): Promise<number>; /** Delivery attempts, newest first. A separate, prunable table; the event log is untouched. */ listDeliveryAttempts(query: DeliveryAttemptQuery): Promise<DeliveryAttempt[]>; /** Every consumer with an outbox cursor, attempt or rewind in this tenant. */ listDeliveryConsumers(tenantId: string): Promise<string[]>; /** Rewind audit records, newest first. */ listRewinds(query: RewindQuery): Promise<Rewind[]>; /** The chain a network label is pinned to, shared by all tenants (#167), or null before its first sync. */ getNetwork(label: string): Promise<NetworkPin | null>; /** API write audit entries, joining started and finished rows per request. */ listApiWrites(query: ApiWriteQuery): Promise<ApiWriteAuditEntry[]>; }",
                 "kind": [
                   "interface"
                 ],
                 "name": "StoreReader"
               },
               {
-                "declaration": "export interface StoreTx extends StoreReader, JournalTx { insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void>; /** Lock the invoice before checking its state for a write. */ getExpectation(tenantId: string, id: string, lock?: boolean): Promise<Expectation | null>; /** Lock the movement and invoice, mark the live allocation reversed and recompute invoice status. */ reverseAllocation(tenantId: string, allocationId: string, reason: string): Promise<Allocation>; insertEntity(entity: NewEntity): Promise<Entity>; assignAccountEntity(assignment: NewAccountEntity): Promise<AccountEntity>; linkInternalTransfer(link: NewInternalTransferLink): Promise<InternalTransferLink>; insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening>; linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink>; postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void>; /** Lock the tenant's close state until this transaction ends, then return it. */ lockJournalPeriod(tenantId: string): Promise<JournalPeriod | null>; /** * Append a close action. The implementation acquires the tenant period lock. * Refuses `journal_period_backwards` when a close is already active at or * past `through`: reopen, which asks for a reason, is the way back. * `acceptedOpen` records why blockers were accepted, with their counts in * `blockerCounts`. */ closeJournalPeriod(tenantId: string, through: Date, note: string | null, acceptedOpen?: string | null, blockerCounts?: Readonly<Record<string, number>>): Promise<void>; /** Append a reopen action. The implementation acquires the tenant period lock. */ reopenJournalPeriod(tenantId: string, reason: string): Promise<void>; /** * Record movements, deduplicated on `(tenantId, network, source, externalId)`. * Never overwrites: a re-delivery is reported as a duplicate or a conflict. */ insertMovements(batch: readonly NewMovement[]): Promise<InsertMovementsResult>; /** * Move a movement to a new disposition, writing a `movement.decided` event * if it changed. The store refuses a disposition the * movement's allocations and exceptions do not support: * - `allocated` needs allocations summing to the full amount * - `partial` needs some allocation and an open exception on the movement * - `exception` needs at least one exception on the movement * - `ignored` needs a reason */ setDisposition(tenantId: string, movementId: string, disposition: Disposition, reason?: string): Promise<Movement>; setCursor(key: CursorKey, value: string): Promise<void>; /** Fails with `api_key_digest_unique` if the digest is already stored. */ insertApiKey(key: NewApiKeyRow): Promise<ApiKeyRow>; /** * Revoke a key. Revoking one already revoked keeps its first time. Fails * with `NotFoundError` for an unknown id. */ revokeApiKey(id: string, at: Date): Promise<ApiKeyRow>; /** Record that each key was used at its time, keeping the latest per key. Unknown ids are ignored. */ recordApiKeyUse(uses: readonly { readonly id: string; readonly at: Date; }[]): Promise<void>; /** Append one API write audit row (`started` or `finished`). */ insertApiWrite(row: NewApiWriteRow): Promise<ApiWriteRow>; /** Add a watched account. Idempotent: an account already watched keeps its original row. */ addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow>; /** Stop watching an account. Returns false if it was not watched. Its movements and cursor stay. */ removeWatchedAccount(tenantId: string, account: string): Promise<boolean>; /** Insert or replace the sync state for one (tenant, network, source, account). */ recordSyncState(state: SyncStateRow): Promise<void>; /** Append one delivery attempt, then enforce the per-consumer retention bound. */ recordDeliveryAttempt(attempt: NewDeliveryAttempt): Promise<DeliveryAttempt>; /** * Compare-and-set the consumer's position, recording the rewind in the same * transaction. Returns null when the observed position differs from * `expectedSeq`; the caller must retry with the current position. */ rewindConsumer(input: RewindInput): Promise<Rewind | null>; /** Prune an eligible old prefix and record its high-water mark atomically. */ pruneEventsBefore(tenantId: string, olderThan: Date): Promise<PruneEventsResult>; /** Fails with `expectation_reference_unique` if the reference is taken in this tenant. */ insertExpectation(expectation: NewExpectation): Promise<Expectation>; /** Insert multiple expectations atomically. One invalid item fails the whole batch and names its index. */ insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]>; insertSchedule(schedule: NewSchedule): Promise<Schedule>; advanceSchedule(tenantId: string, id: string, through: Date): Promise<boolean>; endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule>; /** * Fails with `expectation_has_allocations` once anything has been allocated * to it. Writes an `expectation.cancelled` event. */ cancelExpectation(tenantId: string, id: string, reason: string): Promise<Expectation>; amendExpectation(tenantId: string, id: string, changes: ExpectationChanges, reason: string): Promise<Expectation>; /** * Allocate part of a movement to an expectation, and update the * expectation's status. Refuses (see `ConstraintName`) a cross-asset, * cross-direction or cross-account allocation, a second allocation for the same pair, a * cancelled expectation, or anything that would over-allocate either side. * The over-allocation checks see every committed allocation, so two * concurrent transactions cannot both spend the same remaining amount. * Writes an `expectation.partially_paid` or `expectation.settled` event * when the status changes. */ allocate(allocation: NewAllocation): Promise<Allocation>; /** Record the engine decision behind this movement's disposition. One row per movement. */ recordDecision(decision: NewDecisionSnapshot): Promise<DecisionRecord>; /** Writes an `exception.opened` event. */ openException(exception: NewException): Promise<ExceptionRecord>; /** Writes an `exception.resolved` or `exception.dismissed` event. */ resolveException(tenantId: string, id: string, resolution: Resolution): Promise<ExceptionRecord>; insertValuations(batch: readonly NewMovementValuation[]): Promise<void>; }",
+                "declaration": "export interface StoreTx extends StoreReader, JournalTx { /** Pin a network label to a chain. Does nothing when the label is already pinned. */ pinNetwork(pin: { readonly label: string; readonly passphrase: string; }): Promise<void>; insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void>; /** Lock the invoice before checking its state for a write. */ getExpectation(tenantId: string, id: string, lock?: boolean): Promise<Expectation | null>; /** Lock the movement and invoice, mark the live allocation reversed and recompute invoice status. */ reverseAllocation(tenantId: string, allocationId: string, reason: string): Promise<Allocation>; insertEntity(entity: NewEntity): Promise<Entity>; assignAccountEntity(assignment: NewAccountEntity): Promise<AccountEntity>; linkInternalTransfer(link: NewInternalTransferLink): Promise<InternalTransferLink>; insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening>; linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink>; postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void>; /** Lock the tenant's close state until this transaction ends, then return it. */ lockJournalPeriod(tenantId: string): Promise<JournalPeriod | null>; /** * Append a close action. The implementation acquires the tenant period lock. * Refuses `journal_period_backwards` when a close is already active at or * past `through`: reopen, which asks for a reason, is the way back. * `acceptedOpen` records why blockers were accepted, with their counts in * `blockerCounts`. */ closeJournalPeriod(tenantId: string, through: Date, note: string | null, acceptedOpen?: string | null, blockerCounts?: Readonly<Record<string, number>>): Promise<void>; /** Append a reopen action. The implementation acquires the tenant period lock. */ reopenJournalPeriod(tenantId: string, reason: string): Promise<void>; /** * Record movements, deduplicated on `(tenantId, network, source, externalId)`. * Never overwrites: a re-delivery is reported as a duplicate or a conflict. */ insertMovements(batch: readonly NewMovement[]): Promise<InsertMovementsResult>; /** * Move a movement to a new disposition, writing a `movement.decided` event * if it changed. The store refuses a disposition the * movement's allocations and exceptions do not support: * - `allocated` needs allocations summing to the full amount * - `partial` needs some allocation and an open exception on the movement * - `exception` needs at least one exception on the movement * - `ignored` needs a reason */ setDisposition(tenantId: string, movementId: string, disposition: Disposition, reason?: string): Promise<Movement>; setCursor(key: CursorKey, value: string): Promise<void>; /** Fails with `api_key_digest_unique` if the digest is already stored. */ insertApiKey(key: NewApiKeyRow): Promise<ApiKeyRow>; /** * Revoke a key. Revoking one already revoked keeps its first time. Fails * with `NotFoundError` for an unknown id. */ revokeApiKey(id: string, at: Date): Promise<ApiKeyRow>; /** Record that each key was used at its time, keeping the latest per key. Unknown ids are ignored. */ recordApiKeyUse(uses: readonly { readonly id: string; readonly at: Date; }[]): Promise<void>; /** Append one API write audit row (`started` or `finished`). */ insertApiWrite(row: NewApiWriteRow): Promise<ApiWriteRow>; /** Add a watched account. Idempotent: an account already watched keeps its original row. */ addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow>; /** Stop watching an account. Returns false if it was not watched. Its movements and cursor stay. */ removeWatchedAccount(tenantId: string, account: string): Promise<boolean>; /** Insert or replace the sync state for one (tenant, network, source, account). */ recordSyncState(state: SyncStateRow): Promise<void>; /** Append one delivery attempt, then enforce the per-consumer retention bound. */ recordDeliveryAttempt(attempt: NewDeliveryAttempt): Promise<DeliveryAttempt>; /** * Compare-and-set the consumer's position, recording the rewind in the same * transaction. Returns null when the observed position differs from * `expectedSeq`; the caller must retry with the current position. */ rewindConsumer(input: RewindInput): Promise<Rewind | null>; /** Prune an eligible old prefix and record its high-water mark atomically. */ pruneEventsBefore(tenantId: string, olderThan: Date): Promise<PruneEventsResult>; /** Fails with `expectation_reference_unique` if the reference is taken in this tenant. */ insertExpectation(expectation: NewExpectation): Promise<Expectation>; /** Insert multiple expectations atomically. One invalid item fails the whole batch and names its index. */ insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]>; insertSchedule(schedule: NewSchedule): Promise<Schedule>; advanceSchedule(tenantId: string, id: string, through: Date): Promise<boolean>; endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule>; /** * Fails with `expectation_has_allocations` once anything has been allocated * to it. Writes an `expectation.cancelled` event. */ cancelExpectation(tenantId: string, id: string, reason: string): Promise<Expectation>; amendExpectation(tenantId: string, id: string, changes: ExpectationChanges, reason: string): Promise<Expectation>; /** * Allocate part of a movement to an expectation, and update the * expectation's status. Refuses (see `ConstraintName`) a cross-asset, * cross-direction or cross-account allocation, a second allocation for the same pair, a * cancelled expectation, or anything that would over-allocate either side. * The over-allocation checks see every committed allocation, so two * concurrent transactions cannot both spend the same remaining amount. * Writes an `expectation.partially_paid` or `expectation.settled` event * when the status changes. */ allocate(allocation: NewAllocation): Promise<Allocation>; /** Record the engine decision behind this movement's disposition. One row per movement. */ recordDecision(decision: NewDecisionSnapshot): Promise<DecisionRecord>; /** Writes an `exception.opened` event. */ openException(exception: NewException): Promise<ExceptionRecord>; /** Writes an `exception.resolved` or `exception.dismissed` event. */ resolveException(tenantId: string, id: string, resolution: Resolution): Promise<ExceptionRecord>; insertValuations(batch: readonly NewMovementValuation[]): Promise<void>; }",
                 "kind": [
                   "interface"
                 ],
@@ -5184,6 +5294,27 @@
                   "interface"
                 ],
                 "name": "UnexplainedAgingItem"
+              },
+              {
+                "declaration": "export interface UnknownHorizonType { readonly reason: 'unknown_effect' | 'unknown_operation'; readonly type: string; readonly effectId: string; readonly operationId: string; /** The raw record, kept as evidence. */ readonly record: HorizonEffect | HorizonOperation; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "UnknownHorizonType"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
+                "name": "unknownHorizonTypes",
+                "type": "(effects: readonly HorizonEffect[], operations: ReadonlyMap<string, HorizonOperation>, ctx: Pick<NormalizeContext, \"account\">) => UnknownHorizonType[]"
+              },
+              {
+                "declaration": "export interface UnknownSourceType { readonly reason: 'unknown_effect' | 'unknown_operation'; readonly type: string; readonly operationId: string | null; /** The raw record, kept as evidence. */ readonly record: import('../model/index.js').Json; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "UnknownSourceType"
               },
               {
                 "kind": [

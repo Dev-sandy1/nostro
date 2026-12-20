@@ -142,6 +142,22 @@ export function describeStoreConformance(
       })
     })
 
+    describe('network pins', () => {
+      it('pins a label once, shared by every tenant', async () => {
+        expect(await store.getNetwork('conformance-net')).toBeNull()
+        await store.transaction((tx) => tx.pinNetwork({ label: 'conformance-net', passphrase: 'First ; 2026' }))
+        await store.transaction((tx) => tx.pinNetwork({ label: 'conformance-net', passphrase: 'Second ; 2026' }))
+        const pin = await store.getNetwork('conformance-net')
+        expect(pin).toMatchObject({ label: 'conformance-net', passphrase: 'First ; 2026' })
+        expect(pin!.pinnedAt).toBeInstanceOf(Date)
+        await expect(store.transaction(async (tx) => {
+          await tx.pinNetwork({ label: 'rolled-back', passphrase: 'x' })
+          throw new Error('rollback')
+        })).rejects.toThrow('rollback')
+        expect(await store.getNetwork('rolled-back')).toBeNull()
+      })
+    })
+
     describe('movement source records', () => {
       it('stores, shares, versions and tenant-scopes evidence links', async () => {
         const a = await record()

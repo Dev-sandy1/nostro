@@ -106,6 +106,8 @@ export interface Resource<T> {
 export interface HorizonRoot {
   readonly history_elder_ledger: number
   readonly history_latest_ledger: number
+  /** The chain's passphrase. Fakes and some proxies leave it out. */
+  readonly network_passphrase?: string
 }
 
 export type QueryValue = string | number | boolean | undefined

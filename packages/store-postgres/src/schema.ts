@@ -1038,6 +1038,14 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     CREATE INDEX movement_source_records_tenant ON ${s}.movement_source_records(tenant_id,movement_id);
     ${rlsPolicySql(s, RLS_TENANT_SETTING, ['source_records', 'movement_source_records'])}
   `,
+  (s) => `
+    -- Each network label is pinned to one chain, shared by all tenants (#167).
+    CREATE TABLE ${s}.networks (
+      label      text PRIMARY KEY,
+      passphrase text NOT NULL,
+      pinned_at  timestamptz NOT NULL
+    );
+  `,
 ]
 
 export const SCHEMA_LISTS = {

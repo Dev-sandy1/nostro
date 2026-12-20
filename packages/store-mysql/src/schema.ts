@@ -788,6 +788,11 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
       CONSTRAINT movement_source_records_record_fk FOREIGN KEY (source_record_id) REFERENCES ${s}.source_records(id)
     )${ENGINE}`,
   ],
+  (s) => [
+    `CREATE TABLE ${s}.networks (
+      label ${T} NOT NULL PRIMARY KEY, passphrase TEXT NOT NULL, pinned_at ${TIME} NOT NULL
+    )${ENGINE}`,
+  ],
 ]
 
 export const SCHEMA_LISTS = {

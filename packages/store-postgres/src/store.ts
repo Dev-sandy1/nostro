@@ -93,6 +93,7 @@ import type {
   NewMovementValuation,
   SourceRecord,
   MovementSourceRecord,
+  NetworkPin,
   ValuationQuery,
   RemoveTenantInput,
   TenantAdminStore,
@@ -695,6 +696,14 @@ class PgReader implements StoreReader {
       [k.tenantId, k.network, k.source, k.account],
     )
     return row?.value ?? null
+  }
+
+  async getNetwork(label: string): Promise<NetworkPin | null> {
+    const [row] = await this.run<{ label: string; passphrase: string; pinned_at: Date }>(
+      `SELECT label, passphrase, pinned_at FROM ${this.s}.networks WHERE label = $1`,
+      [label],
+    )
+    return row === undefined ? null : { label: row.label, passphrase: row.passphrase, pinnedAt: new Date(row.pinned_at) }
   }
 
   async findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null> {
@@ -1448,6 +1457,10 @@ class PgTx extends PgReader implements StoreTx {
       ],
     )
     return record
+  }
+
+  async pinNetwork(pin: { readonly label: string; readonly passphrase: string }): Promise<void> {
+    await this.run(`INSERT INTO ${this.s}.networks (label, passphrase, pinned_at) VALUES ($1, $2, now()) ON CONFLICT (label) DO NOTHING`, [pin.label, pin.passphrase])
   }
 
   async insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void> {

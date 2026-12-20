@@ -1074,6 +1074,14 @@ PRIMARY KEY (tenant_id, destination)
     CREATE INDEX movement_source_records_record ON movement_source_records(source_record_id);
     CREATE INDEX movement_source_records_tenant ON movement_source_records(tenant_id, movement_id);
   `,
+  `
+    -- Each network label is pinned to one chain, shared by all tenants (#167).
+    CREATE TABLE networks (
+      label      TEXT PRIMARY KEY,
+      passphrase TEXT NOT NULL,
+      pinned_at  INTEGER NOT NULL
+    );
+  `,
 ]
 
 export const SCHEMA_LISTS = {

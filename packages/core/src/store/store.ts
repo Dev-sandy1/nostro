@@ -343,6 +343,13 @@ export interface SyncStateRow {
   readonly lastErrorAt: Date | null
 }
 
+/** The chain a network label is pinned to (#167). Shared by all tenants. */
+export interface NetworkPin {
+  readonly label: string
+  readonly passphrase: string
+  readonly pinnedAt: Date
+}
+
 /** Read access. Every lookup is scoped by tenant; ids from another tenant read as absent. */
 export interface StoreReader extends JournalReader {
   listMovementSourceRecords(tenantId: string, movementId: string): Promise<SourceRecord[]>
@@ -406,6 +413,8 @@ export interface StoreReader extends JournalReader {
   listDeliveryConsumers(tenantId: string): Promise<string[]>
   /** Rewind audit records, newest first. */
   listRewinds(query: RewindQuery): Promise<Rewind[]>
+  /** The chain a network label is pinned to, shared by all tenants (#167), or null before its first sync. */
+  getNetwork(label: string): Promise<NetworkPin | null>
   /** API write audit entries, joining started and finished rows per request. */
   listApiWrites(query: ApiWriteQuery): Promise<ApiWriteAuditEntry[]>
 }
@@ -422,6 +431,8 @@ export interface StoreReader extends JournalReader {
  * default isolation level.
  */
 export interface StoreTx extends StoreReader, JournalTx {
+  /** Pin a network label to a chain. Does nothing when the label is already pinned. */
+  pinNetwork(pin: { readonly label: string; readonly passphrase: string }): Promise<void>
   insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void>
   /** Lock the invoice before checking its state for a write. */
   getExpectation(tenantId: string, id: string, lock?: boolean): Promise<Expectation | null>
