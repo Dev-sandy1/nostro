@@ -20,6 +20,7 @@ import {
   SchemaVersionError,
   TENANT_DELETE_ORDER,
   doctor,
+  reingest,
   sync,
 } from '@nostro-labs/nostro'
 import { describeStoreConformance, describeStoreProperties, describeTenantAdminConformance } from '@nostro-labs/store-conformance'
@@ -49,6 +50,43 @@ describeStoreProperties(
   },
   { contractVersion: STORE_CONTRACT_VERSION, runs: 25, differential: true },
 )
+
+describe('reingest dry run', () => {
+  it('leaves every database table unchanged', async () => {
+    const store = await freshStore()
+    const movement = {
+      tenantId: 'dry-run', network: 'testnet', source: 'horizon', externalId: 'dry-run-horizon',
+      account: `G${'A'.repeat(55)}`, direction: 'credit' as const, kind: 'transfer' as const,
+      amount: Money.parse('1', NATIVE), ledger: 10, occurredAt: new Date('2026-10-01T00:00:00Z'),
+    }
+    const cursorKey = { tenantId: movement.tenantId, network: movement.network, source: movement.source, account: movement.account }
+    await store.transaction(async tx => {
+      await tx.insertMovements([{ ...movement, externalId: 'already-stored' }])
+      await tx.setCursor(cursorKey, 'cursor-stays')
+    })
+    const source: MovementSource = {
+      name: movement.source,
+      network: movement.network,
+      async historyWindow() { return { elderLedger: 1, latestLedger: 10 } },
+      async pull() { return { movements: [movement], cursor: 'page-end', caughtUp: true } },
+    }
+    const snapshot = () => {
+      const db = (store as unknown as { writer: Database.Database }).writer
+      const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).all() as { name: string }[]
+      return Object.fromEntries(tables.map(({ name }) => [name,
+        db.prepare(`SELECT * FROM "${name}"`).all().map(row => JSON.stringify(row)).sort(),
+      ]))
+    }
+    const before = snapshot()
+    try {
+      const report = await reingest({ store, source, tenantId: movement.tenantId, account: movement.account, from: 10, to: 10 })
+      expect(report.outcomes.map(o => o.outcome)).toEqual(['missing', 'extra'])
+      expect(snapshot()).toEqual(before)
+    } finally {
+      await store.close()
+    }
+  })
+})
 
 describe('sync with source-record retention off', () => {
   it('writes the same rows to every table as the pre-feature batch transaction', async () => {

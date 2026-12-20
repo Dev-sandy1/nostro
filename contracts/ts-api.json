@@ -2744,7 +2744,7 @@
                 "name": "IncomeStatementReport"
               },
               {
-                "declaration": "export interface InsertMovementsResult { /** Newly recorded movements, in ingest order. */ readonly inserted: readonly Movement[]; /** Re-deliveries identical to what is already recorded. Safe to ignore. */ readonly duplicates: readonly Movement[]; /** * Re-deliveries that disagree with the recorded facts. The recorded row is * left untouched; the caller decides whether this is a source correction * (bump `revision` via reingest) or a `SOURCE_GAP_DETECTED` exception. */ readonly conflicts: readonly MovementConflict[]; }",
+                "declaration": "export interface InsertMovementsResult { /** Newly recorded movements, in ingest order. */ readonly inserted: readonly Movement[]; /** Re-deliveries identical to what is already recorded. Safe to ignore. */ readonly duplicates: readonly Movement[]; /** * Re-deliveries that disagree with the recorded facts. The recorded row is * left untouched; the caller decides whether to record a * `SOURCE_GAP_DETECTED` exception. Reingest reports changed facts but does * not rewrite movements or their journal entries. */ readonly conflicts: readonly MovementConflict[]; }",
                 "kind": [
                   "interface"
                 ],
@@ -3620,7 +3620,7 @@
                 "name": "MovementResolution"
               },
               {
-                "declaration": "export interface MovementSource { /** Stored on each movement and in the cursor key, e.g. `horizon`. */ readonly name: string; /** e.g. `testnet` or `public`. */ readonly network: string; pull(request: PullRequest): Promise<PullResult>; }",
+                "declaration": "export interface MovementSource { /** Stored on each movement and in the cursor key, e.g. `horizon`. */ readonly name: string; /** e.g. `testnet` or `public`. */ readonly network: string; /** History retained by the source, when it can report an upstream window. */ historyWindow?(): Promise<{ readonly elderLedger: number; readonly latestLedger: number; }>; pull(request: PullRequest): Promise<PullResult>; }",
                 "kind": [
                   "interface"
                 ],
@@ -4346,6 +4346,48 @@
                   "interface"
                 ],
                 "name": "RefundQuery"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
+                "name": "reingest",
+                "type": "(options: ReingestOptions) => Promise<ReingestReport>"
+              },
+              {
+                "declaration": "export interface ReingestFieldDifference { readonly field: string; readonly recorded: Json; readonly horizon: Json; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "ReingestFieldDifference"
+              },
+              {
+                "declaration": "export interface ReingestNotChecked { readonly from: number; readonly to: number; readonly reason: 'before_horizon_window' | 'after_horizon_latest'; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "ReingestNotChecked"
+              },
+              {
+                "declaration": "export interface ReingestOptions { readonly store: Store; readonly source: MovementSource; readonly tenantId: string; readonly account: string; readonly from: number; readonly to: number; readonly apply?: boolean; readonly batchSize?: number; readonly signal?: AbortSignal; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "ReingestOptions"
+              },
+              {
+                "declaration": "export type ReingestOutcome = { readonly outcome: 'same'; readonly externalId: string; readonly ledger: number; readonly movementId: string; readonly source: string; } | { readonly outcome: 'missing'; readonly externalId: string; readonly ledger: number; readonly movement: Json; readonly source: string; } | { readonly outcome: 'different'; readonly externalId: string; readonly ledger: number; readonly movementId: string; readonly differences: readonly ReingestFieldDifference[]; readonly source: string; } | { readonly outcome: 'extra'; readonly externalId: string; readonly ledger: number; readonly movementId: string; readonly movement: Json; readonly source: string; };",
+                "kind": [
+                  "type"
+                ],
+                "name": "ReingestOutcome"
+              },
+              {
+                "declaration": "export interface ReingestReport { readonly account: string; readonly network: string; readonly source: string; readonly from: number; readonly to: number; readonly applied: boolean; readonly outcomes: readonly ReingestOutcome[]; readonly notChecked: readonly ReingestNotChecked[]; /** Reading position only. It is never written to the sync cursor. */ readonly cursor: string | null; /** Ledger to use as `from` when resuming an interrupted range; overlaps are safe. */ readonly nextFrom: number | null; readonly aborted: boolean; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "ReingestReport"
               },
               {
                 "kind": [
