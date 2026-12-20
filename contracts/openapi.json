@@ -8735,6 +8735,25 @@
               },
               "description": "The expectation is a debit: money you pay, not money you ask for (`not_payable`)."
             },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
             "500": {
               "content": {
                 "application/problem+json": {
