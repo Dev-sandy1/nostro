@@ -878,6 +878,9 @@
         "db": {
           "type": "string"
         },
+        "expires": {
+          "type": "string"
+        },
         "help": {
           "short": "h",
           "type": "boolean"
@@ -888,7 +891,13 @@
         "label": {
           "type": "string"
         },
+        "overlap": {
+          "type": "string"
+        },
         "profile": {
+          "type": "string"
+        },
+        "rate": {
           "type": "string"
         },
         "scopes": {
@@ -898,10 +907,10 @@
           "type": "string"
         }
       },
-      "summary": "Create, list and revoke the API keys serve accepts from its store",
+      "summary": "Create, list, rotate and revoke the API keys serve accepts from its store",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<create|list|revoke> [options]"
+      "usage": "<create|list|rotate|revoke> [options]"
     },
     {
       "name": "load",
@@ -974,6 +983,9 @@
         "account": {
           "type": "string"
         },
+        "after": {
+          "type": "string"
+        },
         "amount": {
           "type": "string"
         },
@@ -998,6 +1010,12 @@
         "disposition": {
           "type": "string"
         },
+        "from": {
+          "type": "string"
+        },
+        "from-ledger": {
+          "type": "string"
+        },
         "help": {
           "short": "h",
           "type": "boolean"
@@ -1005,10 +1023,19 @@
         "json": {
           "type": "boolean"
         },
+        "jsonl": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
         "limit": {
           "type": "string"
         },
         "max-amount": {
+          "type": "string"
+        },
+        "memo": {
           "type": "string"
         },
         "min-amount": {
@@ -1017,16 +1044,28 @@
         "order": {
           "type": "string"
         },
+        "payer": {
+          "type": "string"
+        },
         "profile": {
           "type": "string"
         },
         "tenant": {
           "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "to-ledger": {
+          "type": "string"
+        },
+        "tx": {
+          "type": "string"
         }
       },
-      "summary": "List payments and other movements, newest ledger first",
+      "summary": "Find payments and other movements: newest ledger first, by hash, payer, memo or date",
       "supportsJson": true,
-      "supportsJsonl": false,
+      "supportsJsonl": true,
       "usage": "[options]"
     },
     {
@@ -1078,6 +1117,40 @@
       "supportsJson": true,
       "supportsJsonl": false,
       "usage": "--account <G...> [--network <name>] [--note <text>] [options]"
+    },
+    {
+      "name": "payment-request",
+      "options": {
+        "api": {
+          "type": "string"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "network": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        }
+      },
+      "summary": "Print what a customer needs to pay an expectation: account, memo, amount and a SEP-7 link",
+      "supportsJson": true,
+      "supportsJsonl": false,
+      "usage": "<reference> --network <public|testnet> [options]"
     },
     {
       "name": "period",
@@ -1598,6 +1671,9 @@
         "api": {
           "type": "string"
         },
+        "api-rate": {
+          "type": "string"
+        },
         "burst": {
           "type": "string"
         },
@@ -1701,7 +1777,7 @@
       "summary": "Trace one payment: its movement, allocations, exceptions and journal, or an expectation's payments",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<id-or-reference> [options]"
+      "usage": "<id, transaction hash or reference> [options]"
     },
     {
       "name": "sync",

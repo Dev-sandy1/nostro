@@ -103,6 +103,7 @@ import type {
 } from '@nostro-labs/nostro'
 import {
   TENANT_DELETE_ORDER,
+  movementOrder,
   assertNoRemovalBlockers,
   validateRemoveTenantInput,
 } from '@nostro-labs/nostro'
@@ -549,6 +550,9 @@ const toApiKey = (row: Row): ApiKeyRow => ({
   createdAt: new Date(row.created_at as number),
   revokedAt: row.revoked_at === null ? null : new Date(row.revoked_at as number),
   lastUsedAt: row.last_used_at === null ? null : new Date(row.last_used_at as number),
+  expiresAt: row.expires_at === null || row.expires_at === undefined ? null : new Date(row.expires_at as number),
+  ratePerMinute: row.rate_per_minute === null || row.rate_per_minute === undefined ? null : Number(row.rate_per_minute),
+  replacedBy: (row.replaced_by as string | null | undefined) ?? null,
 })
 
 const toWatched = (row: Row): WatchedAccountRow => ({
@@ -624,7 +628,8 @@ class SqliteReader implements StoreReader {
   }
 
   async listMovements(q: MovementQuery): Promise<Movement[]> {
-    const desc = q.order === 'desc'
+    const order = movementOrder(q)
+    const desc = order === 'desc'
     const w = new Where()
       .add('tenant_id = ?', q.tenantId)
       .in('id', q.ids)
@@ -641,8 +646,11 @@ class SqliteReader implements StoreReader {
       .add('occurred_at >= ?', ms(q.occurredFrom) ?? undefined)
       .add('occurred_at < ?', ms(q.occurredBefore) ?? undefined)
       .add(desc ? 'seq < ?' : 'seq > ?', q.afterSeq)
+      // Id, hash and return memos are in memo_value; a text memo's bytes are in memo_text.
+      .add('(memo_value = ? OR memo_text = ?)', q.memo, q.memo === undefined ? undefined : Buffer.from(q.memo, 'utf8'))
     addAmountFilters(w, q)
-    return this.all(`SELECT * FROM movements${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`, w.params).map(toMovement)
+    const orderBy = order === 'newest' ? 'ledger DESC, seq DESC' : `seq${desc ? ' DESC' : ''}`
+    return this.all(`SELECT * FROM movements${w} ORDER BY ${orderBy}${w.limit(q.limit)}`, w.params).map(toMovement)
   }
 
   async getExpectation(tenantId: string, id: string): Promise<Expectation | null> {
@@ -1195,10 +1203,28 @@ class SqliteTx extends SqliteReader implements StoreTx {
       throw new ConstraintError('api_key_digest_unique', 'that key is already stored')
     }
     this.exec(
-      'INSERT INTO api_keys (id, tenant_id, label, digest, scopes, created_at, revoked_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)',
-      [input.id, input.tenantId, input.label, input.digest, JSON.stringify([...input.scopes]), input.createdAt.getTime()],
+      'INSERT INTO api_keys (id, tenant_id, label, digest, scopes, created_at, revoked_at, last_used_at, expires_at, rate_per_minute) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)',
+      [
+        input.id,
+        input.tenantId,
+        input.label,
+        input.digest,
+        JSON.stringify([...input.scopes]),
+        input.createdAt.getTime(),
+        input.expiresAt == null ? null : input.expiresAt.getTime(),
+        input.ratePerMinute ?? null,
+      ],
     )
     return toApiKey(this.one('SELECT * FROM api_keys WHERE id = ?', [input.id])!)
+  }
+
+  async replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow> {
+    if (this.one('SELECT 1 FROM api_keys WHERE id = ?', [id]) === undefined) throw new NotFoundError('api_key', id)
+    this.exec(
+      'UPDATE api_keys SET replaced_by = ?, expires_at = MIN(COALESCE(expires_at, ?), ?) WHERE id = ?',
+      [replacedBy, expiresAt.getTime(), expiresAt.getTime(), id],
+    )
+    return toApiKey(this.one('SELECT * FROM api_keys WHERE id = ?', [id])!)
   }
 
   async revokeApiKey(id: string, at: Date): Promise<ApiKeyRow> {

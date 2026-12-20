@@ -36,6 +36,7 @@ import { dumpCommand } from './commands/dump.js'
 import { loadCommand } from './commands/load.js'
 import { tenants } from './commands/tenants.js'
 import { period } from './commands/period.js'
+import { paymentRequestCommand } from './commands/payment-request.js'
 import { reconcile } from './commands/reconcile.js'
 import { reingest } from './commands/reingest.js'
 import { replay } from './commands/replay.js'
@@ -58,6 +59,7 @@ export const COMMANDS: readonly Command[] = [
   open,
   expect,
   expectations,
+  paymentRequestCommand,
   importCommand,
   importHistoryCommand,
   cancel,

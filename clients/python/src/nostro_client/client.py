@@ -245,8 +245,13 @@ class Client:
         minAmount: str | None = None,
         maxAmount: str | None = None,
         decimals: int | None = None,
+        memo: str | None = None,
     ) -> dict[str, Any]:
-        """GET /v1/movements -- one page. ``from_``/``to_`` map to ``from``/``to``."""
+        """GET /v1/movements -- one page. ``from_``/``to_`` map to ``from``/``to``.
+
+        ``memo`` is an exact match on the stored memo value, of any memo type:
+        a text memo's text, an id memo's digits, or a hash memo's hex.
+        """
         return self._request(
             "GET",
             "/v1/movements",
@@ -270,6 +275,7 @@ class Client:
                 "minAmount": minAmount,
                 "maxAmount": maxAmount,
                 "decimals": decimals,
+                "memo": memo,
             },
         )
 
@@ -295,6 +301,7 @@ class Client:
         minAmount: str | None = None,
         maxAmount: str | None = None,
         decimals: int | None = None,
+        memo: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Iterate over all movements in ingest order, following ``next``."""
         return self._paginate(
@@ -318,6 +325,7 @@ class Client:
             minAmount=minAmount,
             maxAmount=maxAmount,
             decimals=decimals,
+            memo=memo,
         )
 
     def get_movement(self, id: str) -> dict[str, Any]:
@@ -493,6 +501,20 @@ class Client:
     def get_expectation(self, id: str) -> dict[str, Any]:
         """GET /v1/expectations/{id} -- with its allocations."""
         return self._request("GET", f"/v1/expectations/{urllib.parse.quote(id, safe='')}")
+
+    def get_payment_request(self, id: str, *, network: str) -> dict[str, Any]:
+        """GET /v1/expectations/{id}/payment-request?network=... -- what a payer needs.
+
+        The account, the M... address if there is one, the memo to send, the
+        amount still owed, the asset, an unsigned SEP-7 ``web+stellar:pay``
+        link (``None`` for a contract token) and a list of warnings.
+        ``network`` is ``"public"`` or ``"testnet"``.
+        """
+        return self._request(
+            "GET",
+            f"/v1/expectations/{urllib.parse.quote(id, safe='')}/payment-request",
+            params={"network": network},
+        )
 
     def get_expectation_by_reference(self, reference: str) -> dict[str, Any]:
         """GET /v1/expectations/by-reference?reference=..."""

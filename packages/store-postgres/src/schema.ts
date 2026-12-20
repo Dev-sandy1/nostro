@@ -1038,6 +1038,17 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     CREATE INDEX movement_source_records_tenant ON ${s}.movement_source_records(tenant_id,movement_id);
     ${rlsPolicySql(s, RLS_TENANT_SETTING, ['source_records', 'movement_source_records'])}
   `,
+  // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
+  // Existing keys get NULL in each: they never expire and use the server's default rate.
+  (s) => `
+    ALTER TABLE ${s}.api_keys ADD COLUMN IF NOT EXISTS expires_at timestamptz,
+      ADD COLUMN IF NOT EXISTS rate_per_minute integer CONSTRAINT api_keys_rate_positive CHECK (rate_per_minute IS NULL OR rate_per_minute > 0),
+      ADD COLUMN IF NOT EXISTS replaced_by text;
+  `,
+  // Find a payment by its memo, of any type (issue #258).
+  (s) => `
+    CREATE INDEX IF NOT EXISTS movements_memo_value ON ${s}.movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS movements_memo_text ON ${s}.movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
   (s) => `
     -- Each network label is pinned to one chain, shared by all tenants (#167).
     CREATE TABLE ${s}.networks (

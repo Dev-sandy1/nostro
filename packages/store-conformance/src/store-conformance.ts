@@ -364,6 +364,45 @@ export function describeStoreConformance(
         expect(combined2.map((m) => m.id)).toEqual([m4.id])
       })
 
+      it('orders newest first by ledger then seq, even when movements were recorded out of ledger order', async () => {
+        // Recorded (seq) order: 500, 300, 700, 300, 100. A backfill writes old ledgers last.
+        const m500 = await record({ ledger: 500 })
+        const m300a = await record({ ledger: 300 })
+        const m700 = await record({ ledger: 700 })
+        const m300b = await record({ ledger: 300 })
+        const m100 = await record({ ledger: 100 })
+        const newest = await store.listMovements({ tenantId: T, order: 'newest' })
+        expect(newest.map((m) => m.id)).toEqual([m700.id, m500.id, m300b.id, m300a.id, m100.id])
+        expect((await store.listMovements({ tenantId: T, order: 'newest', limit: 2 })).map((m) => m.id)).toEqual([m700.id, m500.id])
+        expect((await store.listMovements({ tenantId: T, order: 'newest', fromLedger: 200, toLedger: 600 })).map((m) => m.id)).toEqual([
+          m500.id,
+          m300b.id,
+          m300a.id,
+        ])
+        // seq is a synonym for asc, which is recording order.
+        expect((await store.listMovements({ tenantId: T, order: 'seq' })).map((m) => m.id)).toEqual([m500.id, m300a.id, m700.id, m300b.id, m100.id])
+        expect(await store.listMovements({ tenantId: T2, order: 'newest' })).toEqual([])
+        // newest cannot page by seq.
+        await expect(store.listMovements({ tenantId: T, order: 'newest', afterSeq: m300a.seq })).rejects.toThrow(/newest/)
+      })
+
+      it('finds movements by exact memo value, of any memo type, within the tenant', async () => {
+        const text = await record({ memo: { type: 'text', value: 'INV 2042' } })
+        const id = await record({ memo: { type: 'id', value: 2042n } })
+        const textDigits = await record({ memo: { type: 'text', value: '2042' } })
+        const hash = await record({ memo: { type: 'hash', value: 'ab'.repeat(32) } })
+        await record({ memo: null })
+        await record({ memo: { type: 'text', value: 'inv 2042' } })
+        expect((await store.listMovements({ tenantId: T, memo: 'INV 2042' })).map((m) => m.id)).toEqual([text.id])
+        // An id memo and a text memo of the same digits both match.
+        expect((await store.listMovements({ tenantId: T, memo: '2042' })).map((m) => m.id)).toEqual([id.id, textDigits.id])
+        expect((await store.listMovements({ tenantId: T, memo: 'ab'.repeat(32) })).map((m) => m.id)).toEqual([hash.id])
+        expect(await store.listMovements({ tenantId: T, memo: 'INV' })).toEqual([])
+        expect(await store.listMovements({ tenantId: T2, memo: 'INV 2042' })).toEqual([])
+        expect((await store.listMovements({ tenantId: T, memo: '2042', order: 'newest' })).map((m) => m.id)).toEqual([textDigits.id, id.id])
+        expect((await store.listMovements({ tenantId: T, memo: '2042', afterSeq: id.seq })).map((m) => m.id)).toEqual([textDigits.id])
+      })
+
       it('preserves event order, intra-batch duplicates, and multi-tenant batches in insertMovements and insertExpectations', async () => {
         const mA1 = movement({ tenantId: T, externalId: 'batch-1' })
         const mB1 = movement({ tenantId: T2, externalId: 'batch-b1' })
@@ -510,6 +549,38 @@ export function describeStoreConformance(
           ]),
         )
         expect((await store.findApiKeyByDigest(digestOf(5)))?.lastUsedAt?.toISOString()).toBe('2026-05-02T00:00:00.000Z')
+      })
+
+      it('gives a key no expiry, default rate and no replacement unless asked', async () => {
+        const row = await store.transaction((tx) => tx.insertApiKey(newKey('k1', { digest: digestOf(6) })))
+        expect(row).toMatchObject({ expiresAt: null, ratePerMinute: null, replacedBy: null })
+        expect(await store.findApiKeyByDigest(digestOf(6))).toMatchObject({ expiresAt: null, ratePerMinute: null, replacedBy: null })
+      })
+
+      it('stores an expiry and a rate', async () => {
+        const expiresAt = new Date('2026-06-01T12:30:00.123Z')
+        await store.transaction((tx) => tx.insertApiKey({ ...newKey('k1', { digest: digestOf(7) }), expiresAt, ratePerMinute: 120 }))
+        const row = await store.findApiKeyByDigest(digestOf(7))
+        expect(row?.expiresAt?.toISOString()).toBe(expiresAt.toISOString())
+        expect(row?.ratePerMinute).toBe(120)
+        expect((await store.listApiKeys(T))[0]).toMatchObject({ id: 'k1', ratePerMinute: 120 })
+      })
+
+      it('records a replacement and its overlap, keeping an earlier expiry, and refuses an unknown id', async () => {
+        const own = new Date('2026-07-01T00:00:00Z')
+        await store.transaction(async (tx) => {
+          await tx.insertApiKey(newKey('old', { digest: digestOf(8) }))
+          await tx.insertApiKey({ ...newKey('short', { digest: digestOf(9) }), expiresAt: own })
+          await tx.insertApiKey(newKey('new', { digest: digestOf(10) }))
+        })
+        const overlap = new Date('2026-08-01T00:00:00Z')
+        const replaced = await store.transaction((tx) => tx.replaceApiKey('old', 'new', overlap))
+        expect(replaced).toMatchObject({ id: 'old', replacedBy: 'new', revokedAt: null })
+        expect(replaced.expiresAt?.toISOString()).toBe(overlap.toISOString())
+        const kept = await store.transaction((tx) => tx.replaceApiKey('short', 'new', overlap))
+        expect(kept.expiresAt?.toISOString()).toBe(own.toISOString())
+        expect((await store.findApiKeyByDigest(digestOf(8)))?.replacedBy).toBe('new')
+        await expect(store.transaction((tx) => tx.replaceApiKey('nope', 'new', overlap))).rejects.toMatchObject({ code: 'NOT_FOUND' })
       })
     })
 

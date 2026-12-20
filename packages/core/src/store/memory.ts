@@ -103,7 +103,7 @@ import {
 import { Money } from '../money/index.js'
 import { refundParts, refundCoverage } from './refunds.js'
 import { postAccrual } from './accrual.js'
-import { ConstraintError, NotFoundError, TransactionClosedError } from './store.js'
+import { ConstraintError, NotFoundError, TransactionClosedError, movementOrder } from './store.js'
 import type {
   ApiKeyRow,
   ApiWriteAuditEntry,
@@ -377,7 +377,8 @@ abstract class MemoryReader implements StoreReader {
     this.check()
     if (q.ids?.length === 0) return []
     const ids = q.ids === undefined ? null : new Set(q.ids)
-    const desc = q.order === 'desc'
+    const order = movementOrder(q)
+    const desc = order === 'desc'
     const out: Movement[] = []
     for (const m of this.snapshot().movements.values()) {
       if (m.tenantId !== q.tenantId) continue
@@ -390,6 +391,7 @@ abstract class MemoryReader implements StoreReader {
       if (q.kind !== undefined && m.kind !== q.kind) continue
       if (q.asset !== undefined && m.amount.asset !== q.asset) continue
       if (q.direction !== undefined && m.direction !== q.direction) continue
+      if (q.memo !== undefined && (m.memo === null || String(m.memo.value) !== q.memo)) continue
       if (!matchesAmountRange(m.amount, q)) continue
       if (q.fromLedger !== undefined && m.ledger < q.fromLedger) continue
       if (q.toLedger !== undefined && m.ledger >= q.toLedger) continue
@@ -398,7 +400,8 @@ abstract class MemoryReader implements StoreReader {
       if (q.afterSeq !== undefined && (desc ? m.seq >= q.afterSeq : m.seq <= q.afterSeq)) continue
       out.push(m)
     }
-    out.sort((a, b) => (desc ? b.seq - a.seq : a.seq - b.seq))
+    if (order === 'newest') out.sort((a, b) => b.ledger - a.ledger || b.seq - a.seq)
+    else out.sort((a, b) => (desc ? b.seq - a.seq : a.seq - b.seq))
     return q.limit === undefined ? out : out.slice(0, q.limit)
   }
 
@@ -1164,9 +1167,22 @@ class MemoryTx extends MemoryReader implements StoreTx {
       createdAt: copyDate(input.createdAt),
       revokedAt: null,
       lastUsedAt: null,
+      expiresAt: input.expiresAt == null ? null : copyDate(input.expiresAt),
+      ratePerMinute: input.ratePerMinute ?? null,
+      replacedBy: null,
     })
     this.draft.apiKeys.set(row.id, row)
     return row
+  }
+
+  async replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow> {
+    this.check()
+    const row = this.draft.apiKeys.get(id)
+    if (row === undefined) throw new NotFoundError('api_key', id)
+    const earlier = row.expiresAt !== null && row.expiresAt.getTime() < expiresAt.getTime() ? row.expiresAt : expiresAt
+    const next: ApiKeyRow = Object.freeze({ ...row, replacedBy, expiresAt: copyDate(earlier) })
+    this.draft.apiKeys.set(id, next)
+    return next
   }
 
   async revokeApiKey(id: string, at: Date): Promise<ApiKeyRow> {

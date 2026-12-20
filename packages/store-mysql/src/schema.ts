@@ -788,6 +788,18 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
       CONSTRAINT movement_source_records_record_fk FOREIGN KEY (source_record_id) REFERENCES ${s}.source_records(id)
     )${ENGINE}`,
   ],
+  // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
+  // Existing keys get NULL in each: they never expire and use the server's default rate.
+  (s) => [
+    `ALTER TABLE ${s}.api_keys ADD COLUMN expires_at ${TIME} NULL,
+       ADD COLUMN rate_per_minute INT NULL,
+       ADD COLUMN replaced_by ${T} NULL,
+       ADD CONSTRAINT api_keys_rate_positive CHECK (rate_per_minute IS NULL OR rate_per_minute > 0)`,
+  ],
+  // Find a payment by its memo, of any type (issue #258). A text memo is at most 28 bytes.
+  (s) => [
+    `CREATE INDEX movements_memo_value ON ${s}.movements (tenant_id, memo_value)`,
+    `CREATE INDEX movements_memo_text ON ${s}.movements (tenant_id, memo_text(28))`,
   (s) => [
     `CREATE TABLE ${s}.networks (
       label ${T} NOT NULL PRIMARY KEY, passphrase TEXT NOT NULL, pinned_at ${TIME} NOT NULL

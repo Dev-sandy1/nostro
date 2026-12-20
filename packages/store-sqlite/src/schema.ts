@@ -1074,6 +1074,17 @@ PRIMARY KEY (tenant_id, destination)
     CREATE INDEX movement_source_records_record ON movement_source_records(source_record_id);
     CREATE INDEX movement_source_records_tenant ON movement_source_records(tenant_id, movement_id);
   `,
+  // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
+  // Existing keys get NULL in each: they never expire and use the server's default rate.
+  `
+    ALTER TABLE api_keys ADD COLUMN expires_at INTEGER;
+    ALTER TABLE api_keys ADD COLUMN rate_per_minute INTEGER CHECK (rate_per_minute IS NULL OR rate_per_minute > 0);
+    ALTER TABLE api_keys ADD COLUMN replaced_by TEXT;
+  `,
+  // Find a payment by its memo, of any type (issue #258).
+  `
+    CREATE INDEX IF NOT EXISTS movements_memo_value ON movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS movements_memo_text ON movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
   `
     -- Each network label is pinned to one chain, shared by all tenants (#167).
     CREATE TABLE networks (

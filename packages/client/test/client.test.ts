@@ -117,6 +117,12 @@ describe('createClient', () => {
     expect(firstPage.data.length).toBe(10)
     expect(firstPage.next).not.toBeNull()
     const movementId = firstPage.data[0]!.id
+    const withMemo = firstPage.data.find((m) => m.memo !== null)
+    if (withMemo !== undefined) {
+      const found = await client.listMovements({ memo: withMemo.memo!.value }).page()
+      expect(found.data.map((m) => m.id)).toContain(withMemo.id)
+      expect(found.data.every((m) => m.memo?.value === withMemo.memo!.value)).toBe(true)
+    }
     expect((await client.getMovement(movementId)).movement.id).toBe(movementId)
     expect((await client.explainMovement(movementId)).movementId).toBe(movementId)
     expect((await client.replayDecisions({ limit: 2 })).replayed).toBeGreaterThanOrEqual(0)
@@ -137,6 +143,10 @@ describe('createClient', () => {
     const expectationId = expectations.data[0]!.id
     expect((await client.getExpectation(expectationId)).expectation.id).toBe(expectationId)
     expect((await client.getExpectationByReference({ reference: 'INV-1' })).expectation.reference).toBe('INV-1')
+    const open = (await client.listExpectations({ status: 'open,partially_paid', direction: 'credit' }).page()).data[0]!
+    const request = await client.getPaymentRequest(open.id, { network: 'testnet' })
+    expect(request).toMatchObject({ expectationId: open.id, reference: open.reference, network: 'testnet' })
+    expect(request.uri ?? '').toContain('network_passphrase=Test%20SDF%20Network%20%3B%20September%202015')
     expect((await client.batchCreateExpectations([{ reference: 'BATCH-1', account: A, amount: '1' }])).data[0]!.status).toBe('created')
     const amended = await client.amendExpectation(expectationId, { reason: 'test', amount: '30' })
     expect(amended.id).toBe(expectationId)

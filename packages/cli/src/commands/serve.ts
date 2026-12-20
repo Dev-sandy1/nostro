@@ -136,6 +136,11 @@ Options:
   --port <n>          Port to listen on (env NOSTRO_PORT; default 8080; 0 picks a free one)
   --host <address>    Address to listen on (env NOSTRO_HOST; default 127.0.0.1; 0.0.0.0 in a container)
   --keys-file <file>  API keys, one tenant:key (or tenant[scope,...]:key) per line
+  --api-rate <n>      Requests a minute each API key may send (default 600; 0 turns the default off).
+                      A key created with "nostro keys create --rate <n>" uses its own rate instead;
+                      keys from NOSTRO_API_KEYS or --keys-file use this one. Over the limit is 429 with
+                      Retry-After. Each serve process counts on its own: two behind one load balancer
+                      let a key through at up to twice its rate
   --config <file>     Every tenant to serve, as JSON (see above)
   --interval <s>      Seconds between sync rounds, per tenant (default 30)
   --delivery-interval <s>  Seconds between delivery rounds, per tenant (default 5)
@@ -166,6 +171,7 @@ SSE accelerator (--sse):
     port: { type: 'string' },
     host: { type: 'string' },
     'keys-file': { type: 'string' },
+    'api-rate': { type: 'string' },
     config: { type: 'string' },
     profile: { type: 'string' },
     api: { type: 'string' },
@@ -194,6 +200,7 @@ SSE accelerator (--sse):
     const interval = numberSetting('interval', args, io, 30, 1, 86_400).value
     const deliveryInterval = integer(args, 'delivery-interval', 5, 1, 86_400)
     const concurrency = integer(args, 'concurrency', 4, 1, 64)
+    const apiRate = integer(args, 'api-rate', 600, 0, 1_000_000)
     const shutdownTimeout = integer(args, 'shutdown-timeout', 30, 0, 86_400)
     const useSse = flag(args, 'sse')
     const keepSourceRecords = flag(args, 'keep-source-records')
@@ -222,7 +229,7 @@ SSE accelerator (--sse):
         }
       }
       const roundManager = new RoundManager()
-      const app = createServer({ store, authenticate, roundRunner: roundManager })
+      const app = createServer({ store, authenticate, roundRunner: roundManager, rateLimit: { perMinute: apiRate } })
       await app.listen({ port, host })
       // Fastify reports one loopback address even when bound to every interface; say what was asked for.
       const bound = (app.server.address() as AddressInfo).port

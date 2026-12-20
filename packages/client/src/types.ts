@@ -197,9 +197,11 @@ export interface ListMovementsParams extends PagingParams {
   readonly minAmount?: string
   readonly maxAmount?: string
   readonly decimals?: number
+  /** Exact match on the stored memo value, of any memo type (text, id digits, or hash hex). */
+  readonly memo?: string
 }
 
-export interface MovementsCsvParams extends Omit<ListMovementsParams, keyof PagingParams> {
+export interface MovementsCsvParams extends Omit<ListMovementsParams, keyof PagingParams | 'memo'> {
   readonly includeMemo?: 'true' | 'false'
 }
 
@@ -355,6 +357,30 @@ export interface ReopenPeriodBody {
 // These are the server's wire shapes. Their records are JSON, so the CLI (or
 // any caller) can turn them into domain values with the `*FromJson` helpers
 // re-exported from this package.
+
+export interface GetPaymentRequestParams {
+  /** The network the payment will be made on. `testnet` adds `network_passphrase` to the link. */
+  readonly network: 'public' | 'testnet'
+}
+
+/** What a payer needs to settle an expectation. Amounts are exact decimal strings. */
+export interface PaymentRequest {
+  readonly expectationId: string
+  readonly reference: string
+  readonly network: 'public' | 'testnet'
+  /** The G... account to pay. */
+  readonly account: string
+  /** The M... address issued for the expectation, or null without a muxed id. */
+  readonly muxedAddress: string | null
+  /** The memo to send with a payment to `account`; null when none can identify it. */
+  readonly memo: { readonly type: 'text' | 'id' | 'hash' | 'return'; readonly value: string } | null
+  /** What is still owed. */
+  readonly amount: string
+  readonly asset: string
+  /** An unsigned SEP-7 `web+stellar:pay` link; null for a contract token. */
+  readonly uri: string | null
+  readonly warnings: readonly { readonly code: 'no_memo' | 'no_link' | 'expired'; readonly detail: string }[]
+}
 
 export interface ExpectationDetail {
   readonly expectation: ExpectationJson

@@ -94,10 +94,22 @@ function parameters(schema: { properties: Record<string, object>; required?: rea
 const idParam = (what: string) => ({ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: `The ${what}'s id.` })
 const consumerParam = { name: 'consumer', in: 'path', required: true, schema: { type: 'string' }, description: 'The webhook consumer name.' }
 
+/** A key over its request limit. Every operation that needs a key can answer this when the server sets a limit. */
+const tooManyRequests = {
+  ...problem(
+    'This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of ' +
+      'requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).',
+  ),
+  headers: {
+    'Retry-After': { description: 'Whole seconds, rounded up, until the key may send another request.', schema: { type: 'integer', minimum: 1 } },
+  },
+}
+
 /**
  * Each operation lists the scope it needs under the bearer scheme (OpenAPI 3.1
  * allows role names on a non-OAuth security requirement). Taken from the same
- * table the server enforces, so the document cannot drift from it.
+ * table the server enforces, so the document cannot drift from it. Every such
+ * operation needs a key, so each also lists the 429 a key over its limit gets.
  */
 function withScopes<T extends { paths: Record<string, Record<string, object>> }>(doc: T): T {
   for (const [path, methods] of Object.entries(doc.paths)) {
@@ -105,6 +117,14 @@ function withScopes<T extends { paths: Record<string, Record<string, object>> }>
       const scope = ROUTE_SCOPES[`${method.toUpperCase()} ${path.replace(/\{(\w+)\}/g, ':$1')}`]
       if (scope === undefined) continue
       ;(op as { security?: unknown }).security = [{ apiKey: [scope] }]
+      const responses = (op as { responses?: Record<string, unknown> }).responses
+      if (responses !== undefined) {
+        const own = responses['429'] as { description?: string } | undefined
+        responses['429'] =
+          own === undefined
+            ? tooManyRequests
+            : { ...tooManyRequests, description: `${own.description ?? ''} Or: ${tooManyRequests.description}`.trim() }
+      }
     }
   }
   return doc
@@ -325,6 +345,23 @@ export function buildOpenApi() {
           summary: 'One expectation, with what has been allocated to it',
           parameters: [idParam('expectation')],
           responses: { '200': ok('ExpectationDetail'), '404': problem('No such expectation in this tenant (`not_found`).'), ...errors },
+        },
+      },
+      '/v1/expectations/{id}/payment-request': {
+        get: {
+          operationId: 'getPaymentRequest',
+          summary: 'What a payer needs to settle an expectation: account, memo, amount and a SEP-7 link',
+          description:
+            'The memo is the one the expectation asks for; else its muxed id as MEMO_ID; else its reference as MEMO_TEXT when it fits in 28 bytes; ' +
+            'else none, with a `no_memo` warning. The link names the G... account with that memo, and is not signed.',
+          parameters: [idParam('expectation'), ...parameters(query.paymentRequest as any)],
+          responses: {
+            '200': ok('PaymentRequest'),
+            '404': problem('No such expectation in this tenant (`not_found`).'),
+            '409': problem('The expectation is settled or cancelled (`expectation_closed`).'),
+            '422': problem('The expectation is a debit: money you pay, not money you ask for (`not_payable`).'),
+            ...errors,
+          },
         },
       },
       '/v1/allocations/{id}/reverse': {

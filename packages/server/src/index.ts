@@ -7,8 +7,11 @@ export {
   MIN_KEY_LENGTH,
   SCOPES,
   TENANT_ID_PATTERN,
+  DEFAULT_ROTATION_OVERLAP_MS,
+  KeyRotationError,
   apiKeys,
   firstOf,
+  rotateStoredKey,
   generatePlainApiKey,
   keyDigest,
   storedKeys,
@@ -17,6 +20,8 @@ export {
 export type { StoredKeys } from './auth.js'
 export type { Authenticate, KeyGrant, Principal } from './auth.js'
 export { ROUTE_SCOPES } from './scopes.js'
+export { RateLimiter } from './rate-limit.js'
+export type { RateLimitOptions } from './rate-limit.js'
 export type { Scope } from './scopes.js'
 export { HttpProblem } from './problem.js'
 export type { Problem, ProblemCode } from './problem.js'
