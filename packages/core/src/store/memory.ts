@@ -1150,9 +1150,22 @@ class MemoryTx extends MemoryReader implements StoreTx {
       createdAt: copyDate(input.createdAt),
       revokedAt: null,
       lastUsedAt: null,
+      expiresAt: input.expiresAt == null ? null : copyDate(input.expiresAt),
+      ratePerMinute: input.ratePerMinute ?? null,
+      replacedBy: null,
     })
     this.draft.apiKeys.set(row.id, row)
     return row
+  }
+
+  async replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow> {
+    this.check()
+    const row = this.draft.apiKeys.get(id)
+    if (row === undefined) throw new NotFoundError('api_key', id)
+    const earlier = row.expiresAt !== null && row.expiresAt.getTime() < expiresAt.getTime() ? row.expiresAt : expiresAt
+    const next: ApiKeyRow = Object.freeze({ ...row, replacedBy, expiresAt: copyDate(earlier) })
+    this.draft.apiKeys.set(id, next)
+    return next
   }
 
   async revokeApiKey(id: string, at: Date): Promise<ApiKeyRow> {

@@ -116,6 +116,14 @@ escaped. Movements, expectations and exceptions page by `afterSeq` in bounded re
 have no `seq` or cursor in the store contract, so that export reads the tenant's allocations in one
 list; it cannot be bounded by a resume point.
 
+`nostro keys create --expires <date|30d> --rate <n>` gives a stored key an end date and its own request
+limit; `nostro keys rotate <id> --overlap <hours>` replaces a key with one of the same tenant, label,
+scopes and rate, prints it once, and lets the old key work for the overlap (default 24 hours) before
+it expires. An expired key gets the same 401 as a wrong one; `nostro keys list` shows it as
+`expired`. `serve --api-rate <n>` limits each key to `n` requests a minute (default 600; `0` turns the
+default off); over the limit is 429 with `Retry-After`. The count is kept in each `serve` process, so
+two processes count separately. (`--rate-limit` is a different thing: Horizon's request budget.)
+
 `serve` accepts keys from the store (`nostro keys create`), and also reads `tenant:key` pairs from
 `NOSTRO_API_KEYS` (comma-separated) or
 `--keys-file` (one per line), never from the command line, where `ps` would show them. To narrow a key,

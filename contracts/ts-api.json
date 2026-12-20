@@ -1078,7 +1078,7 @@
                 "type": "(expectation: Expectation, allocations: readonly Allocation[], changes: ExpectationChanges, reason: string, now: Date, muxedIdTaken: boolean) => Expectation"
               },
               {
-                "declaration": "export interface ApiKeyRow { readonly id: string; readonly tenantId: string; readonly label: string; readonly digest: string; readonly scopes: readonly string[]; readonly createdAt: Date; readonly revokedAt: Date | null; readonly lastUsedAt: Date | null; }",
+                "declaration": "export interface ApiKeyRow { readonly id: string; readonly tenantId: string; readonly label: string; readonly digest: string; readonly scopes: readonly string[]; readonly createdAt: Date; readonly revokedAt: Date | null; readonly lastUsedAt: Date | null; /** From this instant the key is refused, as a wrong key is. Null: it never expires. */ readonly expiresAt: Date | null; /** Requests a minute this key may send; null uses the server's default. */ readonly ratePerMinute: number | null; /** The id of the key that replaced this one in a rotation, or null. */ readonly replacedBy: string | null; }",
                 "kind": [
                   "interface"
                 ],
@@ -3714,7 +3714,7 @@
                 "name": "NewAllocation"
               },
               {
-                "declaration": "export interface NewApiKeyRow { readonly id: string; readonly tenantId: string; readonly label: string; readonly digest: string; readonly scopes: readonly string[]; readonly createdAt: Date; }",
+                "declaration": "export interface NewApiKeyRow { readonly id: string; readonly tenantId: string; readonly label: string; readonly digest: string; readonly scopes: readonly string[]; readonly createdAt: Date; readonly expiresAt?: Date | null; /** A positive whole number, or null for the server's default. */ readonly ratePerMinute?: number | null; }",
                 "kind": [
                   "interface"
                 ],
@@ -5095,7 +5095,7 @@
                 "name": "StoreReader"
               },
               {
-                "declaration": "export interface StoreTx extends StoreReader, JournalTx { insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void>; /** Lock the invoice before checking its state for a write. */ getExpectation(tenantId: string, id: string, lock?: boolean): Promise<Expectation | null>; /** Lock the movement and invoice, mark the live allocation reversed and recompute invoice status. */ reverseAllocation(tenantId: string, allocationId: string, reason: string): Promise<Allocation>; insertEntity(entity: NewEntity): Promise<Entity>; assignAccountEntity(assignment: NewAccountEntity): Promise<AccountEntity>; linkInternalTransfer(link: NewInternalTransferLink): Promise<InternalTransferLink>; insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening>; linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink>; postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void>; /** Lock the tenant's close state until this transaction ends, then return it. */ lockJournalPeriod(tenantId: string): Promise<JournalPeriod | null>; /** * Append a close action. The implementation acquires the tenant period lock. * Refuses `journal_period_backwards` when a close is already active at or * past `through`: reopen, which asks for a reason, is the way back. * `acceptedOpen` records why blockers were accepted, with their counts in * `blockerCounts`. */ closeJournalPeriod(tenantId: string, through: Date, note: string | null, acceptedOpen?: string | null, blockerCounts?: Readonly<Record<string, number>>): Promise<void>; /** Append a reopen action. The implementation acquires the tenant period lock. */ reopenJournalPeriod(tenantId: string, reason: string): Promise<void>; /** * Record movements, deduplicated on `(tenantId, network, source, externalId)`. * Never overwrites: a re-delivery is reported as a duplicate or a conflict. */ insertMovements(batch: readonly NewMovement[]): Promise<InsertMovementsResult>; /** * Move a movement to a new disposition, writing a `movement.decided` event * if it changed. The store refuses a disposition the * movement's allocations and exceptions do not support: * - `allocated` needs allocations summing to the full amount * - `partial` needs some allocation and an open exception on the movement * - `exception` needs at least one exception on the movement * - `ignored` needs a reason */ setDisposition(tenantId: string, movementId: string, disposition: Disposition, reason?: string): Promise<Movement>; setCursor(key: CursorKey, value: string): Promise<void>; /** Fails with `api_key_digest_unique` if the digest is already stored. */ insertApiKey(key: NewApiKeyRow): Promise<ApiKeyRow>; /** * Revoke a key. Revoking one already revoked keeps its first time. Fails * with `NotFoundError` for an unknown id. */ revokeApiKey(id: string, at: Date): Promise<ApiKeyRow>; /** Record that each key was used at its time, keeping the latest per key. Unknown ids are ignored. */ recordApiKeyUse(uses: readonly { readonly id: string; readonly at: Date; }[]): Promise<void>; /** Append one API write audit row (`started` or `finished`). */ insertApiWrite(row: NewApiWriteRow): Promise<ApiWriteRow>; /** Add a watched account. Idempotent: an account already watched keeps its original row. */ addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow>; /** Stop watching an account. Returns false if it was not watched. Its movements and cursor stay. */ removeWatchedAccount(tenantId: string, account: string): Promise<boolean>; /** Insert or replace the sync state for one (tenant, network, source, account). */ recordSyncState(state: SyncStateRow): Promise<void>; /** Append one delivery attempt, then enforce the per-consumer retention bound. */ recordDeliveryAttempt(attempt: NewDeliveryAttempt): Promise<DeliveryAttempt>; /** * Compare-and-set the consumer's position, recording the rewind in the same * transaction. Returns null when the observed position differs from * `expectedSeq`; the caller must retry with the current position. */ rewindConsumer(input: RewindInput): Promise<Rewind | null>; /** Prune an eligible old prefix and record its high-water mark atomically. */ pruneEventsBefore(tenantId: string, olderThan: Date): Promise<PruneEventsResult>; /** Fails with `expectation_reference_unique` if the reference is taken in this tenant. */ insertExpectation(expectation: NewExpectation): Promise<Expectation>; /** Insert multiple expectations atomically. One invalid item fails the whole batch and names its index. */ insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]>; insertSchedule(schedule: NewSchedule): Promise<Schedule>; advanceSchedule(tenantId: string, id: string, through: Date): Promise<boolean>; endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule>; /** * Fails with `expectation_has_allocations` once anything has been allocated * to it. Writes an `expectation.cancelled` event. */ cancelExpectation(tenantId: string, id: string, reason: string): Promise<Expectation>; amendExpectation(tenantId: string, id: string, changes: ExpectationChanges, reason: string): Promise<Expectation>; /** * Allocate part of a movement to an expectation, and update the * expectation's status. Refuses (see `ConstraintName`) a cross-asset, * cross-direction or cross-account allocation, a second allocation for the same pair, a * cancelled expectation, or anything that would over-allocate either side. * The over-allocation checks see every committed allocation, so two * concurrent transactions cannot both spend the same remaining amount. * Writes an `expectation.partially_paid` or `expectation.settled` event * when the status changes. */ allocate(allocation: NewAllocation): Promise<Allocation>; /** Record the engine decision behind this movement's disposition. One row per movement. */ recordDecision(decision: NewDecisionSnapshot): Promise<DecisionRecord>; /** Writes an `exception.opened` event. */ openException(exception: NewException): Promise<ExceptionRecord>; /** Writes an `exception.resolved` or `exception.dismissed` event. */ resolveException(tenantId: string, id: string, resolution: Resolution): Promise<ExceptionRecord>; insertValuations(batch: readonly NewMovementValuation[]): Promise<void>; }",
+                "declaration": "export interface StoreTx extends StoreReader, JournalTx { insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void>; /** Lock the invoice before checking its state for a write. */ getExpectation(tenantId: string, id: string, lock?: boolean): Promise<Expectation | null>; /** Lock the movement and invoice, mark the live allocation reversed and recompute invoice status. */ reverseAllocation(tenantId: string, allocationId: string, reason: string): Promise<Allocation>; insertEntity(entity: NewEntity): Promise<Entity>; assignAccountEntity(assignment: NewAccountEntity): Promise<AccountEntity>; linkInternalTransfer(link: NewInternalTransferLink): Promise<InternalTransferLink>; insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening>; linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink>; postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void>; /** Lock the tenant's close state until this transaction ends, then return it. */ lockJournalPeriod(tenantId: string): Promise<JournalPeriod | null>; /** * Append a close action. The implementation acquires the tenant period lock. * Refuses `journal_period_backwards` when a close is already active at or * past `through`: reopen, which asks for a reason, is the way back. * `acceptedOpen` records why blockers were accepted, with their counts in * `blockerCounts`. */ closeJournalPeriod(tenantId: string, through: Date, note: string | null, acceptedOpen?: string | null, blockerCounts?: Readonly<Record<string, number>>): Promise<void>; /** Append a reopen action. The implementation acquires the tenant period lock. */ reopenJournalPeriod(tenantId: string, reason: string): Promise<void>; /** * Record movements, deduplicated on `(tenantId, network, source, externalId)`. * Never overwrites: a re-delivery is reported as a duplicate or a conflict. */ insertMovements(batch: readonly NewMovement[]): Promise<InsertMovementsResult>; /** * Move a movement to a new disposition, writing a `movement.decided` event * if it changed. The store refuses a disposition the * movement's allocations and exceptions do not support: * - `allocated` needs allocations summing to the full amount * - `partial` needs some allocation and an open exception on the movement * - `exception` needs at least one exception on the movement * - `ignored` needs a reason */ setDisposition(tenantId: string, movementId: string, disposition: Disposition, reason?: string): Promise<Movement>; setCursor(key: CursorKey, value: string): Promise<void>; /** Fails with `api_key_digest_unique` if the digest is already stored. */ insertApiKey(key: NewApiKeyRow): Promise<ApiKeyRow>; /** * Revoke a key. Revoking one already revoked keeps its first time. Fails * with `NotFoundError` for an unknown id. */ revokeApiKey(id: string, at: Date): Promise<ApiKeyRow>; /** * Record that `replacedBy` replaced key `id` in a rotation, and make `id` * expire at `expiresAt`, or at its own expiry if that is earlier. Fails with * `NotFoundError` for an unknown id. */ replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow>; /** Record that each key was used at its time, keeping the latest per key. Unknown ids are ignored. */ recordApiKeyUse(uses: readonly { readonly id: string; readonly at: Date; }[]): Promise<void>; /** Append one API write audit row (`started` or `finished`). */ insertApiWrite(row: NewApiWriteRow): Promise<ApiWriteRow>; /** Add a watched account. Idempotent: an account already watched keeps its original row. */ addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow>; /** Stop watching an account. Returns false if it was not watched. Its movements and cursor stay. */ removeWatchedAccount(tenantId: string, account: string): Promise<boolean>; /** Insert or replace the sync state for one (tenant, network, source, account). */ recordSyncState(state: SyncStateRow): Promise<void>; /** Append one delivery attempt, then enforce the per-consumer retention bound. */ recordDeliveryAttempt(attempt: NewDeliveryAttempt): Promise<DeliveryAttempt>; /** * Compare-and-set the consumer's position, recording the rewind in the same * transaction. Returns null when the observed position differs from * `expectedSeq`; the caller must retry with the current position. */ rewindConsumer(input: RewindInput): Promise<Rewind | null>; /** Prune an eligible old prefix and record its high-water mark atomically. */ pruneEventsBefore(tenantId: string, olderThan: Date): Promise<PruneEventsResult>; /** Fails with `expectation_reference_unique` if the reference is taken in this tenant. */ insertExpectation(expectation: NewExpectation): Promise<Expectation>; /** Insert multiple expectations atomically. One invalid item fails the whole batch and names its index. */ insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]>; insertSchedule(schedule: NewSchedule): Promise<Schedule>; advanceSchedule(tenantId: string, id: string, through: Date): Promise<boolean>; endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule>; /** * Fails with `expectation_has_allocations` once anything has been allocated * to it. Writes an `expectation.cancelled` event. */ cancelExpectation(tenantId: string, id: string, reason: string): Promise<Expectation>; amendExpectation(tenantId: string, id: string, changes: ExpectationChanges, reason: string): Promise<Expectation>; /** * Allocate part of a movement to an expectation, and update the * expectation's status. Refuses (see `ConstraintName`) a cross-asset, * cross-direction or cross-account allocation, a second allocation for the same pair, a * cancelled expectation, or anything that would over-allocate either side. * The over-allocation checks see every committed allocation, so two * concurrent transactions cannot both spend the same remaining amount. * Writes an `expectation.partially_paid` or `expectation.settled` event * when the status changes. */ allocate(allocation: NewAllocation): Promise<Allocation>; /** Record the engine decision behind this movement's disposition. One row per movement. */ recordDecision(decision: NewDecisionSnapshot): Promise<DecisionRecord>; /** Writes an `exception.opened` event. */ openException(exception: NewException): Promise<ExceptionRecord>; /** Writes an `exception.resolved` or `exception.dismissed` event. */ resolveException(tenantId: string, id: string, resolution: Resolution): Promise<ExceptionRecord>; insertValuations(batch: readonly NewMovementValuation[]): Promise<void>; }",
                 "kind": [
                   "interface"
                 ],
@@ -5839,6 +5839,14 @@
               },
               {
                 "kind": [
+                  "variable",
+                  "variable"
+                ],
+                "name": "DEFAULT_ROTATION_OVERLAP_MS",
+                "type": "number"
+              },
+              {
+                "kind": [
                   "function"
                 ],
                 "name": "firstOf",
@@ -5892,6 +5900,13 @@
               },
               {
                 "kind": [
+                  "class"
+                ],
+                "name": "KeyRotationError",
+                "type": "typeof KeyRotationError"
+              },
+              {
+                "kind": [
                   "variable",
                   "variable"
                 ],
@@ -5899,7 +5914,7 @@
                 "type": "32"
               },
               {
-                "declaration": "export interface Principal { readonly tenantId: string; readonly scopes: ReadonlySet<Scope>; readonly keyId?: string; }",
+                "declaration": "export interface Principal { readonly tenantId: string; readonly scopes: ReadonlySet<Scope>; readonly keyId?: string; /** Requests a minute this key may send, when it sets its own; otherwise the server's default applies. */ readonly ratePerMinute?: number | null; }",
                 "kind": [
                   "interface"
                 ],
@@ -5918,6 +5933,27 @@
                   "type"
                 ],
                 "name": "ProblemCode"
+              },
+              {
+                "kind": [
+                  "class"
+                ],
+                "name": "RateLimiter",
+                "type": "typeof RateLimiter"
+              },
+              {
+                "declaration": "export interface RateLimitOptions { /** * Requests a minute for a key that sets no rate of its own. `0` turns the * default off: only keys with their own rate are limited. */ readonly perMinute: number; /** Milliseconds since the epoch. Defaults to `Date.now`; tests pass a fake clock. */ readonly now?: () => number; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "RateLimitOptions"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
+                "name": "rotateStoredKey",
+                "type": "(store: Store, id: string, options?: { readonly overlapMs?: number; readonly now?: Date; }) => Promise<{ readonly replaced: ApiKeyRow; readonly created: ApiKeyRow; readonly plain: string; }>"
               },
               {
                 "declaration": "export interface RoundRecord { readonly id: string; readonly tenantId: string; readonly account?: string | null; readonly state: RoundState; readonly queuedAt: string; readonly startedAt?: string | null; readonly finishedAt?: string | null; readonly summary?: RoundSummary | null; readonly error?: string | null; }",
@@ -5971,7 +6007,7 @@
                 "type": "readonly [\"read\", \"events\", \"webhooks\", \"expectations\", \"exceptions\", \"journal\", \"accounts\", \"audit\"]"
               },
               {
-                "declaration": "export interface ServerOptions { readonly store: Store; readonly authenticate: Authenticate; /** Passed to Fastify; `false` (the default) for no request log. */ readonly logger?: FastifyServerOptions['logger']; readonly roundRunner?: RoundRunner; }",
+                "declaration": "export interface ServerOptions { readonly store: Store; readonly authenticate: Authenticate; /** Passed to Fastify; `false` (the default) for no request log. */ readonly logger?: FastifyServerOptions['logger']; readonly roundRunner?: RoundRunner; /** * Limit requests per API key with a token bucket, checked after * authentication and before the handler. Absent: no limit at all. */ readonly rateLimit?: RateLimitOptions; }",
                 "kind": [
                   "interface"
                 ],
@@ -5982,7 +6018,7 @@
                   "function"
                 ],
                 "name": "storedKeys",
-                "type": "(store: Store, options?: { readonly flushEveryMs?: number; }) => StoredKeys"
+                "type": "(store: Store, options?: { readonly flushEveryMs?: number; readonly now?: () => Date; }) => StoredKeys"
               },
               {
                 "declaration": "export interface StoredKeys { readonly authenticate: Authenticate; /** Write last-used times not yet stored, and stop the timer. Call on shutdown. */ flush(): Promise<void>; }",

@@ -297,6 +297,26 @@ describe('SqliteStore', () => {
     }
   })
 
+  it('keeps existing API keys without an expiry or a rate across the key-expiry migration', async () => {
+    const filename = freshFile()
+    const db = new Database(filename)
+    registerJournalFunctions(db)
+    const upgrade = MIGRATIONS.findIndex((sql) => sql.includes('ADD COLUMN expires_at'))
+    expect(upgrade).toBeGreaterThan(0)
+    for (const sql of MIGRATIONS.slice(0, upgrade)) db.exec(sql)
+    db.pragma('user_version = ' + upgrade)
+    db.prepare(
+      `INSERT INTO api_keys (id, tenant_id, label, digest, scopes, created_at) VALUES ('old', 't', 'before', ?, '["read"]', 0)`,
+    ).run('e'.repeat(64))
+    db.close()
+    const store = await freshStore(filename)
+    try {
+      expect(await store.findApiKeyByDigest('e'.repeat(64))).toMatchObject({ id: 'old', expiresAt: null, ratePerMinute: null, replacedBy: null })
+    } finally {
+      await store.close()
+    }
+  })
+
   it('preserves dismissed expiries across the expiry index upgrade', async () => {
     const filename = freshFile()
     const db = new Database(filename)

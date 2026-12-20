@@ -5,8 +5,8 @@
  * for another one's records, and a key without a scope gets 403 on the
  * routes that need it (see `scopes.ts`).
  */
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import type { Store } from '@nostro-labs/nostro'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import type { ApiKeyRow, Store } from '@nostro-labs/nostro'
 import { ALL_SCOPES, SCOPES, type Scope } from './scopes.js'
 
 export { ALL_SCOPES, SCOPES, type Scope } from './scopes.js'
@@ -21,12 +21,14 @@ export interface Principal {
   readonly tenantId: string
   readonly scopes: ReadonlySet<Scope>
   readonly keyId?: string
+  /** Requests a minute this key may send, when it sets its own; otherwise the server's default applies. */
+  readonly ratePerMinute?: number | null
 }
 
 const keyLabels = new WeakMap<Principal, string | null>()
 export const principalLabel = (p: Principal | undefined): string | null => (p === undefined ? null : (keyLabels.get(p) ?? null))
 
-/** Returns the principal a bearer token belongs to, or `null`. A wrong and a revoked key both return `null`. */
+/** Returns the principal a bearer token belongs to, or `null`. A wrong, a revoked and an expired key all return `null`. */
 export type Authenticate = (token: string) => Principal | null | Promise<Principal | null>
 
 /** Shorter keys can be guessed; generate them with `openssl rand -hex 32`. */
@@ -113,12 +115,15 @@ export interface StoredKeys {
 
 /**
  * Authenticate with keys kept in the store. Each request looks its key up by
- * digest, so a revoked key is refused on the very next request: there is no
- * cache to wait out. Last-used times are kept in memory, the latest per key,
+ * digest, so a revoked key is refused on the very next request, and an
+ * expired one from the moment it expires: there is no cache to wait out. An
+ * expired key is refused exactly as a wrong one is, so the caller learns
+ * nothing from the refusal. Last-used times are kept in memory, the latest per key,
  * and written in one batch every `flushEveryMs` (a minute by default), so a
  * busy key costs one write a minute, not one per request.
  */
-export function storedKeys(store: Store, options: { readonly flushEveryMs?: number } = {}): StoredKeys {
+export function storedKeys(store: Store, options: { readonly flushEveryMs?: number; readonly now?: () => Date } = {}): StoredKeys {
+  const now = options.now ?? (() => new Date())
   const pending = new Map<string, Date>()
 
   const flush = async (): Promise<void> => {
@@ -142,8 +147,15 @@ export function storedKeys(store: Store, options: { readonly flushEveryMs?: numb
   const authenticate: Authenticate = async (token) => {
     const row = await store.findApiKeyByDigest(keyDigest(token))
     if (row === null || row.revokedAt !== null) return null
-    pending.set(row.id, new Date())
-    const principal: Principal = { tenantId: row.tenantId, scopes: new Set(row.scopes.filter(isScope)), keyId: row.id }
+    const at = now()
+    if (row.expiresAt !== null && row.expiresAt.getTime() <= at.getTime()) return null
+    pending.set(row.id, at)
+    const principal: Principal = {
+      tenantId: row.tenantId,
+      scopes: new Set(row.scopes.filter(isScope)),
+      keyId: row.id,
+      ratePerMinute: row.ratePerMinute,
+    }
     keyLabels.set(principal, row.label)
     return principal
   }
@@ -155,6 +167,56 @@ export function storedKeys(store: Store, options: { readonly flushEveryMs?: numb
       await flush()
     },
   }
+}
+
+/** How long a rotated key keeps working beside its replacement, unless told otherwise: 24 hours. */
+export const DEFAULT_ROTATION_OVERLAP_MS = 24 * 60 * 60 * 1000
+
+export class KeyRotationError extends Error {
+  constructor(
+    public readonly code: 'not_found' | 'revoked' | 'expired',
+    message: string,
+  ) {
+    super(message)
+    this.name = 'KeyRotationError'
+  }
+}
+
+/**
+ * Replace a stored key. The new key has the old one's tenant, label, scopes
+ * and rate; the old one keeps working for `overlapMs` and then expires (or at
+ * its own expiry, if that is sooner). A revoked or expired key cannot be
+ * rotated. Returns the new key's row and its plain key, which is never stored.
+ */
+export async function rotateStoredKey(
+  store: Store,
+  id: string,
+  options: { readonly overlapMs?: number; readonly now?: Date } = {},
+): Promise<{ readonly replaced: ApiKeyRow; readonly created: ApiKeyRow; readonly plain: string }> {
+  const now = options.now ?? new Date()
+  const overlapMs = options.overlapMs ?? DEFAULT_ROTATION_OVERLAP_MS
+  if (!Number.isFinite(overlapMs) || overlapMs < 0) throw new Error('The overlap must be zero or more.')
+  const plain = generatePlainApiKey()
+  return store.transaction(async (tx) => {
+    const old = (await tx.listApiKeys()).find((k) => k.id === id)
+    if (old === undefined) throw new KeyRotationError('not_found', `No key with id ${id}.`)
+    if (old.revokedAt !== null) throw new KeyRotationError('revoked', `Key ${id} is revoked; create a new key instead.`)
+    if (old.expiresAt !== null && old.expiresAt.getTime() <= now.getTime()) {
+      throw new KeyRotationError('expired', `Key ${id} has expired; create a new key instead.`)
+    }
+    const created = await tx.insertApiKey({
+      id: randomUUID(),
+      tenantId: old.tenantId,
+      label: old.label,
+      digest: keyDigest(plain),
+      scopes: old.scopes,
+      createdAt: now,
+      expiresAt: null,
+      ratePerMinute: old.ratePerMinute,
+    })
+    const replaced = await tx.replaceApiKey(old.id, created.id, new Date(now.getTime() + overlapMs))
+    return { replaced, created, plain }
+  })
 }
 
 /** Try each authenticator in turn; the first that knows the key decides. */

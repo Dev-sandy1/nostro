@@ -63,6 +63,8 @@ export class HttpProblem extends Error {
     public readonly status: number,
     public readonly code: ProblemCode,
     detail: string,
+    /** Response headers to send with the problem, e.g. `retry-after` on a 429. */
+    public readonly headers: Readonly<Record<string, string>> = {},
   ) {
     super(detail)
     this.name = 'HttpProblem'

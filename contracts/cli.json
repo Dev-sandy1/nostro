@@ -878,6 +878,9 @@
         "db": {
           "type": "string"
         },
+        "expires": {
+          "type": "string"
+        },
         "help": {
           "short": "h",
           "type": "boolean"
@@ -888,7 +891,13 @@
         "label": {
           "type": "string"
         },
+        "overlap": {
+          "type": "string"
+        },
         "profile": {
+          "type": "string"
+        },
+        "rate": {
           "type": "string"
         },
         "scopes": {
@@ -898,10 +907,10 @@
           "type": "string"
         }
       },
-      "summary": "Create, list and revoke the API keys serve accepts from its store",
+      "summary": "Create, list, rotate and revoke the API keys serve accepts from its store",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<create|list|revoke> [options]"
+      "usage": "<create|list|rotate|revoke> [options]"
     },
     {
       "name": "load",
@@ -1630,6 +1639,9 @@
           "type": "string"
         },
         "api": {
+          "type": "string"
+        },
+        "api-rate": {
           "type": "string"
         },
         "burst": {

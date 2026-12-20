@@ -217,7 +217,7 @@ export interface TenantScopedStore {
 
 type Run = <R extends QueryResultRow>(sql: string, params?: readonly unknown[]) => Promise<R[]>
 
-const tenantlessMethods = new Set(['findApiKeyByDigest', 'revokeApiKey', 'recordApiKeyUse', 'migrate', 'schemaVersion', 'checkSchema', 'close', 'transaction', 'forTenant', 'listTenants'])
+const tenantlessMethods = new Set(['findApiKeyByDigest', 'revokeApiKey', 'replaceApiKey', 'recordApiKeyUse', 'migrate', 'schemaVersion', 'checkSchema', 'close', 'transaction', 'forTenant', 'listTenants'])
 
 function tenantOf(method: string, args: readonly unknown[]): string | undefined {
   if (tenantlessMethods.has(method)) return undefined
@@ -896,6 +896,9 @@ interface ApiKeyDbRow {
   created_at: Date
   revoked_at: Date | null
   last_used_at: Date | null
+  expires_at: Date | null
+  rate_per_minute: number | null
+  replaced_by: string | null
 }
 interface WatchedDbRow {
   tenant_id: string
@@ -925,6 +928,9 @@ const toApiKey = (r: ApiKeyDbRow): ApiKeyRow => ({
   createdAt: r.created_at,
   revokedAt: r.revoked_at,
   lastUsedAt: r.last_used_at,
+  expiresAt: r.expires_at ?? null,
+  ratePerMinute: r.rate_per_minute ?? null,
+  replacedBy: r.replaced_by ?? null,
 })
 const toWatched = (r: WatchedDbRow): WatchedAccountRow => ({ tenantId: r.tenant_id, account: r.account, source: r.source, addedAt: r.added_at })
 const toSyncState = (r: SyncDbRow): SyncStateRow => ({
@@ -1132,8 +1138,8 @@ class PgTx extends PgReader implements StoreTx {
     await this.run(`SAVEPOINT ${savepoint}`)
     try {
       await this.run(
-        `INSERT INTO ${this.s}.api_keys (id, tenant_id, label, digest, scopes, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
-        [input.id, input.tenantId, input.label, input.digest, JSON.stringify([...input.scopes]), input.createdAt],
+        `INSERT INTO ${this.s}.api_keys (id, tenant_id, label, digest, scopes, created_at, expires_at, rate_per_minute) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [input.id, input.tenantId, input.label, input.digest, JSON.stringify([...input.scopes]), input.createdAt, input.expiresAt ?? null, input.ratePerMinute ?? null],
       )
       await this.run(`RELEASE SAVEPOINT ${savepoint}`)
     } catch (err) {
@@ -1177,6 +1183,19 @@ class PgTx extends PgReader implements StoreTx {
       if (row.revoked_at === null) {
         await run(`UPDATE ${this.s}.api_keys SET revoked_at = $2 WHERE id = $1`, [id, at])
       }
+      const [updated] = await run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = $1`, [id])
+      return toApiKey(updated!)
+    })
+  }
+
+  async replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow> {
+    return this.keyAdmin(async (run) => {
+      const [row] = await run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = $1 FOR UPDATE`, [id])
+      if (row === undefined) throw new NotFoundError('api_key', id)
+      await run(
+        `UPDATE ${this.s}.api_keys SET replaced_by = $2, expires_at = LEAST(COALESCE(expires_at, $3), $3) WHERE id = $1`,
+        [id, replacedBy, expiresAt],
+      )
       const [updated] = await run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = $1`, [id])
       return toApiKey(updated!)
     })
