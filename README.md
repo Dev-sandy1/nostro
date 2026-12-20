@@ -51,8 +51,11 @@ That code is wrong in at least six ways, and every one of them is a real inciden
 - A restart that re-reads from an older cursor re-applies payments it had already applied.
 
 [examples/before-after](./examples/before-after) runs a careful version of this code and nostro over
-the same payments, and shows what each concludes. [examples/invoicing](./examples/invoicing) is a
-small web app that creates invoices, settles them from signed webhooks, and shows the full flow.
+the same payments, and shows what each concludes. [examples/invoicing](./examples/invoicing) is an
+invoicing app that runs beside `nostro serve` as its own process: it creates invoices over the HTTP
+API, shows the payer the memo and `M...` address to use, and settles invoices from signed webhooks,
+kept in its own SQLite file. `npm start` runs it offline against recorded Horizon responses, or
+against testnet.
 
 nostro is the layer that gets this right once, so each product doesn't re-derive it badly.
 

@@ -5,6 +5,14 @@ before 1.0, a minor version may change the API.
 
 ## Unreleased
 
+- **examples/invoicing is rebuilt as two processes (#261).** `nostro serve`, and an app that uses
+  `@nostro-labs/client` over `node:http`, receives the webhooks, and keeps invoices and handled event
+  ids in its own SQLite file. The event id and the status change are written in one transaction, and
+  a late or replayed event never moves an invoice back. A Horizon stand-in serves recorded responses,
+  so it runs offline; the README shows how to use testnet instead. `npm start` runs everything and
+  Ctrl-C stops it. CI runs the README's commands and the smoke test from the packed packages
+  (`scripts/check-invoicing-example.mjs`). This fixes the old example's invalid account checksum,
+  its use of `partial` where the status is `partially_paid`, and invoices kept in memory.
 - **Stellar RPC source for SEP-41 token movements.** `RpcTokenEventsSource` reads `getEvents` from
   a Stellar RPC endpoint, decodes base64 XDR without a new runtime dependency, and normalises
   `transfer`, `mint`, `burn` and `clawback` events into the same `Movement` records as Horizon. It is
