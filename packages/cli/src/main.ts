@@ -25,6 +25,7 @@ import { amend } from './commands/amend.js'
 import { exportJournal } from './commands/export.js'
 import { journalCommand } from './commands/journal.js'
 import { migrate } from './commands/migrate.js'
+import { backup } from './commands/backup.js'
 import { movements } from './commands/movements.js'
 import { open } from './commands/open.js'
 import { post } from './commands/post.js'
@@ -47,6 +48,7 @@ import { clean, write } from './io.js'
 
 export const COMMANDS: readonly Command[] = [
   migrate,
+  backup,
   keys,
   sync,
   entity,

@@ -916,6 +916,16 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
       RAISE EXCEPTION 'the event log is append-only' USING ERRCODE = 'check_violation';
     END $$;
   `,
+  // Tenant-local sequence indexes keep paginated lists bounded by the tenant.
+  (s) => `
+    CREATE INDEX IF NOT EXISTS movements_tenant_seq ON ${s}.movements (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS expectations_tenant_seq ON ${s}.expectations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS allocations_tenant_seq ON ${s}.allocations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS decisions_tenant_seq ON ${s}.decisions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS exceptions_tenant_seq ON ${s}.exceptions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS journal_entries_tenant_seq ON ${s}.journal_entries (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS refund_links_tenant_seq ON ${s}.refund_links (tenant_id, seq);
+  `,
 ]
 
 export const SCHEMA_LISTS = {

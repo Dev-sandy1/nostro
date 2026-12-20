@@ -705,6 +705,34 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
          END IF;
        END`,
   ],
+  (s) => [
+    `ALTER TABLE ${s}.allocations
+       ADD CONSTRAINT allocations_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT allocations_expectation_fk FOREIGN KEY (expectation_id) REFERENCES ${s}.expectations(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.decisions
+       ADD CONSTRAINT decisions_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.exceptions
+       ADD CONSTRAINT exceptions_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT exceptions_expectation_fk FOREIGN KEY (expectation_id) REFERENCES ${s}.expectations(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.journal_entries
+       ADD CONSTRAINT journal_entries_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.journal_lines
+       ADD CONSTRAINT journal_lines_entry_fk FOREIGN KEY (entry_id) REFERENCES ${s}.journal_entries(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT journal_lines_expectation_fk FOREIGN KEY (expectation_id) REFERENCES ${s}.expectations(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT journal_lines_exception_fk FOREIGN KEY (exception_id) REFERENCES ${s}.exceptions(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.refund_links
+       ADD CONSTRAINT refund_links_credit_fk FOREIGN KEY (credit_movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT refund_links_refund_fk FOREIGN KEY (refund_movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT`,
+  ],
+  (s) => [
+    `CREATE INDEX movements_tenant_seq ON ${s}.movements (tenant_id, seq)`,
+    `CREATE INDEX expectations_tenant_seq ON ${s}.expectations (tenant_id, seq)`,
+    `CREATE INDEX allocations_tenant_seq ON ${s}.allocations (tenant_id, seq)`,
+    `CREATE INDEX decisions_tenant_seq ON ${s}.decisions (tenant_id, seq)`,
+    `CREATE INDEX exceptions_tenant_seq ON ${s}.exceptions (tenant_id, seq)`,
+    `CREATE INDEX journal_entries_tenant_seq ON ${s}.journal_entries (tenant_id, seq)`,
+    `CREATE INDEX refund_links_tenant_seq ON ${s}.refund_links (tenant_id, seq)`,
+  ],
 ]
 
 export const SCHEMA_LISTS = {
