@@ -15,6 +15,45 @@ export interface HorizonBalanceSourceOptions {
   readonly network: string
 }
 
+async supplies(account: string): Promise<readonly AssetSupply[]> {
+  const supplies: AssetSupply[] = []
+  let cursor: string | undefined
+
+  for (;;) {
+    const page = await this.client.page<HorizonAssetRecord>('/assets', {
+      asset_issuer: account,
+      limit: '200',
+      order: 'asc',
+      cursor,
+    })
+
+    for (const record of page.records) {
+      const id = asset(record.asset_code, record.asset_issuer)
+      const b = record.balances ?? {}
+      const amount = (value: string | undefined) => Money.parse(value ?? '0', id)
+      const accounts = amount(b.authorized)
+        .add(amount(b.authorized_to_maintain_liabilities))
+        .add(amount(b.unauthorized))
+      const claimableBalances = amount(record.claimable_balances_amount)
+      const pools = amount(record.liquidity_pools_amount)
+      const contracts = amount(record.contracts_amount)
+
+      supplies.push({
+        asset: id,
+        accounts,
+        claimableBalances,
+        pools,
+        contracts,
+        outstanding: accounts.add(claimableBalances).add(pools).add(contracts),
+        ledger: page.latestLedger,
+      })
+    }
+
+    if (page.lastCursor === null || page.records.length < 200) return supplies
+    cursor = page.lastCursor
+  }
+}
+
 export class HorizonBalanceSource implements BalanceSource {
   readonly network: string
   private readonly client: HorizonClient
