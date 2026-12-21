@@ -96,7 +96,7 @@
               "type": "string"
             },
             "runningBalance": {
-              "description": "Signed decimal string; positive = debit balance.",
+              "description": "Signed exact decimal string with the asset's full precision; positive = debit balance.",
               "type": "string"
             },
             "seq": {
@@ -107,6 +107,17 @@
                 "debit",
                 "credit"
               ]
+            },
+            "txHash": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The Stellar transaction of the movement the entry posts; null for a manual entry."
             }
           },
           "required": [
@@ -120,6 +131,7 @@
             "amount",
             "asset",
             "movementId",
+            "txHash",
             "runningBalance"
           ],
           "type": "object"
@@ -133,6 +145,7 @@
               "type": "string"
             },
             "closingBalance": {
+              "description": "Signed exact decimal string with the asset's full precision; positive = debit balance.",
               "type": "string"
             },
             "lines": {
@@ -142,6 +155,7 @@
               "type": "array"
             },
             "openingBalance": {
+              "description": "Signed exact decimal string with the asset's full precision; positive = debit balance.",
               "type": "string"
             }
           },
@@ -979,6 +993,9 @@
               },
               "type": "array"
             },
+            "paymentsApplied": {
+              "$ref": "#/components/schemas/PaymentsApplied"
+            },
             "sections": {
               "items": {
                 "$ref": "#/components/schemas/BalanceSheetSection"
@@ -992,7 +1009,8 @@
             "consolidated",
             "eliminations",
             "currentEarnings",
-            "sections"
+            "sections",
+            "paymentsApplied"
           ],
           "type": "object"
         },
@@ -1008,6 +1026,7 @@
                     "type": "string"
                   },
                   "balance": {
+                    "description": "Signed exact decimal string with the asset's full precision; positive = debit balance.",
                     "type": "string"
                   }
                 },
@@ -1126,6 +1145,102 @@
           },
           "required": [
             "reason"
+          ],
+          "type": "object"
+        },
+        "ChartOfAccounts": {
+          "additionalProperties": false,
+          "properties": {
+            "cash": {
+              "description": "The cash account template; {network} and {account} are filled in per wallet.",
+              "type": "string"
+            },
+            "clawback": {
+              "type": "string"
+            },
+            "conversion": {
+              "type": "string"
+            },
+            "customer_credit": {
+              "type": "string"
+            },
+            "deposit_clearing": {
+              "type": "string"
+            },
+            "due_from": {
+              "type": "string"
+            },
+            "due_to": {
+              "type": "string"
+            },
+            "in_transit": {
+              "type": "string"
+            },
+            "issued": {
+              "type": "string"
+            },
+            "network_fees": {
+              "type": "string"
+            },
+            "opening_balance": {
+              "type": "string"
+            },
+            "other": {
+              "type": "string"
+            },
+            "payable": {
+              "type": "string"
+            },
+            "receivable": {
+              "type": "string"
+            },
+            "redemption_payable": {
+              "type": "string"
+            },
+            "refund_clearing": {
+              "type": "string"
+            },
+            "rules": {
+              "items": {
+                "$ref": "#/components/schemas/PostingRule"
+              },
+              "type": "array"
+            },
+            "unapplied": {
+              "type": "string"
+            },
+            "uncategorized_expense": {
+              "type": "string"
+            },
+            "uncategorized_income": {
+              "type": "string"
+            },
+            "unexplained": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cash",
+            "issued",
+            "receivable",
+            "payable",
+            "customer_credit",
+            "unapplied",
+            "unexplained",
+            "network_fees",
+            "uncategorized_income",
+            "uncategorized_expense",
+            "conversion",
+            "refund_clearing",
+            "deposit_clearing",
+            "redemption_payable",
+            "clawback",
+            "due_to",
+            "due_from",
+            "in_transit",
+            "opening_balance",
+            "other",
+            "rules"
           ],
           "type": "object"
         },
@@ -2317,6 +2432,362 @@
           ],
           "type": "object"
         },
+        "GainsReport": {
+          "properties": {
+            "account": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "asset": {
+              "type": "string"
+            },
+            "disposals": {
+              "items": {
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "amount": {
+                    "type": "string"
+                  },
+                  "cost": {
+                    "type": "string"
+                  },
+                  "entityId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "gain": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "lotsUsed": {
+                    "items": {
+                      "$ref": "#/components/schemas/LotSlice"
+                    },
+                    "type": "array"
+                  },
+                  "missingCostAmount": {
+                    "type": "string"
+                  },
+                  "movementId": {
+                    "type": "string"
+                  },
+                  "occurredAt": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "proceeds": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "movementId",
+                  "occurredAt",
+                  "account",
+                  "entityId",
+                  "amount",
+                  "proceeds",
+                  "cost",
+                  "gain",
+                  "missingCostAmount",
+                  "lotsUsed"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "entityId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "from": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "method": {
+              "enum": [
+                "fifo",
+                "lifo"
+              ]
+            },
+            "openLots": {
+              "items": {
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "costKnown": {
+                    "type": "boolean"
+                  },
+                  "entityId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "movementId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "occurredAt": {
+                    "description": "When the lot was first acquired.",
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "openingId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "originalAmount": {
+                    "type": "string"
+                  },
+                  "originalCost": {
+                    "type": "string"
+                  },
+                  "remainingAmount": {
+                    "type": "string"
+                  },
+                  "remainingCost": {
+                    "type": "string"
+                  },
+                  "transferredBy": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The credit of the own transfer that brought the lot to this wallet."
+                  }
+                },
+                "required": [
+                  "movementId",
+                  "openingId",
+                  "transferredBy",
+                  "occurredAt",
+                  "account",
+                  "entityId",
+                  "originalAmount",
+                  "remainingAmount",
+                  "originalCost",
+                  "remainingCost",
+                  "costKnown"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "realizedGain": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Null when a disposal had no proceeds or took a lot of unknown cost."
+            },
+            "reportingAsset": {
+              "type": "string"
+            },
+            "tenantId": {
+              "type": "string"
+            },
+            "to": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "totalCost": {
+              "type": "string"
+            },
+            "totalProceeds": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "transfers": {
+              "items": {
+                "properties": {
+                  "amount": {
+                    "type": "string"
+                  },
+                  "cost": {
+                    "type": "string"
+                  },
+                  "creditMovementId": {
+                    "type": "string"
+                  },
+                  "debitMovementId": {
+                    "type": "string"
+                  },
+                  "fromAccount": {
+                    "type": "string"
+                  },
+                  "lotsMoved": {
+                    "items": {
+                      "$ref": "#/components/schemas/LotSlice"
+                    },
+                    "type": "array"
+                  },
+                  "missingCostAmount": {
+                    "type": "string"
+                  },
+                  "occurredAt": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "toAccount": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "debitMovementId",
+                  "creditMovementId",
+                  "occurredAt",
+                  "fromAccount",
+                  "toAccount",
+                  "amount",
+                  "cost",
+                  "missingCostAmount",
+                  "lotsMoved"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "unvaluedCreditIds": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "unvaluedCredits": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "unvaluedOpenings": {
+              "items": {
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "amount": {
+                    "type": "string"
+                  },
+                  "network": {
+                    "type": "string"
+                  },
+                  "occurredAt": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "openingId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "openingId",
+                  "account",
+                  "network",
+                  "occurredAt",
+                  "amount"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "tenantId",
+            "entityId",
+            "account",
+            "asset",
+            "reportingAsset",
+            "method",
+            "from",
+            "to",
+            "realizedGain",
+            "totalProceeds",
+            "totalCost",
+            "unvaluedCredits",
+            "unvaluedCreditIds",
+            "unvaluedOpenings",
+            "openLots",
+            "disposals",
+            "transfers"
+          ],
+          "type": "object"
+        },
         "IncomeStatementLine": {
           "properties": {
             "account": {
@@ -2708,6 +3179,17 @@
                 "other"
               ]
             },
+            "rule": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The posting rule that chose the account: its label, or `#<index>` for a rule without one; null when the chart was used (issue #212)."
+            },
             "side": {
               "enum": [
                 "debit",
@@ -2841,6 +3323,52 @@
             "subjectId",
             "createdAt",
             "data"
+          ],
+          "type": "object"
+        },
+        "LotSlice": {
+          "properties": {
+            "acquiredAt": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "amount": {
+              "type": "string"
+            },
+            "cost": {
+              "type": "string"
+            },
+            "costKnown": {
+              "type": "boolean"
+            },
+            "lotMovementId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lotOpeningId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "lotMovementId",
+            "lotOpeningId",
+            "acquiredAt",
+            "amount",
+            "cost",
+            "costKnown"
           ],
           "type": "object"
         },
@@ -3332,6 +3860,59 @@
           ],
           "type": "object"
         },
+        "PaymentsApplied": {
+          "description": "The chart's receivable and payable accounts, kept out of the sections: nostro books the payment side of them.",
+          "properties": {
+            "accounts": {
+              "items": {
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "asset": {
+                    "type": "string"
+                  },
+                  "balance": {
+                    "description": "Signed exact decimal string with the asset's full precision; positive = debit balance.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "Where the balance counts in the balance check.",
+                    "enum": [
+                      "asset",
+                      "liability",
+                      "equity"
+                    ]
+                  },
+                  "role": {
+                    "enum": [
+                      "receivable",
+                      "payable"
+                    ]
+                  }
+                },
+                "required": [
+                  "account",
+                  "role",
+                  "kind",
+                  "asset",
+                  "balance"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "note": {
+              "description": "One line that explains the section, to print with it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "note",
+            "accounts"
+          ],
+          "type": "object"
+        },
         "PeriodCheckOpenMoney": {
           "properties": {
             "amount": {
@@ -3547,6 +4128,72 @@
           ],
           "type": "object"
         },
+        "PostingRule": {
+          "additionalProperties": false,
+          "properties": {
+            "account": {
+              "type": "string"
+            },
+            "account_code": {
+              "type": "string"
+            },
+            "asset": {
+              "type": "string"
+            },
+            "counterparty": {
+              "type": "string"
+            },
+            "direction": {
+              "enum": [
+                "credit",
+                "debit"
+              ]
+            },
+            "expectationRefPrefix": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "metadataKey": {
+              "type": "string"
+            },
+            "metadataValue": {
+              "type": "string"
+            },
+            "role": {
+              "enum": [
+                "cash",
+                "issued",
+                "receivable",
+                "payable",
+                "unapplied",
+                "customer_credit",
+                "unexplained",
+                "network_fees",
+                "uncategorized_income",
+                "uncategorized_expense",
+                "conversion",
+                "refund_clearing",
+                "deposit_clearing",
+                "redemption_payable",
+                "clawback",
+                "due_to",
+                "due_from",
+                "in_transit",
+                "opening_balance",
+                "other"
+              ]
+            }
+          },
+          "required": [
+            "account_code"
+          ],
+          "type": "object"
+        },
         "Problem": {
           "additionalProperties": false,
           "properties": {
@@ -3579,6 +4226,8 @@
                 "not_payable",
                 "expectation_closed",
                 "journal_already_reversed",
+                "chart_conflict",
+                "unclassified_account",
                 "too_many_requests"
               ]
             },
@@ -3806,9 +4455,10 @@
                 "properties": {
                   "accountEffects": {
                     "additionalProperties": {
-                      "description": "Signed bigint as a decimal string; positive = net debit.",
+                      "description": "Signed exact decimal string with the asset's full precision; positive = net debit.",
                       "type": "string"
                     },
+                    "description": "Keyed by account and asset joined with U+0000.",
                     "type": "object"
                   },
                   "description": {
@@ -3817,6 +4467,29 @@
                   "effectiveAt": {
                     "format": "date-time",
                     "type": "string"
+                  },
+                  "effects": {
+                    "items": {
+                      "properties": {
+                        "account": {
+                          "type": "string"
+                        },
+                        "amount": {
+                          "description": "Signed exact decimal string; positive = net debit.",
+                          "type": "string"
+                        },
+                        "asset": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "account",
+                        "asset",
+                        "amount"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
                   },
                   "id": {
                     "type": "string"
@@ -3850,7 +4523,8 @@
                   "effectiveAt",
                   "description",
                   "movementId",
-                  "accountEffects"
+                  "accountEffects",
+                  "effects"
                 ],
                 "type": "object"
               },
@@ -4443,6 +5117,53 @@
           ],
           "type": "object"
         },
+        "TenantChart": {
+          "additionalProperties": false,
+          "properties": {
+            "chart": {
+              "$ref": "#/components/schemas/ChartOfAccounts"
+            },
+            "createdAt": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The stored version; null when the tenant has stored no chart and the default applies."
+            }
+          },
+          "required": [
+            "version",
+            "note",
+            "createdAt",
+            "chart"
+          ],
+          "type": "object"
+        },
         "TrialBalanceLine": {
           "properties": {
             "account": {
@@ -4452,15 +5173,15 @@
               "type": "string"
             },
             "netBalance": {
-              "description": "Signed decimal string; positive = debit balance.",
+              "description": "Signed exact decimal string with the asset's full precision; positive = debit balance.",
               "type": "string"
             },
             "totalCredits": {
-              "description": "Decimal string.",
+              "description": "Exact decimal string with the asset's full precision, e.g. \"100.0000000\".",
               "type": "string"
             },
             "totalDebits": {
-              "description": "Decimal string.",
+              "description": "Exact decimal string with the asset's full precision, e.g. \"100.0000000\".",
               "type": "string"
             }
           },
@@ -4482,6 +5203,7 @@
                     "type": "string"
                   },
                   "net": {
+                    "description": "Signed exact decimal string with the asset's full precision; positive = debit balance.",
                     "type": "string"
                   }
                 },
@@ -5380,6 +6102,90 @@
             }
           ],
           "summary": "List API write audit entries for the caller tenant"
+        }
+      },
+      "/v1/chart": {
+        "get": {
+          "operationId": "getChart",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/TenantChart"
+                  }
+                }
+              },
+              "description": "OK"
+            },
+            "400": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "The request was malformed: an unknown or invalid parameter or field (`invalid_request`)."
+            },
+            "401": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "No valid API key (`unauthorized`)."
+            },
+            "403": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
+            "500": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "Something failed inside the server (`internal`); the detail says nothing more."
+            }
+          },
+          "security": [
+            {
+              "apiKey": [
+                "read"
+              ]
+            }
+          ],
+          "summary": "The tenant's chart of accounts: the latest stored version, or the default with version null (issue #213). Change it with `nostro chart set`."
         }
       },
       "/v1/chart/move": {
@@ -11616,7 +12422,7 @@
       },
       "/v1/reports/balance-sheet": {
         "get": {
-          "description": "Groups accounts by kind and adds a computed current-earnings line. One column per asset — no cross-asset arithmetic. `receivable` and `payable` normally run credit balances inside nostro; see docs/journal.md.",
+          "description": "Groups accounts by kind and adds a computed current-earnings line. One column per asset — no cross-asset arithmetic. The receivable and payable accounts appear in their own `paymentsApplied` section, with a note: nostro books the payment side of them. Amounts are exact decimal strings with the asset's full precision. A code with no standard prefix and no kind is refused with 422.",
           "operationId": "balanceSheet",
           "parameters": [
             {
@@ -11704,6 +12510,16 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "422": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "An account code has no standard prefix and no kind (`unclassified_account`); every such code is listed. Start the server with `accountKinds` (`nostro serve --kinds <file.json>`)."
             },
             "429": {
               "content": {
@@ -11873,6 +12689,163 @@
           "summary": "Journal entries that changed a report between two knownAt snapshots"
         }
       },
+      "/v1/reports/gains": {
+        "get": {
+          "description": "Lots are worked out from the full history of the asset, then filtered to the wallet, entity and period asked for. A transfer between two wallets of the same entity moves lots with their original dates and costs and realises no gain; a transfer between entities is a disposal and a new lot. Each wallet opening opens a lot dated at the opening, of unknown cost (listed in `unvaluedOpenings`); the command line takes opening costs with `--opening-costs`. Amounts are exact decimal strings. Bookkeeping only, not tax advice.",
+          "operationId": "gainsReport",
+          "parameters": [
+            {
+              "description": "`native` or `CODE:ISSUER`.",
+              "in": "query",
+              "name": "asset",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "description": "Only this wallet.",
+              "in": "query",
+              "name": "account",
+              "required": false,
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "description": "Lot matching method; default fifo. Anything else is refused with 400.",
+              "in": "query",
+              "name": "method",
+              "required": false,
+              "schema": {
+                "enum": [
+                  "fifo",
+                  "lifo"
+                ]
+              }
+            },
+            {
+              "description": "Period start (inclusive).",
+              "in": "query",
+              "name": "from",
+              "required": false,
+              "schema": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            {
+              "description": "Period end (exclusive); lots are as of this instant.",
+              "in": "query",
+              "name": "to",
+              "required": false,
+              "schema": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            {
+              "description": "Currency of the valuations; default: the valuations' own.",
+              "in": "query",
+              "name": "reportingAsset",
+              "required": false,
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "description": "Only wallets belonging to this entity.",
+              "in": "query",
+              "name": "entityId",
+              "required": false,
+              "schema": {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/GainsReport"
+                  }
+                }
+              },
+              "description": "OK"
+            },
+            "400": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "The request was malformed: an unknown or invalid parameter or field (`invalid_request`)."
+            },
+            "401": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "No valid API key (`unauthorized`)."
+            },
+            "403": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
+            "500": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "Something failed inside the server (`internal`); the detail says nothing more."
+            }
+          },
+          "security": [
+            {
+              "apiKey": [
+                "read"
+              ]
+            }
+          ],
+          "summary": "Realised gains and open lots for one asset"
+        }
+      },
       "/v1/reports/income": {
         "get": {
           "description": "Lists income and expense accounts and computes a net result per asset.",
@@ -11960,6 +12933,16 @@
                 }
               },
               "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "422": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "An account code has no standard prefix and no kind (`unclassified_account`); every such code is listed. Start the server with `accountKinds` (`nostro serve --kinds <file.json>`)."
             },
             "429": {
               "content": {
@@ -12100,7 +13083,7 @@
       },
       "/v1/reports/ledger": {
         "get": {
-          "description": "Lists every line posted to an account for a given asset, with a running balance after each line.",
+          "description": "Lists every line posted to an account for a given asset, with a running balance after each line and the transaction hash of its movement. Amounts are exact decimal strings.",
           "operationId": "accountLedger",
           "parameters": [
             {

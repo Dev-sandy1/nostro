@@ -1,23 +1,25 @@
 import type { AccountOpening, NewAccountOpening, NewJournalLine } from '../model/index.js'
 import type { Store, StoreTx } from '../store/index.js'
-import { DEFAULT_CHART } from './chart.js'
+import type { ChartOfAccounts } from './chart.js'
+import { cashAccount } from './chart.js'
+import { chartForPosting } from './post.js'
 import { cursorAfterLedger } from '../sources/horizon/records.js'
 
 const OPENING_SOURCES = ['horizon', 'horizon-fees'] as const
 
-async function postOpeningEntry(tx: StoreTx, opening: AccountOpening): Promise<void> {
+async function postOpeningEntry(tx: StoreTx, opening: AccountOpening, chart: ChartOfAccounts): Promise<void> {
   const lines: NewJournalLine[] = []
   for (const balance of opening.balances) {
     lines.push(
       {
-        account: DEFAULT_CHART.cash(opening.network, opening.account),
+        account: cashAccount(chart.cash, opening.network, opening.account),
         role: 'cash',
         side: 'debit',
         amount: balance.amount,
         accrual: false,
       },
       {
-        account: DEFAULT_CHART.opening_balance,
+        account: chart.opening_balance,
         role: 'opening_balance',
         side: 'credit',
         amount: balance.amount,
@@ -34,8 +36,19 @@ async function postOpeningEntry(tx: StoreTx, opening: AccountOpening): Promise<v
   })
 }
 
-export async function openAccount(store: Store, input: NewAccountOpening): Promise<AccountOpening> {
+/**
+ * Record a wallet's balances when nostro starts watching it, and post them
+ * against `opening_balance`. The codes come from the tenant's stored chart,
+ * read in the same transaction, or the default chart when it has none; a
+ * `chart` that differs from the stored one is refused with `chart_conflict`.
+ */
+export async function openAccount(
+  store: Store,
+  input: NewAccountOpening,
+  options: { readonly chart?: ChartOfAccounts } = {},
+): Promise<AccountOpening> {
   return store.transaction(async (tx) => {
+    const { chart } = await chartForPosting(tx, input.tenantId, options)
     const opening = await tx.insertAccountOpening(input)
     const cursor = cursorAfterLedger(opening.ledger)
     for (const source of OPENING_SOURCES) {
@@ -44,7 +57,7 @@ export async function openAccount(store: Store, input: NewAccountOpening): Promi
         cursor,
       )
     }
-    await postOpeningEntry(tx, opening)
+    await postOpeningEntry(tx, opening, chart)
     return opening
   })
 }

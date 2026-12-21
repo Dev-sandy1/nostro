@@ -22,7 +22,7 @@
  */
 import type { InternalTransferLink, LineRole, Movement } from '../model/index.js'
 import type { Store } from '../store/index.js'
-import { scanEntries } from './reports.js'
+import { decimalString, scanEntries } from './reports.js'
 
 /** The entity label for movements whose wallet has no entity assigned. */
 export const NO_ENTITY = 'none'
@@ -235,8 +235,8 @@ export async function intercompanyReport(options: IntercompanyOptions): Promise<
 }
 
 /**
- * The wire shape of one pair row: amounts are exact decimal strings in raw
- * units of the asset's decimals. The CLI `--json` output, the HTTP route and
+ * The wire shape of one pair row: amounts are exact decimal strings with the
+ * asset's full precision (issue #210). The CLI `--json` output, the HTTP route and
  * the client types all agree on it.
  */
 export const intercompanyPairRowJson = (r: IntercompanyPairRow): {
@@ -256,9 +256,9 @@ export const intercompanyPairRowJson = (r: IntercompanyPairRow): {
   nameA: r.nameA,
   nameB: r.nameB,
   asset: r.asset,
-  paidAToB: r.paidAToB.toString(),
-  paidBToA: r.paidBToA.toString(),
-  net: r.net.toString(),
+  paidAToB: decimalString(r.paidAToB, r.decimals),
+  paidBToA: decimalString(r.paidBToA, r.decimals),
+  net: decimalString(r.net, r.decimals),
   owedBy: r.owedBy,
   agreed: r.agreed,
 })

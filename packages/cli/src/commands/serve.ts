@@ -36,6 +36,7 @@ import { RoundManager } from '../rounds.js'
 import { assertCurrent, openStore, redact } from '../store.js'
 import type { StreamProgress } from '../work.js'
 import { reconcileAll, syncAll } from '../work.js'
+import { readKinds } from './report.js'
 
 /** Tenant ids cannot hold the characters the key syntax uses. */
 const TENANT_ID = /^[^[\]:\s]+$/
@@ -156,6 +157,9 @@ Options:
                       Retry-After. Each serve process counts on its own: two behind one load balancer
                       let a key through at up to twice its rate
   --config <file>     Every tenant to serve, as JSON (see above)
+  --kinds <file.json> The kind of each account code with no standard prefix, for the balance sheet
+                      and income statement routes: {"2100-unapplied": "liability", "6100-fees": "expense"}.
+                      Without one, a report that meets such a code answers 422 unclassified_account
   --interval <s>      Seconds between sync rounds, per tenant (default 30)
   --delivery-interval <s>  Seconds between delivery rounds, per tenant (default 5)
   --concurrency <n>   Rounds that may run at once across all tenants (default 4, 1 to 64)
@@ -189,6 +193,7 @@ SSE accelerator (--sse):
     'keys-file': { type: 'string' },
     'api-rate': { type: 'string' },
     config: { type: 'string' },
+    kinds: { type: 'string' },
     profile: { type: 'string' },
     api: { type: 'string' },
     interval: { type: 'string' },
@@ -203,6 +208,8 @@ SSE accelerator (--sse):
   },
   async run(args, io) {
     positionals(args, 0)
+    const kindsFile = string(args, 'kinds')
+    const accountKinds = kindsFile === undefined ? undefined : await readKinds(resolve(io.cwd, kindsFile))
     let unscoped: { n: number; tenant: string }[] = []
     let fileGrants: Record<string, KeyGrant> = {}
     try {
@@ -277,7 +284,7 @@ SSE accelerator (--sse):
         }
       }
       const roundManager = new RoundManager()
-      const app = createServer({ store, authenticate, roundRunner: roundManager, rateLimit: { perMinute: apiRate } })
+      const app = createServer({ store, authenticate, roundRunner: roundManager, rateLimit: { perMinute: apiRate }, ...(accountKinds === undefined ? {} : { accountKinds }) })
       await app.listen({ port, host })
       // Fastify reports one loopback address even when bound to every interface; say what was asked for.
       const bound = (app.server.address() as AddressInfo).port

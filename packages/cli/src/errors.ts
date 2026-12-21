@@ -12,7 +12,7 @@ export class UsageError extends Error {
  * Stable reasons a command can fail with, for scripts reading `--json` errors.
  * Adding a code is not breaking; renaming or removing one is.
  */
-export type ErrorCode = 'usage' | 'no_database' | 'schema_mismatch' | 'horizon' | 'failed' | 'internal'
+export type ErrorCode = 'usage' | 'no_database' | 'schema_mismatch' | 'horizon' | 'unclassified_account' | 'failed' | 'internal'
 
 /** The command could not do what was asked, for a reason the message explains. Exit status 1. */
 export class CliError extends Error {

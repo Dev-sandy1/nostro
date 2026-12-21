@@ -11,19 +11,30 @@
 import {
   accountLedger,
   balanceSheet,
-  eliminationJson,
   incomeStatement,
   trialBalance,
   agingReport,
   reportChanges,
   costBasis,
+  costBasisJson,
+  trialBalanceJson,
+  accountLedgerJson,
+  balanceSheetJson,
+  incomeStatementJson,
+  reportChangesJson,
+  validateAccountKinds,
+  isCostBasisMethod,
+  COST_BASIS_METHODS,
+  Money,
   intercompanyReport,
   intercompanyReportJson,
   parseAsset,
   journalCsvCell,
   journalCsvRow,
 } from '@nostro-labs/nostro'
-import type { CostBasisMethod, AssetId } from '@nostro-labs/nostro'
+import type { CostBasisMethod, AssetId, OpeningCosts, AccountKindMap } from '@nostro-labs/nostro'
+import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { COMMON, UsageError, date, flag, positionals, string, tenant } from '../args.js'
 import type { Command } from '../command.js'
 import { COMMON_HELP, withStore } from '../command.js'
@@ -48,6 +59,51 @@ function shortAsset(asset: string): string {
   const issuer = asset.slice(colon + 1)
   if (issuer.length <= 8) return asset
   return `${code}:${issuer.slice(0, 4)}...${issuer.slice(-4)}`
+}
+
+function shortAccount(account: string): string {
+  return account.length > 12 ? `${account.slice(0, 4)}...${account.slice(-4)}` : account
+}
+
+/** Read a kinds file: `{"<account code>": "asset" | "liability" | "equity" | "income" | "expense"}`. */
+export async function readKinds(path: string): Promise<AccountKindMap> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(await readFile(path, 'utf8'))
+  } catch (error) {
+    throw new UsageError(`Cannot read --kinds ${path}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  try {
+    return validateAccountKinds(parsed)
+  } catch (error) {
+    throw new UsageError(`--kinds ${path}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/** Read `{"<wallet>": {"<asset>": "<cost>"}}`, costs in the reporting asset. */
+async function readOpeningCosts(path: string, reportingAsset: AssetId): Promise<OpeningCosts> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(await readFile(path, 'utf8'))
+  } catch (error) {
+    throw new UsageError(`Cannot read --opening-costs ${path}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
+  if (!isObject(parsed)) throw new UsageError('--opening-costs must be a JSON object: {"<wallet>": {"<asset>": "<cost>"}}.')
+  const out: Record<string, Record<string, Money>> = {}
+  for (const [wallet, assets] of Object.entries(parsed)) {
+    if (!isObject(assets)) throw new UsageError(`--opening-costs: ${wallet} must map asset ids to costs.`)
+    out[wallet] = {}
+    for (const [assetId, cost] of Object.entries(assets)) {
+      if (typeof cost !== 'string') throw new UsageError(`--opening-costs: the cost of ${assetId} in ${wallet} must be a decimal string, e.g. "12.50".`)
+      try {
+        out[wallet]![assetId === 'native' ? assetId : parseAsset(assetId)] = Money.parse(cost, reportingAsset)
+      } catch (error) {
+        throw new UsageError(`--opening-costs: ${wallet} ${assetId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+  return out
 }
 
 /**
@@ -89,8 +145,19 @@ Options:
   --from <date>        Period start, inclusive (ledger, income, gains)
   --to <date>          Period end, exclusive (ledger, income, gains)
   --buckets <n,n,...>  Aging bucket boundaries, comma-separated (default 30,60,90)
-  --method <fifo|lifo> Cost basis lot matching method (default fifo)
-  --csv                Output aging report as CSV
+  --method <fifo|lifo> gains: lot matching method (default fifo); anything else is refused
+  --opening-costs <file.json>  gains: what each opening balance cost, as
+                       {"<wallet G...>": {"<asset id>": "<cost>"}}, in the reporting asset
+  --reporting-asset <id>  gains: the currency of valuations and opening costs (default: the valuations', else USD)
+  --kinds <file.json>  balance-sheet, income: the kind of each account code with no standard
+                       prefix, as {"2100-unapplied": "liability", "6100-fees": "expense"}.
+                       Kinds: asset, liability, equity, income, expense. A code with no prefix
+                       and no kind is refused (exit 1), listing every such code.
+  --csv                Output aging report as CSV (full asset ids)
+
+Amounts in --json are decimal strings with the asset's full precision. Assets are
+shown as CODE:ISSUER (shortened in text, full in CSV and JSON), so two issuers of
+one code never share a row.
 ${COMMON_HELP}`,
   options: {
     ...COMMON,
@@ -106,6 +173,9 @@ ${COMMON_HELP}`,
     to: { type: 'string' },
     buckets: { type: 'string' },
     method: { type: 'string' },
+    'opening-costs': { type: 'string' },
+    kinds: { type: 'string' },
+    'reporting-asset': { type: 'string' },
     csv: { type: 'boolean' },
   },
   async run(args, io) {
@@ -115,6 +185,8 @@ ${COMMON_HELP}`,
     const entityId = string(args, 'entity')
     const entity = entityId === undefined ? {} : { entityId }
     const knownAt = date(args, 'known-at')
+    const kindsFile = string(args, 'kinds')
+    const kinds = kindsFile === undefined ? {} : { kindMap: await readKinds(resolve(io.cwd, kindsFile)) }
 
     if (sub === 'trial-balance') {
       const asOf = date(args, 'as-of')
@@ -132,20 +204,7 @@ ${COMMON_HELP}`,
           ...(by === undefined ? {} : { by }),
         })
         if (isJson) {
-          await write(io.stdout, json({
-            balanced: report.balanced,
-            consolidated: report.consolidated,
-            eliminations: report.eliminations.map(eliminationJson),
-            assetTotals: report.assetTotals.map(t => ({ asset: t.asset, net: t.net.toString() })),
-            lines: report.lines.map(l => ({
-              account: l.account,
-              ...(by === undefined ? {} : { dimension: l.dimension ?? '' }),
-              asset: l.asset,
-              totalDebits: l.totalDebits.toString(),
-              totalCredits: l.totalCredits.toString(),
-              netBalance: l.netBalance.toString(),
-            })),
-          }))
+          await write(io.stdout, json(trialBalanceJson(report, by === undefined ? {} : { by })))
         } else {
           const rows: string[][] = [
             by === undefined
@@ -187,32 +246,17 @@ ${COMMON_HELP}`,
       return withStore(args, io, async (store) => {
         const ledger = await accountLedger({ store, tenantId, account, asset: assetId, ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }), ...(knownAt !== undefined ? { knownAt } : {}), ...entity })
         if (isJson) {
-          await write(io.stdout, json({
-            account: ledger.account,
-            asset: ledger.asset,
-            openingBalance: ledger.openingBalance.toString(),
-            closingBalance: ledger.closingBalance.toString(),
-            lines: ledger.lines.map(l => ({
-              entryId: l.entryId,
-              seq: l.seq,
-              kind: l.kind,
-              effectiveAt: l.effectiveAt.toISOString(),
-              description: l.description,
-              side: l.side,
-              amount: l.amount.toString(),
-              movementId: l.movementId,
-              runningBalance: l.runningBalance.toString(),
-            })),
-          }))
+          await write(io.stdout, json(accountLedgerJson(ledger)))
         } else {
-          const { decimals } = ledger.lines[0]?.amount ?? { decimals: 7 }
+          const { decimals } = ledger
           await write(io.stdout, `Account: ${account}  Asset: ${shortAsset(assetId)}\n`)
           await write(io.stdout, `Opening balance: ${fmt(ledger.openingBalance, decimals)}\n\n`)
-          const rows: string[][] = [['Date', 'Entry', 'Description', 'Dr', 'Cr', 'Balance']]
+          const rows: string[][] = [['Date', 'Entry', 'Tx', 'Description', 'Dr', 'Cr', 'Balance']]
           for (const l of ledger.lines) {
             rows.push([
               l.effectiveAt.toISOString().slice(0, 10),
               l.entryId.slice(0, 8),
+              l.txHash === null ? '' : `${l.txHash.slice(0, 8)}…`,
               l.description.slice(0, 40),
               l.side === 'debit' ? fmt(l.amount.raw, l.amount.decimals) : '',
               l.side === 'credit' ? fmt(l.amount.raw, l.amount.decimals) : '',
@@ -234,28 +278,25 @@ ${COMMON_HELP}`,
         const bs = await balanceSheet({
           store,
           tenantId,
+          ...kinds,
           ...(asOf !== undefined ? { asOf } : {}),
           ...(knownAt !== undefined ? { knownAt } : {}),
           ...(entityId === undefined ? {} : { entityId }),
           ...(consolidated ? { consolidated } : {}),
         })
         if (isJson) {
-          await write(io.stdout, json({
-            asOf: bs.asOf?.toISOString() ?? null,
-            balanced: bs.balanced,
-            consolidated: bs.consolidated,
-            eliminations: bs.eliminations.map(eliminationJson),
-            currentEarnings: bs.currentEarnings.map(e => ({ asset: e.asset, amount: e.amount.toString() })),
-            sections: bs.sections.map(s => ({
-              kind: s.kind,
-              accounts: s.accounts.map(a => ({ account: a.account, asset: a.asset, balance: a.balance.toString() })),
-            })),
-          }))
+          await write(io.stdout, json(balanceSheetJson(bs)))
         } else {
           for (const section of bs.sections) {
             if (section.accounts.length === 0) continue
             await write(io.stdout, `\n=== ${section.kind.toUpperCase()} ===\n`)
             const rows = section.accounts.map(a => [a.account, shortAsset(a.asset), fmt(a.balance, a.decimals)])
+            await write(io.stdout, table(rows))
+          }
+          if (bs.paymentsApplied.length > 0) {
+            await write(io.stdout, `\n=== PAYMENTS APPLIED ===\n`)
+            await write(io.stdout, `${bs.paymentsAppliedNote}\n`)
+            const rows = bs.paymentsApplied.map(a => [a.account, a.role, shortAsset(a.asset), fmt(a.balance, a.decimals)])
             await write(io.stdout, table(rows))
           }
           if (bs.currentEarnings.length > 0) {
@@ -278,19 +319,9 @@ ${COMMON_HELP}`,
       const from = date(args, 'from')
       const to = date(args, 'to')
       return withStore(args, io, async (store) => {
-        const stmt = await incomeStatement({ store, tenantId, ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }), ...(knownAt !== undefined ? { knownAt } : {}), ...entity })
+        const stmt = await incomeStatement({ store, tenantId, ...kinds, ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }), ...(knownAt !== undefined ? { knownAt } : {}), ...entity })
         if (isJson) {
-          await write(io.stdout, json({
-            from: stmt.from?.toISOString() ?? null,
-            to: stmt.to?.toISOString() ?? null,
-            netResult: stmt.netResult.map(r => ({ asset: r.asset, amount: r.amount.toString() })),
-            lines: stmt.lines.map(l => ({
-              account: l.account,
-              kind: l.kind,
-              asset: l.asset,
-              amount: l.amount.toString(),
-            })),
-          }))
+          await write(io.stdout, json(incomeStatementJson(stmt)))
         } else {
           await write(io.stdout, `\n=== INCOME ===\n`)
           const income = stmt.lines.filter(l => l.kind === 'income')
@@ -443,7 +474,7 @@ ${COMMON_HELP}`,
               journalCsvCell(item.movementId),
               journalCsvCell(item.account),
               journalCsvCell(item.role),
-              journalCsvCell(shortAsset(item.asset)),
+              journalCsvCell(item.asset),
               journalCsvCell(fmt(item.amount.raw, item.amount.decimals)),
               journalCsvCell(fmt(item.amount.raw, item.amount.decimals)),
               journalCsvCell(item.occurredAt.toISOString().slice(0, 10)),
@@ -545,8 +576,15 @@ ${COMMON_HELP}`,
       const account = string(args, 'account')
       const from = date(args, 'from')
       const to = date(args, 'to')
-      const methodArg = string(args, 'method')
-      const method = (methodArg === 'lifo' ? 'lifo' : 'fifo') as CostBasisMethod
+      const methodArg = string(args, 'method') ?? 'fifo'
+      if (!isCostBasisMethod(methodArg)) {
+        throw new UsageError(`--method must be ${COST_BASIS_METHODS.join(' or ')}, not ${JSON.stringify(methodArg)}.`)
+      }
+      const method: CostBasisMethod = methodArg
+      const reportingArg = string(args, 'reporting-asset')
+      const reportingAsset = reportingArg === undefined ? undefined : (reportingArg === 'native' || reportingArg.includes(':') ? parseAsset(reportingArg) : reportingArg) as AssetId
+      const costsFile = string(args, 'opening-costs')
+      const openingCosts = costsFile === undefined ? undefined : await readOpeningCosts(resolve(io.cwd, costsFile), reportingAsset ?? ('USD' as AssetId))
       return withStore(args, io, async (store) => {
         const report = await costBasis({
           store,
@@ -556,37 +594,12 @@ ${COMMON_HELP}`,
           ...(account !== undefined ? { account } : {}),
           ...(from !== undefined ? { from } : {}),
           ...(to !== undefined ? { to } : {}),
+          ...(reportingAsset !== undefined ? { reportingAsset } : {}),
+          ...(openingCosts !== undefined ? { openingCosts } : {}),
           ...entity,
         })
         if (isJson) {
-          await write(io.stdout, json({
-            tenantId: report.tenantId,
-            asset: report.asset,
-            reportingAsset: report.reportingAsset,
-            method: report.method,
-            from: report.from?.toISOString() ?? null,
-            to: report.to?.toISOString() ?? null,
-            realizedGain: report.realizedGain?.toString() ?? null,
-            totalProceeds: report.totalProceeds?.toString() ?? null,
-            totalCost: report.totalCost.toString(),
-            unvaluedCredits: report.unvaluedCredits.length,
-            openLots: report.openLots.map((l) => ({
-              movementId: l.movementId,
-              occurredAt: l.occurredAt.toISOString(),
-              account: l.account,
-              remainingAmount: l.remainingAmount.toString(),
-              remainingCost: l.remainingCost.toString(),
-            })),
-            disposals: report.disposals.map((d) => ({
-              movementId: d.movementId,
-              occurredAt: d.occurredAt.toISOString(),
-              account: d.account,
-              amount: d.amount.toString(),
-              proceeds: d.proceeds?.toString() ?? null,
-              cost: d.cost.toString(),
-              gain: d.gain?.toString() ?? null,
-            })),
-          }))
+          await write(io.stdout, json(costBasisJson(report)))
         } else {
           await write(io.stdout, `\nRealised gains: ${shortAsset(report.asset)} (${report.method.toUpperCase()}) → ${shortAsset(report.reportingAsset)}\n`)
           if (report.from || report.to) {
@@ -613,22 +626,35 @@ ${COMMON_HELP}`,
           } else {
             await write(io.stdout, '\nNo disposals in period.\n')
           }
+          if (report.transfers.length > 0) {
+            await write(io.stdout, `\n=== TRANSFERS BETWEEN OWN WALLETS (no gain) ===\n`)
+            const rows: string[][] = [['Date', 'From', 'To', 'Amount', 'Cost carried']]
+            for (const t of report.transfers) {
+              rows.push([t.occurredAt.toISOString().slice(0, 10), shortAccount(t.fromAccount), shortAccount(t.toAccount), fmt(t.amount.raw, t.amount.decimals), fmt(t.cost.raw, t.cost.decimals)])
+            }
+            await write(io.stdout, table(rows))
+          }
           if (report.openLots.length > 0) {
             await write(io.stdout, `\n=== OPEN LOTS ===\n`)
-            const rows: string[][] = [['Opened', 'Movement', 'Remaining', 'Cost']]
+            const rows: string[][] = [['Acquired', 'From', 'Wallet', 'Remaining', 'Cost']]
             for (const l of report.openLots) {
               rows.push([
                 l.occurredAt.toISOString().slice(0, 10),
-                l.movementId.slice(0, 8),
+                l.openingId !== null ? 'opening' : l.movementId!.slice(0, 8),
+                shortAccount(l.account),
                 fmt(l.remainingAmount.raw, l.remainingAmount.decimals),
-                fmt(l.remainingCost.raw, l.remainingCost.decimals),
+                l.costKnown ? fmt(l.remainingCost.raw, l.remainingCost.decimals) : 'unknown',
               ])
             }
             await write(io.stdout, table(rows))
           }
           if (report.unvaluedCredits.length > 0) {
-            await write(io.stdout, `\nNote: ${report.unvaluedCredits.length} credit(s) had no valuation and could not open a lot.\n`)
+            await write(io.stdout, `\nNote: ${report.unvaluedCredits.length} credit(s) had no valuation; their lots have an unknown cost.\n`)
             await write(io.stdout, `Run "nostro value" to fetch prices, then re-run this report.\n`)
+          }
+          if (report.unvaluedOpenings.length > 0) {
+            await write(io.stdout, `\nNote: ${report.unvaluedOpenings.length} opening balance(s) have no cost; their lots have an unknown cost.\n`)
+            await write(io.stdout, `Give each one's cost with --opening-costs <file.json>: {"<wallet>": {"<asset>": "<cost>"}}.\n`)
           }
           await write(io.stdout, `\nThis report is bookkeeping only — not tax advice. Local tax rules differ.\n`)
         }
@@ -650,22 +676,7 @@ ${COMMON_HELP}`,
           ...entity,
         })
         if (isJson) {
-          await write(io.stdout, json({
-            knownAtBefore: result.knownAtBefore?.toISOString() ?? null,
-            knownAt: result.knownAt.toISOString(),
-            entries: result.entries.map((e) => ({
-              id: e.id,
-              seq: e.seq,
-              kind: e.kind,
-              postedAt: e.postedAt.toISOString(),
-              effectiveAt: e.effectiveAt.toISOString(),
-              description: e.description,
-              movementId: e.movementId,
-              accountEffects: Object.fromEntries(
-                Object.entries(e.accountEffects).map(([k, v]) => [k, v.toString()]),
-              ),
-            })),
-          }))
+          await write(io.stdout, json(reportChangesJson(result)))
         } else {
           const label = knownAtBefore !== undefined
             ? `Changes between ${knownAtBefore.toISOString().slice(0, 19)}Z and ${knownAt.toISOString().slice(0, 19)}Z`

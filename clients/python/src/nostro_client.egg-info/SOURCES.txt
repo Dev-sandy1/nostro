@@ -1,0 +1,17 @@
+LICENSE
+README.md
+pyproject.toml
+src/nostro_client/__init__.py
+src/nostro_client/client.py
+src/nostro_client/errors.py
+src/nostro_client/money.py
+src/nostro_client/webhooks.py
+src/nostro_client.egg-info/PKG-INFO
+src/nostro_client.egg-info/SOURCES.txt
+src/nostro_client.egg-info/dependency_links.txt
+src/nostro_client.egg-info/requires.txt
+src/nostro_client.egg-info/top_level.txt
+tests/test_client.py
+tests/test_live.py
+tests/test_money.py
+tests/test_webhooks.py

@@ -69,6 +69,7 @@ import { ValidationError } from '../model/validate.js'
 import type { AssetId } from '../money/index.js'
 import type { EventQuery, OutboxEvent, PruneEventsResult } from './events.js'
 import type { SchemaCheckResult } from './schema-manifest.js'
+import type { NewTenantChart, TenantChart } from '../journal/chart.js'
 import type { Schedule, ScheduleQuery } from '../model/index.js'
 export type { DecisionQuery, NewDecisionSnapshot }
 import type {
@@ -80,7 +81,7 @@ import type {
   RewindQuery,
 } from './delivery.js'
 
-export const STORE_CONTRACT_VERSION = '1.0.0'
+export const STORE_CONTRACT_VERSION = '1.1.0'
 
 export interface MovementQuery {
   readonly tenantId: string
@@ -480,6 +481,13 @@ export interface StoreReader extends JournalReader {
   listInternalTransferLinks(query: InternalTransferQuery): Promise<InternalTransferLink[]>
   getAccountOpening(tenantId: string, network: string, account: string): Promise<AccountOpening | null>
   listAccountOpenings(query: AccountOpeningQuery): Promise<AccountOpening[]>
+  /**
+   * The tenant's chart of accounts: the latest version, or the one named,
+   * or `null` when the tenant has set none (issue #213).
+   */
+  getTenantChart(tenantId: string, version?: number): Promise<TenantChart | null>
+  /** Every version of the tenant's chart, oldest first. */
+  listTenantCharts(tenantId: string): Promise<TenantChart[]>
   /** The key with this digest, revoked or not, or null. Used by the server's authentication. */
   findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null>
   /** Every key, or only one tenant's, oldest first. Never returns a plain key. */
@@ -585,6 +593,12 @@ export interface StoreTx extends StoreReader, JournalTx {
   assignAccountEntity(assignment: NewAccountEntity): Promise<AccountEntity>
   linkInternalTransfer(link: NewInternalTransferLink): Promise<InternalTransferLink>
   insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening>
+  /**
+   * Store a new version of the tenant's chart: the latest version plus one,
+   * under a tenant lock, so two writers at once get two versions. Versions
+   * are never changed. The chart is checked with `validateChart`.
+   */
+  insertTenantChart(chart: NewTenantChart): Promise<TenantChart>
   linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink>
   accrualSetMode(tenantId: string, active: boolean): Promise<void>
   postAccrualExpectation(
@@ -929,6 +943,7 @@ export type ConstraintName =
   | 'journal_cash_without_movement'
   | 'api_key_digest_unique'
   | 'source_record_movement'
+  | 'chart_conflict'
 
 export class StoreError extends Error {
   constructor(

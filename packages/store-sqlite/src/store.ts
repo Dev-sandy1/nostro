@@ -122,9 +122,13 @@ import type {
   TenantAdminStore,
   TenantRemovalRecord,
   TenantSummary,
+  NewTenantChart,
+  TenantChart,
 } from '@nostro-labs/nostro'
 import {
   TENANT_DELETE_ORDER,
+  chartJson,
+  validateChart,
   movementOrder,
   assertNoRemovalBlockers,
   validateRemoveTenantInput,
@@ -437,6 +441,15 @@ const storedOpeningBalance = (b: OpeningBalance): StoredOpeningBalance => ({
   lastModifiedLedger: b.lastModifiedLedger,
 })
 
+const toTenantChart = (r: Row): TenantChart =>
+  Object.freeze({
+    tenantId: r.tenant_id as string,
+    version: Number(r.version),
+    chart: validateChart(JSON.parse(r.chart as string)),
+    note: (r.note as string | null) ?? null,
+    createdAt: new Date(r.created_at as number),
+  })
+
 const toAccountOpening = (r: Row): AccountOpening => {
   const balances = JSON.parse(r.balances_json as string) as StoredOpeningBalance[]
   return Object.freeze({
@@ -657,6 +670,7 @@ const toJournalEntry = (r: Row, lines: readonly Row[]): JournalEntry =>
           account: l.account as string,
           entityId: (l.entity_id as string | null) ?? null,
           dimensions: l.dimensions === null || l.dimensions === undefined ? null : JSON.parse(l.dimensions as string),
+          rule: (l.rule as string | null | undefined) ?? null,
           role: l.role as JournalEntry['lines'][number]['role'],
           side: l.side as JournalEntry['lines'][number]['side'],
           amount: money(l.amount, l.asset, l.decimals),
@@ -1154,6 +1168,17 @@ w.add('tenant_id = ?', query.tenantId)
     return row === undefined ? null : toAccountOpening(row)
   }
 
+  async getTenantChart(tenantId: string, version?: number): Promise<TenantChart | null> {
+    const row = version === undefined
+      ? this.one('SELECT * FROM tenant_charts WHERE tenant_id = ? ORDER BY version DESC LIMIT 1', [tenantId])
+      : this.one('SELECT * FROM tenant_charts WHERE tenant_id = ? AND version = ?', [tenantId, version])
+    return row === undefined ? null : toTenantChart(row)
+  }
+
+  async listTenantCharts(tenantId: string): Promise<TenantChart[]> {
+    return this.all('SELECT * FROM tenant_charts WHERE tenant_id = ? ORDER BY version', [tenantId]).map(toTenantChart)
+  }
+
   async listAccountOpenings(q: AccountOpeningQuery): Promise<AccountOpening[]> {
     const w = new Where()
       .add('tenant_id = ?', q.tenantId)
@@ -1308,11 +1333,16 @@ w.add('tenant_id = ?', query.tenantId)
   }
 
   listValuations(q: ValuationQuery): Promise<MovementValuation[]> {
+    if (q.movementIds?.length === 0) return Promise.resolve([])
     let sql = 'SELECT * FROM movement_valuations WHERE tenant_id = ?'
     const params: Param[] = [q.tenantId]
     if (q.movementId !== undefined) {
       sql += ' AND movement_id = ?'
       params.push(q.movementId)
+    }
+    if (q.movementIds !== undefined) {
+      sql += ` AND movement_id IN (${q.movementIds.map(() => '?').join(', ')})`
+      params.push(...q.movementIds)
     }
     if (q.reportingAsset !== undefined) {
       sql += ' AND reporting_asset = ?'
@@ -1921,6 +1951,26 @@ class SqliteTx extends SqliteReader implements StoreTx {
       }
       throw err
     }
+    return record
+  }
+
+  async insertTenantChart(input: NewTenantChart): Promise<TenantChart> {
+    if (typeof input.tenantId !== 'string' || input.tenantId === '') throw new ValidationError('tenantId', 'must be a non-empty string')
+    const chart = validateChart(input.chart)
+    // SQLite has one writer at a time, so reading the latest version and
+    // inserting the next cannot interleave with another writer.
+    const latest = this.one('SELECT MAX(version) AS v FROM tenant_charts WHERE tenant_id = ?', [input.tenantId])
+    const record: TenantChart = Object.freeze({
+      tenantId: input.tenantId,
+      version: Number(latest?.v ?? 0) + 1,
+      chart,
+      note: input.note ?? null,
+      createdAt: this.now(),
+    })
+    this.exec(
+      'INSERT INTO tenant_charts (tenant_id, version, chart, note, created_at) VALUES (?, ?, ?, ?, ?)',
+      [record.tenantId, record.version, JSON.stringify(chartJson(chart)), record.note, record.createdAt.getTime()],
+    )
     return record
   }
 
@@ -2595,8 +2645,8 @@ class SqliteTx extends SqliteReader implements StoreTx {
       (l, i) =>
         this.one(
           `INSERT INTO journal_lines (
-             entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+             entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions, rule
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
         [
           entryId,
           i + 1,
@@ -2613,6 +2663,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
           JSON.stringify(
             l.dimensions ?? (l.expectationId == null ? null : this.expectation(n.tenantId, l.expectationId).metadata),
           ),
+          l.rule ?? null,
         ],
       )!,
     )
@@ -3074,6 +3125,11 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
               tenantId, rec.data.network, rec.data.account, rec.data.entityId, rec.data.createdAt.getTime(),
             )
             break
+          case 'tenant_chart':
+            db.prepare('INSERT INTO tenant_charts (tenant_id, version, chart, note, created_at) VALUES (?, ?, ?, ?, ?)').run(
+              tenantId, rec.data.version, JSON.stringify(chartJson(rec.data.chart)), rec.data.note, rec.data.createdAt.getTime(),
+            )
+            break
           case 'account_opening':
             db.prepare('INSERT INTO account_openings (id, tenant_id, network, account, ledger, occurred_at, balances_json, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
               rec.data.id, tenantId, rec.data.network, rec.data.account, rec.data.ledger, rec.data.occurredAt.getTime(), JSON.stringify(rec.data.balances.map(storedOpeningBalance)), rec.data.note, rec.data.createdAt.getTime(),
@@ -3153,9 +3209,9 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
             break
           case 'journal_entry': {
             rec.data.lines.forEach((line, idx) => {
-              db.prepare('INSERT INTO journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              db.prepare('INSERT INTO journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions, rule) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
                 rec.data.id, idx + 1, tenantId, line.account, line.entityId ?? null, line.role, line.side, line.amount.asset, line.amount.decimals, line.amount.raw.toString(), line.expectationId, line.exceptionId,
-                JSON.stringify(line.dimensions ?? null),
+                JSON.stringify(line.dimensions ?? null), line.rule ?? null,
               )
             })
             const row = db.prepare('INSERT INTO journal_entries (id, tenant_id, movement_id, expectation_id, reverses_entry_id, posting_no, kind, effective_at, posted_at, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq').get(
@@ -3262,6 +3318,7 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM internal_transfer_links GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(valued_at), MAX(valued_at) FROM movement_valuations GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM account_openings GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM tenant_charts GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM entities GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM account_entities GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM api_keys GROUP BY tenant_id

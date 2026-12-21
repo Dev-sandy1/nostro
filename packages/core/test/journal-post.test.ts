@@ -132,7 +132,7 @@ describe('reconcile posts the journal', () => {
     await store.transaction((tx) => tx.insertMovements([payment({ memo: { type: 'text', value: 'INV-2' } })]))
     const chart = {
       ...DEFAULT_CHART,
-      cash: () => 'Assets:Bank:Stellar',
+      cash: 'Assets:Bank:Stellar',
       receivable: 'Assets:AR',
     }
     await reconcile({ store, tenantId: T, chart })
@@ -189,14 +189,11 @@ describe('postJournal', () => {
     const { store } = await setup()
     const { inserted } = await store.transaction((tx) => tx.insertMovements([payment(), payment()]))
     for (const m of inserted) await store.transaction((tx) => tx.setDisposition(T, m.id, 'ignored', 'test'))
-    const chart = {
-      ...DEFAULT_CHART,
-      cash: () => {
-        throw new Error('no account for this wallet')
-      },
-    }
+    // An empty code passes no store's checks, so each movement fails on its own.
+    const chart = { ...DEFAULT_CHART, uncategorized_income: '' }
     const report = await postJournal({ store, tenantId: T, chart })
-    expect(report.errors.map((e) => e.error.message)).toEqual(['no account for this wallet', 'no account for this wallet'])
+    expect(report.errors).toHaveLength(2)
+    expect(report.errors.map((e) => e.error.message)).toEqual([expect.stringContaining('account'), expect.stringContaining('account')])
     expect(await store.listJournalEntries({ tenantId: T })).toEqual([])
   })
 })

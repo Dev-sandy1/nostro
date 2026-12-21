@@ -12,6 +12,7 @@ import Fastify from 'fastify'
 import type { FastifyError, FastifyInstance, FastifyServerOptions } from 'fastify'
 import type {
   AccountEntity,
+  AccountKindMap,
   AccountOpening,
   ApiKeyRow,
   ApiWriteAuditEntry,
@@ -34,6 +35,9 @@ import type {
 } from '@nostro-labs/nostro'
 import {
   ConsumerPositionConflict,
+  DEFAULT_STORED_CHART,
+  chartJson,
+  tenantChartJson,
   ConstraintError,
   EventHistoryPrunedError,
   InvalidAssetError,
@@ -66,7 +70,13 @@ import {
   expectationJson,
   scheduleJson,
   explainMovement,
-  eliminationJson,
+  trialBalanceJson,
+  accountLedgerJson,
+  balanceSheetJson,
+  incomeStatementJson,
+  reportChangesJson,
+  validateAccountKinds,
+  UnclassifiedAccountError,
   getConsumerStatus,
   listEventsOfTypes,
   parseEventTypes,
@@ -93,6 +103,10 @@ import {
   expectationMatches,
   parseAsset,
   passphraseOf,
+  costBasis,
+  costBasisJson,
+  isCostBasisMethod,
+  COST_BASIS_METHODS,
   postManualEntry,
   relevantAssets,
   reverseManualEntry,
@@ -195,6 +209,12 @@ export interface ServerOptions {
    * authentication and before the handler. Absent: no limit at all.
    */
   readonly rateLimit?: RateLimitOptions
+  /**
+   * The kind of each account code with no standard prefix, for the balance
+   * sheet and the income statement (issue #210). A code with neither is
+   * refused with 422 `unclassified_account`.
+   */
+  readonly accountKinds?: AccountKindMap
 }
 
 const UINT64_MAX = (1n << 64n) - 1n
@@ -478,6 +498,7 @@ async function toNewExpectation(store: Store, tenantId: string, b: ExpectationBo
 
 export function createServer(options: ServerOptions): FastifyInstance {
   const { store, authenticate } = options
+  const kinds = options.accountKinds === undefined ? {} : { kindMap: validateAccountKinds(options.accountKinds) }
   const limiter = options.rateLimit === undefined ? undefined : new RateLimiter(options.rateLimit)
   const app = Fastify({
     logger: options.logger ?? false,
@@ -504,6 +525,10 @@ export function createServer(options: ServerOptions): FastifyInstance {
       problem = new HttpProblem(409, 'fingerprint_taken', err.message)
     } else if (err instanceof ConstraintError && (err.constraint === 'expectation_not_amendable' || err.constraint === 'amendment_below_allocated' || err.constraint === 'expectation_has_allocations' || err.constraint === 'expectation_not_open')) {
       problem = new HttpProblem(409, 'expectation_conflict', err.message)
+    } else if (err instanceof ConstraintError && err.constraint === 'chart_conflict') {
+      problem = new HttpProblem(409, 'chart_conflict', err.message)
+    } else if (err instanceof UnclassifiedAccountError) {
+      problem = new HttpProblem(422, 'unclassified_account', err.message)
     } else if (err instanceof ConsumerPositionConflict) {
       problem = new HttpProblem(409, 'consumer_position_conflict', err.message)
     } else if (err instanceof InvalidRewindError) {
@@ -669,6 +694,14 @@ export function createServer(options: ServerOptions): FastifyInstance {
           throw new HttpProblem(422, 'invalid_account', `Invalid Stellar account checksum for ${field}.`)
         }
       })
+      // The tenant's chart of accounts, as every posting reads it (issue #213). Read-only over HTTP.
+      v1.get('/chart', async ({ tenantId }) => {
+        const stored = await store.getTenantChart(tenantId)
+        return stored === null
+          ? { version: null, note: null, createdAt: null, chart: chartJson(DEFAULT_STORED_CHART) }
+          : tenantChartJson(stored)
+      })
+
       v1.get('/accounts', async ({ tenantId }) => {
         const [watched, states] = await Promise.all([store.listWatchedAccounts(tenantId), store.listSyncState(tenantId)])
         return {
@@ -1568,20 +1601,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
           const asOf = q.asOf !== undefined ? new Date(q.asOf) : undefined
           const knownAt = q.knownAt !== undefined ? new Date(q.knownAt) : undefined
           const report = await trialBalance({ store, tenantId, ...(asOf !== undefined ? { asOf } : {}), ...(knownAt !== undefined ? { knownAt } : {}), ...(q.by === undefined ? {} : { by: q.by }), ...entityFilter(q), ...consolidatedFlag(q) })
-          return {
-            balanced: report.balanced,
-            consolidated: report.consolidated,
-            eliminations: report.eliminations.map(eliminationJson),
-            assetTotals: report.assetTotals.map((t) => ({ asset: t.asset, net: t.net.toString() })),
-            lines: report.lines.map((l) => ({
-              account: l.account,
-              ...(q.by === undefined ? {} : { dimension: l.dimension ?? '' }),
-              asset: l.asset,
-              totalDebits: l.totalDebits.toString(),
-              totalCredits: l.totalCredits.toString(),
-              netBalance: l.netBalance.toString(),
-            })),
-          }
+          return trialBalanceJson(report, q.by === undefined ? {} : { by: q.by })
         },
       )
 
@@ -1618,25 +1638,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
             ...(knownAt === undefined ? {} : { knownAt }),
             ...entityFilter(q),
           })
-          return {
-            account: ledger.account,
-            asset: ledger.asset,
-            openingBalance: ledger.openingBalance.toString(),
-            closingBalance: ledger.closingBalance.toString(),
-            lines: ledger.lines.map((l) => ({
-              entryId: l.entryId,
-              seq: l.seq,
-              kind: l.kind,
-              effectiveAt: l.effectiveAt.toISOString(),
-              postedAt: l.postedAt.toISOString(),
-              description: l.description,
-              side: l.side,
-              amount: l.amount.toString(),
-              asset: l.amount.asset,
-              movementId: l.movementId,
-              runningBalance: l.runningBalance.toString(),
-            })),
-          }
+          return accountLedgerJson(ledger)
         },
       )
 
@@ -1660,18 +1662,8 @@ export function createServer(options: ServerOptions): FastifyInstance {
           refuseConsolidatedWithEntity(q)
           const asOf = q.asOf !== undefined ? new Date(q.asOf) : undefined
           const knownAt = q.knownAt !== undefined ? new Date(q.knownAt) : undefined
-          const bs = await balanceSheet({ store, tenantId, ...(asOf !== undefined ? { asOf } : {}), ...(knownAt !== undefined ? { knownAt } : {}), ...entityFilter(q), ...consolidatedFlag(q) })
-          return {
-            asOf: bs.asOf?.toISOString() ?? null,
-            balanced: bs.balanced,
-            consolidated: bs.consolidated,
-            eliminations: bs.eliminations.map(eliminationJson),
-            currentEarnings: bs.currentEarnings.map((e) => ({ asset: e.asset, amount: e.amount.toString() })),
-            sections: bs.sections.map((s) => ({
-              kind: s.kind,
-              accounts: s.accounts.map((a) => ({ account: a.account, asset: a.asset, balance: a.balance.toString() })),
-            })),
-          }
+          const bs = await balanceSheet({ store, tenantId, ...kinds, ...(asOf !== undefined ? { asOf } : {}), ...(knownAt !== undefined ? { knownAt } : {}), ...entityFilter(q), ...consolidatedFlag(q) })
+          return balanceSheetJson(bs)
         },
       )
 
@@ -1718,22 +1710,52 @@ export function createServer(options: ServerOptions): FastifyInstance {
           const stmt = await incomeStatement({
             store,
             tenantId,
+            ...kinds,
             ...(from === undefined ? {} : { from }),
             ...(to === undefined ? {} : { to }),
             ...(knownAt === undefined ? {} : { knownAt }),
             ...entityFilter(q),
           })
-          return {
-            from: stmt.from?.toISOString() ?? null,
-            to: stmt.to?.toISOString() ?? null,
-            netResult: stmt.netResult.map((r) => ({ asset: r.asset, amount: r.amount.toString() })),
-            lines: stmt.lines.map((l) => ({
-              account: l.account,
-              kind: l.kind,
-              asset: l.asset,
-              amount: l.amount.toString(),
-            })),
-          }
+          return incomeStatementJson(stmt)
+        },
+      )
+
+      v1.get<{ Querystring: { asset: string; account?: string; method?: string; from?: string; to?: string; reportingAsset?: string; entityId?: string } }>(
+        '/reports/gains',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              required: ['asset'],
+              additionalProperties: false,
+              properties: {
+                asset: { type: 'string', minLength: 1 },
+                account: { type: 'string', minLength: 1, maxLength: 200 },
+                method: { type: 'string', enum: [...COST_BASIS_METHODS] },
+                from: { type: 'string', format: 'date-time' },
+                to: { type: 'string', format: 'date-time' },
+                reportingAsset: { type: 'string', minLength: 1 },
+                entityId: { type: 'string', minLength: 1, maxLength: 100 },
+              },
+            },
+          },
+        },
+        async ({ tenantId, query: q }) => {
+          const reportingAsset = q.reportingAsset === undefined
+            ? undefined
+            : q.reportingAsset === 'native' || q.reportingAsset.includes(':') ? parseAssetParam(q.reportingAsset) : (q.reportingAsset as AssetId)
+          const report = await costBasis({
+            store,
+            tenantId,
+            asset: parseAssetParam(q.asset),
+            ...(q.method !== undefined && isCostBasisMethod(q.method) ? { method: q.method } : {}),
+            ...(q.account !== undefined ? { account: q.account } : {}),
+            ...(q.from !== undefined ? { from: new Date(q.from) } : {}),
+            ...(q.to !== undefined ? { to: new Date(q.to) } : {}),
+            ...(reportingAsset !== undefined ? { reportingAsset } : {}),
+            ...entityFilter(q),
+          })
+          return costBasisJson(report)
         },
       )
 
@@ -1871,22 +1893,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
             ...(knownAtBefore !== undefined ? { knownAtBefore } : {}),
             ...entityFilter(q),
           })
-          return {
-            knownAtBefore: result.knownAtBefore?.toISOString() ?? null,
-            knownAt: result.knownAt.toISOString(),
-            entries: result.entries.map((e) => ({
-              id: e.id,
-              seq: e.seq,
-              kind: e.kind,
-              postedAt: e.postedAt.toISOString(),
-              effectiveAt: e.effectiveAt.toISOString(),
-              description: e.description,
-              movementId: e.movementId,
-              accountEffects: Object.fromEntries(
-                Object.entries(e.accountEffects).map(([k, v]) => [k, v.toString()]),
-              ),
-            })),
-          }
+          return reportChangesJson(result)
         },
       )
 

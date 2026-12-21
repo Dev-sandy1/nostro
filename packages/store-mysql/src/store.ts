@@ -176,7 +176,25 @@ import {
   isOutboxCursor,
   oldestFirst,
 } from '@nostro-labs/nostro'
-import type { DumpRecord, LoadableStore } from '@nostro-labs/nostro'
+import type { DumpRecord, LoadableStore, NewTenantChart, TenantChart } from '@nostro-labs/nostro'
+import { chartJson, validateChart } from '@nostro-labs/nostro'
+
+interface TenantChartRow {
+  tenant_id: string
+  version: number
+  chart: unknown
+  note: string | null
+  created_at: Date
+}
+
+const toTenantChart = (r: TenantChartRow): TenantChart =>
+  Object.freeze({
+    tenantId: r.tenant_id,
+    version: Number(r.version),
+    chart: validateChart(typeof r.chart === 'string' ? JSON.parse(r.chart) : r.chart),
+    note: r.note ?? null,
+    createdAt: r.created_at,
+  })
 import type {
   AccountEntityRow,
   AccountOpeningRow,
@@ -747,6 +765,18 @@ class MysqlReader implements StoreReader {
     return row === undefined ? null : toAccountOpening(row)
   }
 
+  async getTenantChart(tenantId: string, version?: number): Promise<TenantChart | null> {
+    const [row] = version === undefined
+      ? await this.run<TenantChartRow>(`SELECT * FROM ${this.s}.tenant_charts WHERE tenant_id = ? ORDER BY version DESC LIMIT 1`, [tenantId])
+      : await this.run<TenantChartRow>(`SELECT * FROM ${this.s}.tenant_charts WHERE tenant_id = ? AND version = ?`, [tenantId, version])
+    return row === undefined ? null : toTenantChart(row)
+  }
+
+  async listTenantCharts(tenantId: string): Promise<TenantChart[]> {
+    const rows = await this.run<TenantChartRow>(`SELECT * FROM ${this.s}.tenant_charts WHERE tenant_id = ? ORDER BY version`, [tenantId])
+    return rows.map(toTenantChart)
+  }
+
   async listAccountOpenings(q: AccountOpeningQuery): Promise<AccountOpening[]> {
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
@@ -1041,11 +1071,16 @@ class MysqlReader implements StoreReader {
   }
 
   async listValuations(q: ValuationQuery): Promise<MovementValuation[]> {
+    if (q.movementIds?.length === 0) return []
     let sql = `SELECT * FROM ${this.s}.movement_valuations WHERE tenant_id = ?`
     const params: unknown[] = [q.tenantId]
     if (q.movementId !== undefined) {
       sql += ` AND movement_id = ?`
       params.push(q.movementId)
+    }
+    if (q.movementIds !== undefined) {
+      sql += ` AND movement_id IN (${q.movementIds.map(() => '?').join(', ')})`
+      params.push(...q.movementIds)
     }
     if (q.reportingAsset !== undefined) {
       sql += ` AND reporting_asset = ?`
@@ -1893,6 +1928,24 @@ class MysqlTx extends MysqlReader implements StoreTx {
       throw err
     }
     return record
+  }
+
+  async insertTenantChart(input: NewTenantChart): Promise<TenantChart> {
+    if (typeof input.tenantId !== 'string' || input.tenantId === '') throw new ValidationError('tenantId', 'must be a non-empty string')
+    const chart = validateChart(input.chart)
+    // Two writers at once queue here, so each gets its own version (issue #213).
+    await this.lockTenant(`nostro:tenant-chart:${this.s}:${input.tenantId}`)
+    const [latest] = await this.run<{ v: number | null }>(
+      `SELECT MAX(version) AS v FROM ${this.s}.tenant_charts WHERE tenant_id = ? FOR UPDATE`,
+      [input.tenantId],
+    )
+    const version = Number(latest?.v ?? 0) + 1
+    const createdAt = this.now()
+    await this.run(
+      `INSERT INTO ${this.s}.tenant_charts (tenant_id, version, chart, note, created_at) VALUES (?, ?, ?, ?, ?)`,
+      [input.tenantId, version, JSON.stringify(chartJson(chart)), input.note ?? null, createdAt],
+    )
+    return Object.freeze({ tenantId: input.tenantId, version, chart, note: input.note ?? null, createdAt })
   }
 
   async insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening> {
@@ -2825,12 +2878,13 @@ class MysqlTx extends MysqlReader implements StoreTx {
         line.expectationId ?? null,
         line.exceptionId ?? null,
         JSON.stringify(await this.dimensionsFor(n.tenantId, line)),
+        line.rule ?? null,
       ]),
     )
     const linesInsert = valuesSql(lineRows)
     await this.run(
       `INSERT INTO ${this.s}.journal_lines (
-         entry_id, tenant_id, line_no, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions
+         entry_id, tenant_id, line_no, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions, rule
         ) VALUES ${linesInsert.sql}`,
       linesInsert.params,
     )
@@ -3256,6 +3310,11 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
               tenantId, rec.data.network, rec.data.account, rec.data.entityId, rec.data.createdAt,
             ])
             break
+          case 'tenant_chart':
+            await exec(`INSERT INTO ${this.s}.tenant_charts (tenant_id, version, chart, note, created_at) VALUES (?, ?, ?, ?, ?)`, [
+              tenantId, rec.data.version, JSON.stringify(chartJson(rec.data.chart)), rec.data.note, rec.data.createdAt,
+            ])
+            break
           case 'account_opening':
             await exec(`INSERT INTO ${this.s}.account_openings (id, tenant_id, network, account, ledger, occurred_at, balances_json, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
               rec.data.id, tenantId, rec.data.network, rec.data.account, rec.data.ledger, rec.data.occurredAt, JSON.stringify(rec.data.balances.map(storedOpeningBalance)), rec.data.note, rec.data.createdAt,
@@ -3343,9 +3402,9 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
             journalSeqMap.set(rec.data.seq, Number(((seqRowsJ[0] as unknown) as { seq: number }).seq))
             for (let idx = 0; idx < rec.data.lines.length; idx++) {
               const line = rec.data.lines[idx]!
-              await exec(`INSERT INTO ${this.s}.journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+              await exec(`INSERT INTO ${this.s}.journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions, rule) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
                 rec.data.id, idx + 1, tenantId, line.account, line.entityId ?? null, line.role, line.side, line.amount.asset, line.amount.decimals, line.amount.raw.toString(), line.expectationId, line.exceptionId,
-                line.dimensions == null ? null : JSON.stringify(line.dimensions),
+                line.dimensions == null ? null : JSON.stringify(line.dimensions), line.rule ?? null,
               ])
             }
             break
@@ -3459,6 +3518,7 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM ${s}.internal_transfer_links GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(valued_at), MAX(valued_at) FROM ${s}.movement_valuations GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM ${s}.account_openings GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM ${s}.tenant_charts GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM ${s}.entities GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM ${s}.account_entities GROUP BY tenant_id
         UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM ${s}.api_keys GROUP BY tenant_id

@@ -267,7 +267,7 @@ describe('planPosting: later changes are adjustments', () => {
     const chart = {
       ...DEFAULT_CHART,
       unapplied: 'liabilities:holding',
-      cash: () => 'assets:bank',
+      cash: 'assets:bank:{account}',
     }
     expect(planPosting(m, [], [amb], entries, { chart })).toBeNull()
   })

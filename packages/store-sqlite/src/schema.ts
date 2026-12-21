@@ -1267,6 +1267,23 @@ PRIMARY KEY (tenant_id, destination)
         )
       BEGIN SELECT RAISE(ABORT, 'fingerprint_suffix already in use on this account/asset'); END;
   `,
+  // The rule that chose a line's account, and every version of a tenant's chart (issues #212, #213).
+  `
+    ALTER TABLE journal_lines ADD COLUMN rule TEXT;
+    CREATE TABLE tenant_charts (
+      tenant_id  TEXT NOT NULL,
+      version    INTEGER NOT NULL CHECK (version >= 1),
+      chart      TEXT NOT NULL,
+      note       TEXT,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id, version)
+    );
+    CREATE TRIGGER tenant_charts_no_update BEFORE UPDATE ON tenant_charts
+      BEGIN SELECT RAISE(ABORT, 'tenant charts are append-only'); END;
+    CREATE TRIGGER tenant_charts_no_delete BEFORE DELETE ON tenant_charts
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'tenant charts are append-only'); END;
+  `,
 ]
 
 export const SCHEMA_LISTS = {

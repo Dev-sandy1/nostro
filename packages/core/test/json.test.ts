@@ -109,9 +109,9 @@ describe('JSON for records', () => {
     expect(allocationJson(a)).toMatchObject({ amount: HUGE.toString(), asset: USDC, strategy: 'muxed_id', score: 1 })
     expect(exceptionJson(x)).toMatchObject({ amount: null, asset: null, evidence: { why: ['x'] }, resolvedAt: null })
     expect(journalEntryJson(j).lines).toEqual([
-      { account: 'cash', entityId: null, role: 'cash', side: 'debit', amount: HUGE.toString(), asset: USDC, expectationId: null, exceptionId: null, dimensions: null },
+      { account: 'cash', entityId: null, role: 'cash', side: 'debit', amount: HUGE.toString(), asset: USDC, expectationId: null, exceptionId: null, dimensions: null, rule: null },
       // A line linked to an expectation carries a copy of its metadata (issue #217).
-      { account: 'ar', entityId: null, role: 'receivable', side: 'credit', amount: HUGE.toString(), asset: USDC, expectationId: e.id, exceptionId: null, dimensions: { po: '77' } },
+      { account: 'ar', entityId: null, role: 'receivable', side: 'credit', amount: HUGE.toString(), asset: USDC, expectationId: e.id, exceptionId: null, dimensions: { po: '77' }, rule: null },
     ])
   })
 

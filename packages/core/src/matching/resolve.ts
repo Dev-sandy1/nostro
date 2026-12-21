@@ -20,7 +20,7 @@
  * acting at once cannot both decide it.
  */
 import type { PostOptions } from '../journal/index.js'
-import { postMovement } from '../journal/index.js'
+import { chartForPosting, postMovement, postOptions } from '../journal/index.js'
 import type { Allocation, ExceptionCode, ExceptionRecord, JournalEntry, Movement } from '../model/index.js'
 import { ValidationError, allocationJson, exceptionJson, journalEntryJson, movementJson } from '../model/index.js'
 import { Money, PrecisionError } from '../money/index.js'
@@ -89,6 +89,7 @@ const OWED_BACK: readonly ExceptionCode[] = ['OVERPAYMENT', 'DUPLICATE_PAYMENT']
 async function applyMovementTx(tx: StoreTx, options: Omit<ApplyOptions, 'store'>): Promise<MovementResolution> {
   const { tenantId, movementId, note } = options
   required('note', note)
+  await chartForPosting(tx, options.tenantId, options)
   if (options.allocations.length === 0) throw new ValidationError('allocations', 'name at least one expectation')
   const movement = await undecided(tx, tenantId, movementId)
   const already = await tx.listAllocations({ tenantId, movementId })
@@ -133,7 +134,7 @@ async function applyMovementTx(tx: StoreTx, options: Omit<ApplyOptions, 'store'>
     })
   }
   const next = await tx.setDisposition(tenantId, movementId, left.isPositive() ? 'partial' : 'allocated')
-  return { movement: next, allocations, closed, opened, journalEntry: await postMovement(tx, tenantId, movementId, options) }
+  return { movement: next, allocations, closed, opened, journalEntry: await postMovement(tx, tenantId, movementId, postOptions(options)) }
 }
 
 export async function applyMovement(options: ApplyOptions): Promise<MovementResolution> {
@@ -144,13 +145,14 @@ export async function applyMovement(options: ApplyOptions): Promise<MovementReso
 async function ignoreMovementTx(tx: StoreTx, options: Omit<IgnoreOptions, 'store'>): Promise<MovementResolution> {
   const { tenantId, movementId, reason } = options
   required('reason', reason)
+  await chartForPosting(tx, options.tenantId, options)
   await undecided(tx, tenantId, movementId)
   const closed: ExceptionRecord[] = []
   for (const x of await tx.listExceptions({ tenantId, movementId, status: 'open' })) {
     closed.push(await tx.resolveException(tenantId, x.id, { status: 'dismissed', note: reason }))
   }
   const next = await tx.setDisposition(tenantId, movementId, 'ignored', reason)
-  return { movement: next, allocations: [], closed, opened: null, journalEntry: await postMovement(tx, tenantId, movementId, options) }
+  return { movement: next, allocations: [], closed, opened: null, journalEntry: await postMovement(tx, tenantId, movementId, postOptions(options)) }
 }
 
 export async function ignoreMovement(options: IgnoreOptions): Promise<MovementResolution> {
@@ -263,6 +265,7 @@ async function alreadyAppliedReportTx(
 
 async function decideExceptionTx(tx: StoreTx, options: Omit<DecideExceptionOptions, 'store'>): Promise<ResolutionReport> {
   const { tenantId, exceptionId, decision } = options
+  await chartForPosting(tx, options.tenantId, options)
   let exception = await tx.getException(tenantId, exceptionId)
   if (exception === null) throw new NotFoundError('exception', exceptionId)
   if (exception.movementId !== null) {
@@ -284,7 +287,7 @@ async function decideExceptionTx(tx: StoreTx, options: Omit<DecideExceptionOptio
 
   const movementId = exception.movementId
   if (movementId === null) throw new ValidationError('action', 'this exception is about no movement: close it instead')
-  const shared = { tenantId, movementId, ...(options.chart === undefined ? {} : { chart: options.chart }) }
+  const shared = { tenantId, movementId, ...postOptions(options) }
   if (decision.action === 'ignore') return ignoreMovementTx(tx, { ...shared, reason: decision.note })
 
   const movement = await tx.getMovement(tenantId, movementId)
@@ -348,14 +351,14 @@ function asBatchError(err: unknown): { code: string; detail: string } | null {
   return null
 }
 
-export async function decideExceptions(options: {
+export async function decideExceptions(options: PostOptions & {
   readonly store: Store
   readonly tenantId: string
   readonly decisions: readonly BatchDecisionItem[]
   readonly mode: BatchResolveMode
-  readonly chart?: DecideExceptionOptions['chart']
 }): Promise<BatchResolveReport> {
   const { store, tenantId, decisions, mode } = options
+  await chartForPosting(store, tenantId, options)
   if (decisions.length === 0) throw new ValidationError('decisions', 'must not be empty')
   if (decisions.length > BATCH_DECISION_LIMIT) {
     throw new ValidationError('decisions', `must not exceed ${BATCH_DECISION_LIMIT} rows`)
@@ -371,7 +374,7 @@ export async function decideExceptions(options: {
             tenantId,
             exceptionId: item.exceptionId,
             decision: item.decision,
-            ...(options.chart === undefined ? {} : { chart: options.chart }),
+            ...postOptions(options),
           })
           results.push({ index: i, exceptionId: item.exceptionId, result })
         }
@@ -397,7 +400,7 @@ export async function decideExceptions(options: {
         tenantId,
         exceptionId: item.exceptionId,
         decision: item.decision,
-        ...(options.chart === undefined ? {} : { chart: options.chart }),
+        ...postOptions(options),
       })
       results.push({ index: i, exceptionId: item.exceptionId, result })
       applied++
@@ -429,7 +432,7 @@ export async function reverseAllocation(options: PostOptions & {
       detail: 'Allocation reversed: ' + reason, evidence: { allocationId, reason },
     })
     await tx.setDisposition(tenantId, movementId, live.length ? 'partial' : 'exception')
-    await postMovement(tx, tenantId, movementId, options)
+    await postMovement(tx, tenantId, movementId, postOptions(options))
     return reversed
   })
 }

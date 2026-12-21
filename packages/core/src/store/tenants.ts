@@ -112,6 +112,7 @@ export const TENANT_DELETE_ORDER = [
   'account_entities',
   'entities',
   'account_openings',
+  'tenant_charts',
   'events',
   'event_prune_state',
   'webhook_delivery_attempts',

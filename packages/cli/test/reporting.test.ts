@@ -1,3 +1,4 @@
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { MapPriceSource, Money, NATIVE, asset, postManualEntry, reconcile, valueMovements } from '@nostro-labs/nostro'
@@ -39,7 +40,7 @@ async function reportingBooks() {
     }
   }
   await store.close()
-  return { cwd, entryCount: entries.length, firstPostedAt: first.postedAt.toISOString(), cashKnownAt: cashKnownAt.toString() }
+  return { cwd, entryCount: entries.length, firstPostedAt: first.postedAt.toISOString(), cashKnownAt: Money.fromRaw(cashKnownAt, NATIVE).toString() }
 }
 
 /**
@@ -91,10 +92,10 @@ describe('accounting reports through the CLI', () => {
       const output = await nostro(cwd,['report',...command,'--json'])
       expect(output.code,output.stderr).toBe(0)
       const report = JSON.parse(output.stdout)
-      if (command[0] === 'trial-balance') expect(report).toMatchObject({balanced:true,assetTotals:[{asset:'native',net:'0'}]})
-      if (command[0] === 'ledger') expect(report.closingBalance).toBe('199999900')
+      if (command[0] === 'trial-balance') expect(report).toMatchObject({balanced:true,assetTotals:[{asset:'native',net:'0.0000000'}]})
+      if (command[0] === 'ledger') expect(report.closingBalance).toBe('19.9999900')
       if (command[0] === 'balance-sheet') expect(report.balanced).toBe(true)
-      if (command[0] === 'income') expect(report.netResult).toEqual([{asset:'native',amount:'19999900'}])
+      if (command[0] === 'income') expect(report.netResult).toEqual([{asset:'native',amount:'1.9999900'}])
       if (command[0] === 'aging') {
         expect(report.receivables.items[0].remainingAmount).toBe('9.0000000')
         expect(report.payables.items[0].remainingAmount).toBe('6.0000000')
@@ -141,6 +142,27 @@ describe('accounting reports through the CLI', () => {
     }
   })
 
+  it('refuses an unknown gains method instead of using FIFO (issue #211)', async () => {
+    const cwd = await migrated()
+    const hifo = await nostro(cwd, ['report', 'gains', '--asset', 'native', '--method', 'hifo'])
+    expect(hifo.code).toBe(2)
+    expect(hifo.stderr).toContain('--method must be fifo or lifo')
+  })
+
+  it('takes opening costs from a file, keyed by wallet and asset (issue #211)', async () => {
+    const cwd = await migrated()
+    const wallet = A
+    await writeFile(join(cwd, 'costs.json'), JSON.stringify({ [wallet]: { native: '12.50' } }))
+    const ok = await nostro(cwd, ['report', 'gains', '--asset', 'native', '--opening-costs', 'costs.json', '--json'])
+    expect(ok.code, ok.stderr).toBe(0)
+    expect(JSON.parse(ok.stdout)).toMatchObject({ method: 'fifo', unvaluedOpenings: [], transfers: [] })
+    await writeFile(join(cwd, 'bad.json'), JSON.stringify({ [wallet]: { native: 12.5 } }))
+    const bad = await nostro(cwd, ['report', 'gains', '--asset', 'native', '--opening-costs', 'bad.json'])
+    expect(bad.code).toBe(2)
+    expect(bad.stderr).toContain('decimal string')
+    expect((await nostro(cwd, ['report', 'gains', '--asset', 'native', '--opening-costs', 'missing.json'])).code).toBe(2)
+  })
+
   it('reports intercompany balances, and consolidates them out of the group books', async () => {
     const cwd = await intercompanyBooks()
 
@@ -154,17 +176,17 @@ describe('accounting reports through the CLI', () => {
     expect(json).toMatchObject({ asOf: null, agreed: true })
     expect(json.rows).toEqual([{
       entityA: 'alpha', entityB: 'beta', nameA: 'Alpha', nameB: 'Beta', asset: 'native',
-      paidAToB: '50000000', paidBToA: '0', net: '50000000', owedBy: 'beta', agreed: true,
+      paidAToB: '5.0000000', paidBToA: '0.0000000', net: '5.0000000', owedBy: 'beta', agreed: true,
     }])
 
     const tb = JSON.parse((await nostro(cwd, ['report', 'trial-balance', '--consolidated', '--json'])).stdout)
     expect(tb).toMatchObject({ balanced: true, consolidated: true })
     expect(tb.eliminations).toEqual([
-      { account: 'assets:due-from', asset: 'native', role: 'due_from', removed: '50000000' },
-      { account: 'liabilities:due-to', asset: 'native', role: 'due_to', removed: '50000000' },
+      { account: 'assets:due-from', asset: 'native', role: 'due_from', removed: '5.0000000' },
+      { account: 'liabilities:due-to', asset: 'native', role: 'due_to', removed: '5.0000000' },
     ])
-    expect(tb.lines.find((l: { account: string }) => l.account === 'assets:due-from')).toMatchObject({ netBalance: '0' })
-    expect(tb.lines.find((l: { account: string }) => l.account === 'liabilities:due-to')).toMatchObject({ netBalance: '0' })
+    expect(tb.lines.find((l: { account: string }) => l.account === 'assets:due-from')).toMatchObject({ netBalance: '0.0000000' })
+    expect(tb.lines.find((l: { account: string }) => l.account === 'liabilities:due-to')).toMatchObject({ netBalance: '0.0000000' })
     expect((await nostro(cwd, ['report', 'trial-balance', '--consolidated'])).stdout).toContain('Eliminated intercompany')
 
     const bs = JSON.parse((await nostro(cwd, ['report', 'balance-sheet', '--consolidated', '--json'])).stdout)
@@ -180,7 +202,7 @@ describe('accounting reports through the CLI', () => {
     // A pair that paid each other the same amount nets to zero: still listed, owed by nobody.
     const returnedCwd = await intercompanyBooks({ returned: true })
     const returned = JSON.parse((await nostro(returnedCwd, ['report', 'intercompany', '--json'])).stdout)
-    expect(returned.rows[0]).toMatchObject({ paidAToB: '50000000', paidBToA: '50000000', net: '0', owedBy: null, agreed: true })
+    expect(returned.rows[0]).toMatchObject({ paidAToB: '5.0000000', paidBToA: '5.0000000', net: '0.0000000', owedBy: null, agreed: true })
     expect((await nostro(returnedCwd, ['report', 'intercompany'])).stdout).toContain('—')
 
     // An unassigned wallet reports as entity none, in a non-native asset.

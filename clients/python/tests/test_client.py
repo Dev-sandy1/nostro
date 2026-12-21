@@ -165,6 +165,17 @@ def test_query_names_match_openapi_including_reserved_words():
     assert json.loads(opener.requests[0].data) == {"from": "expenses:old", "to": "expenses:new"}
 
 
+def test_gains_report_and_chart_routes():
+    opener = FakeOpener(FakeResponse(b'{"method":"lifo"}'), FakeResponse(b'{"version":null}'))
+    client = Client("http://example.test", API_KEY, opener=opener)
+    assert client.gains_report(asset="native", method="lifo", from_="2026-01-01T00:00:00Z") == {"method": "lifo"}
+    url = opener.requests[0].full_url
+    assert url.startswith("http://example.test/v1/reports/gains?")
+    assert "asset=native" in url and "method=lifo" in url and "from=2026-01-01" in url
+    assert client.get_chart() == {"version": None}
+    assert opener.requests[1].full_url == "http://example.test/v1/chart"
+
+
 def test_export_journal_returns_csv_text():
     opener = FakeOpener(FakeResponse(b"sequence,date\r\n1,2026-01-01\r\n", content_type="text/csv"))
     client = Client("http://example.test", API_KEY, opener=opener)

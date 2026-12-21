@@ -594,7 +594,9 @@ describe('costBasis', () => {
     )
     const report = await costBasis({ store, tenantId: T, asset: NATIVE })
     expect(report.unvaluedCredits).toHaveLength(1)
-    expect(report.openLots).toHaveLength(0)
+    // The lot is still listed, with its cost marked unknown (issue #211).
+    expect(report.openLots).toHaveLength(1)
+    expect(report.openLots[0]).toMatchObject({ costKnown: false, remainingAmount: xlm('10') })
   })
 
   it('handles LIFO ordering', async () => {

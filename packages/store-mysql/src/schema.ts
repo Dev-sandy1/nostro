@@ -921,6 +921,29 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        GENERATED ALWAYS AS (CASE WHEN status IN ('open', 'partially_paid') THEN fingerprint_suffix END) STORED`,
     `CREATE UNIQUE INDEX expectations_fingerprint ON ${s}.expectations (tenant_id, account, asset, open_fingerprint)`,
   ],
+  // The rule that chose a line's account, and every version of a tenant's chart (issues #212, #213).
+  (s) => [
+    `ALTER TABLE ${s}.journal_lines ADD COLUMN rule TEXT NULL`,
+    `CREATE TABLE IF NOT EXISTS ${s}.tenant_charts (
+       tenant_id  ${T} NOT NULL,
+       version    INT NOT NULL,
+       chart      JSON NOT NULL,
+       note       TEXT NULL,
+       created_at ${TIME} NOT NULL,
+       PRIMARY KEY (tenant_id, version),
+       CONSTRAINT tenant_charts_version_check CHECK (version >= 1)
+     )${ENGINE}`,
+    `CREATE TRIGGER tenant_charts_append_only_u BEFORE UPDATE ON ${s}.tenant_charts
+       FOR EACH ROW BEGIN
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'tenant charts are append-only';
+       END`,
+    `CREATE TRIGGER tenant_charts_append_only_d BEFORE DELETE ON ${s}.tenant_charts
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'tenant charts are append-only';
+         END IF;
+       END`,
+  ],
 ]
 
 export const SCHEMA_LISTS = {

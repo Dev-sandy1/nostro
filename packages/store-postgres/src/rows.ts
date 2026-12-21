@@ -616,6 +616,7 @@ export interface JournalLineRow {
   account: string
   entity_id: string | null
   dimensions: Record<string, string> | null
+  rule?: string | null
   role: JournalLine['role']
   side: JournalLine['side']
   asset: string
@@ -644,6 +645,7 @@ export function toJournalEntry(r: JournalEntryRow, lines: readonly JournalLineRo
           account: l.account,
           entityId: l.entity_id,
           dimensions: l.dimensions ?? null,
+          rule: l.rule ?? null,
           role: l.role,
           side: l.side,
           amount: money(l.amount, l.asset, l.decimals),

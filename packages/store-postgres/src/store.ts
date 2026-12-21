@@ -189,7 +189,25 @@ import {
   isOutboxCursor,
   oldestFirst,
 } from '@nostro-labs/nostro'
-import type { DumpRecord, LoadableStore } from '@nostro-labs/nostro'
+import type { DumpRecord, LoadableStore, NewTenantChart, TenantChart } from '@nostro-labs/nostro'
+import { chartJson, validateChart } from '@nostro-labs/nostro'
+
+interface TenantChartRow {
+  tenant_id: string
+  version: number
+  chart: unknown
+  note: string | null
+  created_at: Date
+}
+
+const toTenantChart = (r: TenantChartRow): TenantChart =>
+  Object.freeze({
+    tenantId: r.tenant_id,
+    version: Number(r.version),
+    chart: validateChart(typeof r.chart === 'string' ? JSON.parse(r.chart) : r.chart),
+    note: r.note ?? null,
+    createdAt: r.created_at,
+  })
 import type {
   AccountEntityRow,
   AccountOpeningRow,
@@ -741,6 +759,18 @@ class PgReader implements StoreReader {
     return row === undefined ? null : toAccountOpening(row)
   }
 
+  async getTenantChart(tenantId: string, version?: number): Promise<TenantChart | null> {
+    const [row] = version === undefined
+      ? await this.run<TenantChartRow>(`SELECT * FROM ${this.s}.tenant_charts WHERE tenant_id = $1 ORDER BY version DESC LIMIT 1`, [tenantId])
+      : await this.run<TenantChartRow>(`SELECT * FROM ${this.s}.tenant_charts WHERE tenant_id = $1 AND version = $2`, [tenantId, version])
+    return row === undefined ? null : toTenantChart(row)
+  }
+
+  async listTenantCharts(tenantId: string): Promise<TenantChart[]> {
+    const rows = await this.run<TenantChartRow>(`SELECT * FROM ${this.s}.tenant_charts WHERE tenant_id = $1 ORDER BY version`, [tenantId])
+    return rows.map(toTenantChart)
+  }
+
   async listAccountOpenings(q: AccountOpeningQuery): Promise<AccountOpening[]> {
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
@@ -1034,12 +1064,17 @@ class PgReader implements StoreReader {
   }
 
   async listValuations(q: ValuationQuery): Promise<MovementValuation[]> {
+    if (q.movementIds?.length === 0) return []
     let sql = `SELECT * FROM ${this.s}.movement_valuations WHERE tenant_id = $1`
     const params: unknown[] = [q.tenantId]
     let idx = 2
     if (q.movementId !== undefined) {
       sql += ` AND movement_id = $${idx++}`
       params.push(q.movementId)
+    }
+    if (q.movementIds !== undefined) {
+      sql += ` AND movement_id = ANY($${idx++}::text[])`
+      params.push([...q.movementIds])
     }
     if (q.reportingAsset !== undefined) {
       sql += ` AND reporting_asset = $${idx++}`
@@ -1883,6 +1918,20 @@ class PgTx extends PgReader implements StoreTx {
       throw err
     }
     return record
+  }
+
+  async insertTenantChart(input: NewTenantChart): Promise<TenantChart> {
+    if (typeof input.tenantId !== 'string' || input.tenantId === '') throw new ValidationError('tenantId', 'must be a non-empty string')
+    const chart = validateChart(input.chart)
+    // Two writers at once queue here, so each gets its own version (issue #213).
+    await this.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:tenant-chart:${this.s}:${input.tenantId}`])
+    const [row] = await this.run<TenantChartRow>(
+      `INSERT INTO ${this.s}.tenant_charts (tenant_id, version, chart, note, created_at)
+       SELECT $1, COALESCE(MAX(version), 0) + 1, $2::jsonb, $3, $4 FROM ${this.s}.tenant_charts WHERE tenant_id = $1
+       RETURNING *`,
+      [input.tenantId, JSON.stringify(chartJson(chart)), input.note ?? null, this.now()],
+    )
+    return toTenantChart(row!)
   }
 
   async insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening> {
@@ -2857,17 +2906,18 @@ class PgTx extends PgReader implements StoreTx {
         expectation_id: line.expectationId ?? null,
         exception_id: line.exceptionId ?? null,
         dimensions: await this.dimensionsFor(n.tenantId, line),
+        rule: line.rule ?? null,
       })),
     )
     const lines = await this.run<JournalLineRow>(
       `INSERT INTO ${this.s}.journal_lines (
-         entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions
+         entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions, rule
        )
        SELECT $1, x.line_no, $2, x.account, x.entity_id, x.role, x.side, x.asset, x.decimals,
-              x.amount, x.expectation_id, x.exception_id, x.dimensions
+              x.amount, x.expectation_id, x.exception_id, x.dimensions, x.rule
          FROM jsonb_to_recordset($3::jsonb) AS x(
            line_no integer, account text, entity_id text, role text, side text, asset text, decimals integer,
-           amount numeric, expectation_id text, exception_id text, dimensions jsonb
+           amount numeric, expectation_id text, exception_id text, dimensions jsonb, rule text
          )
         ORDER BY x.line_no
        RETURNING *`,
@@ -3361,6 +3411,11 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
               tenantId, rec.data.network, rec.data.account, rec.data.entityId, rec.data.createdAt,
             ])
             break
+          case 'tenant_chart':
+            await exec(`INSERT INTO ${this.s}.tenant_charts (tenant_id, version, chart, note, created_at) VALUES ($1, $2, $3::jsonb, $4, $5)`, [
+              tenantId, rec.data.version, JSON.stringify(chartJson(rec.data.chart)), rec.data.note, rec.data.createdAt,
+            ])
+            break
           case 'account_opening':
             await exec(`INSERT INTO ${this.s}.account_openings (id, tenant_id, network, account, ledger, occurred_at, balances_json, note, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [
               rec.data.id, tenantId, rec.data.network, rec.data.account, rec.data.ledger, rec.data.occurredAt, JSON.stringify(rec.data.balances.map(storedOpeningBalance)), rec.data.note, rec.data.createdAt,
@@ -3448,9 +3503,9 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
             journalSeqMap.set(rec.data.seq, row!.seq)
             for (let idx = 0; idx < rec.data.lines.length; idx++) {
               const line = rec.data.lines[idx]!
-              await exec(`INSERT INTO ${this.s}.journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)`, [
+              await exec(`INSERT INTO ${this.s}.journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions, rule) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14)`, [
                 rec.data.id, idx + 1, tenantId, line.account, line.entityId ?? null, line.role, line.side, line.amount.asset, line.amount.decimals, line.amount.raw.toString(), line.expectationId, line.exceptionId,
-                line.dimensions == null ? null : JSON.stringify(line.dimensions),
+                line.dimensions == null ? null : JSON.stringify(line.dimensions), line.rule ?? null,
               ])
             }
             break
@@ -3565,6 +3620,7 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
           UNION ALL SELECT tenant_id, 0::bigint, 0::bigint, 0::bigint, MIN(created_at), MAX(created_at) FROM ${s}.internal_transfer_links GROUP BY tenant_id
           UNION ALL SELECT tenant_id, 0::bigint, 0::bigint, 0::bigint, MIN(valued_at), MAX(valued_at) FROM ${s}.movement_valuations GROUP BY tenant_id
           UNION ALL SELECT tenant_id, 0::bigint, 0::bigint, 0::bigint, MIN(created_at), MAX(created_at) FROM ${s}.account_openings GROUP BY tenant_id
+          UNION ALL SELECT tenant_id, 0::bigint, 0::bigint, 0::bigint, MIN(created_at), MAX(created_at) FROM ${s}.tenant_charts GROUP BY tenant_id
           UNION ALL SELECT tenant_id, 0::bigint, 0::bigint, 0::bigint, MIN(created_at), MAX(created_at) FROM ${s}.entities GROUP BY tenant_id
           UNION ALL SELECT tenant_id, 0::bigint, 0::bigint, 0::bigint, MIN(created_at), MAX(created_at) FROM ${s}.account_entities GROUP BY tenant_id
           UNION ALL SELECT tenant_id, 0::bigint, 0::bigint, 0::bigint, MIN(created_at), MAX(created_at) FROM ${s}.api_keys GROUP BY tenant_id

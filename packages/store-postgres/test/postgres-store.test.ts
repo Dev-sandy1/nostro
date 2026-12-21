@@ -842,6 +842,7 @@ if (pool === undefined) {
           watched_accounts: 'watched_account',
           sync_state: 'sync_state',
           decisions: 'decision',
+          tenant_charts: 'tenant_chart',
         }
         const covered = new Set<string>(DUMP_RECORD_TYPES)
         covered.add('omitted')
