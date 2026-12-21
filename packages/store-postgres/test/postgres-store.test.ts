@@ -85,6 +85,7 @@ if (pool === undefined) {
   })
   describeStoreConformance('PostgresStore (RLS)', () => freshStore({ rls: { enabled: true, appRole } }), {
     contractVersion: STORE_CONTRACT_VERSION,
+    singleTenantWrites: true,
   })
 
   describe('PostgresStore', () => {
@@ -605,6 +606,7 @@ if (pool === undefined) {
         await pool.query(
           `DROP FUNCTION ${s}.journal_entry_balanced, ${s}.journal_line_balanced, ${s}.journal_check_entry, ${s}.journal_append_only, ${s}.events_append_only, ${s}.journal_period_actions_append_only`,
         )
+        await pool.query(`DROP TABLE IF EXISTS ${s}.api_writes, ${s}.movement_source_records, ${s}.source_records, ${s}.networks; DROP INDEX IF EXISTS ${s}.movements_tenant_asset_seq, ${s}.expectations_tenant_due_at`)
         await pool.query(`DELETE FROM ${s}.migrations WHERE version > 1`)
         await store.migrate()
         expect((await store.getMovement('t', movement.id))!.amount.toString()).toBe('10.0000000')
@@ -636,7 +638,8 @@ if (pool === undefined) {
         expect(damaged.differences).toContainEqual(
           expect.objectContaining({ kind: 'trigger', name: 'events.events_append_only', status: 'missing' }),
         )
-      })
+        // Each checkSchema() migrates a scratch schema from nothing, so this takes seconds.
+      }, 60_000)
 
       it('matches core value lists in schema.ts', () => {
         expect([...SCHEMA_LISTS.movementKinds]).toEqual([...MOVEMENT_KINDS])
@@ -649,7 +652,8 @@ if (pool === undefined) {
       })
 
       it('writes batches of 1, 10 and 200 movements and expectations with a flat number of statements and no pg deprecation warnings', async () => {
-        const store = await freshStore()
+        // Creates the schema the metered store below runs against.
+        await freshStore()
         const warnings: string[] = []
         const onWarning = (w: Error) => warnings.push(w.message)
         process.on('warning', onWarning)
@@ -663,45 +667,54 @@ if (pool === undefined) {
               statements++
               return (origQuery as (...a: unknown[]) => unknown)(...args)
             }) as typeof client.query
-            const wrappedPool = {
-              connect: async () => client,
-              query: pool.query.bind(pool),
-              end: async () => undefined,
-            } as unknown as pg.Pool
-            const metered = new PostgresStore({ pool: wrappedPool, schema: schemas[schemas.length - 1]! })
-            // Warm up versionChecked
-            await metered.transaction(async () => undefined)
-            statements = 0
-            if (kind === 'movements') {
-              await metered.transaction((tx) =>
-                tx.insertMovements(
-                  Array.from({ length: size }, (_, i) => ({
-                    tenantId: 't',
-                    network: 'testnet',
-                    source: 'horizon',
-                    externalId: `flat-${size}-${i}`,
-                    account,
-                    direction: 'credit' as const,
-                    kind: 'transfer' as const,
-                    amount: Money.parse('10', NATIVE),
-                    ledger: 100 + i,
-                    occurredAt: new Date('2026-10-01T00:00:00Z'),
-                  })),
-                ),
-              )
-            } else {
-              await metered.transaction((tx) =>
-                tx.insertExpectations(
-                  Array.from({ length: size }, (_, i) => ({
-                    tenantId: 't',
-                    reference: `FLAT-${size}-${i}`,
-                    account,
-                    amount: Money.parse('10', NATIVE),
-                  })),
-                ),
-              )
+            // Every transaction of the metered store gets this one client back, so it is released
+            // to the pool once, when the measurement is done, not after each transaction.
+            const release = client.release.bind(client)
+            client.release = (() => undefined) as typeof client.release
+            try {
+              const wrappedPool = {
+                connect: async () => client,
+                query: pool.query.bind(pool),
+                end: async () => undefined,
+              } as unknown as pg.Pool
+              const metered = new PostgresStore({ pool: wrappedPool, schema: schemas[schemas.length - 1]! })
+              // Warm up versionChecked
+              await metered.transaction(async () => undefined)
+              statements = 0
+              if (kind === 'movements') {
+                await metered.transaction((tx) =>
+                  tx.insertMovements(
+                    Array.from({ length: size }, (_, i) => ({
+                      tenantId: 't',
+                      network: 'testnet',
+                      source: 'horizon',
+                      externalId: `flat-${size}-${i}`,
+                      account,
+                      direction: 'credit' as const,
+                      kind: 'transfer' as const,
+                      amount: Money.parse('10', NATIVE),
+                      ledger: 100 + i,
+                      occurredAt: new Date('2026-10-01T00:00:00Z'),
+                    })),
+                  ),
+                )
+              } else {
+                await metered.transaction((tx) =>
+                  tx.insertExpectations(
+                    Array.from({ length: size }, (_, i) => ({
+                      tenantId: 't',
+                      reference: `FLAT-${size}-${i}`,
+                      account,
+                      amount: Money.parse('10', NATIVE),
+                    })),
+                  ),
+                )
+              }
+              return statements
+            } finally {
+              client.query = origQuery as typeof client.query
+              release()
             }
-            return statements
           }
 
           const m1 = await countsFor(1, 'movements')
@@ -806,6 +819,8 @@ if (pool === undefined) {
           entities: 'entity',
           account_entities: 'account_entity',
           internal_transfer_links: 'internal_transfer_link',
+          source_records: 'movement_source_record',
+          movement_source_records: 'movement_source_record',
           api_keys: 'omitted',
           watched_accounts: 'watched_account',
           sync_state: 'sync_state',
@@ -833,6 +848,7 @@ if (pool === undefined) {
           }),
         )
         await pool.query(`DROP TABLE ${s}.refund_links, ${s}.movement_valuations, ${s}.event_prune_state, ${s}.exports, ${s}.accrual_modes, ${s}.expectation_reference_index`)
+        await pool.query(`DROP TABLE IF EXISTS ${s}.api_writes, ${s}.movement_source_records, ${s}.source_records, ${s}.networks; DROP INDEX IF EXISTS ${s}.movements_tenant_asset_seq, ${s}.expectations_tenant_due_at`)
         await pool.query(`DELETE FROM ${s}.migrations WHERE version >= 5`)
         await store.migrate()
         const ids = async (key: string) =>

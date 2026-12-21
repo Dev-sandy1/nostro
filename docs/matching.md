@@ -184,6 +184,49 @@ Ids are not permanent: `nostro amend ... --muxed-id none` (or `muxedId: null`) c
 can be reassigned. Uniqueness is checked against current rows, not a high-water mark, so clearing the
 highest id can make a later issue reuse it.
 
+### Telling the payer what to send
+
+A payment settles an expectation when the payer uses the right address, memo and amount.
+`paymentRequest()` says what those are, so they can go on the invoice:
+
+```ts
+import { paymentRequestFor } from '@nostro-labs/nostro'
+const request = await paymentRequestFor({ store, tenantId, expectationId, network: 'testnet' })
+// { account, muxedAddress, memo, amount, asset, uri, warnings }
+```
+
+Over HTTP it is `GET /v1/expectations/{id}/payment-request?network=testnet`, and on the command line
+`nostro payment-request INV-1042 --network testnet`. Both clients have it (`getPaymentRequest`,
+`get_payment_request`).
+
+The memo is chosen by these rules, in order, each of which `reconcile()` matches on its own:
+
+| The expectation has | The payer sends | Matched by |
+|---|---|---|
+| a memo | that memo, of its type | `memo_text`, `memo_id` or `memo_hash` |
+| a muxed id, no memo | `MEMO_ID` equal to the muxed id, to the `G...` account; or no memo, to the `M...` address | `memo_id`, `muxed_id` |
+| neither, and a reference of at most 28 bytes | `MEMO_TEXT` equal to the reference | `memo_text` |
+| neither, and a longer reference | nothing can identify it: the result has no memo and a `no_memo` warning | amount alone, which never settles |
+
+Some wallets cannot pay an `M...` address, so the request gives both: `muxedAddress` for wallets that
+can, and the `G...` account with a `MEMO_ID` for those that cannot. A text memo holds at most 28 bytes
+of UTF-8; give a long reference a muxed id or a memo, or it cannot be paid unattended.
+
+`amount` is what is still owed: the expected amount less what has been allocated, so a partly paid
+invoice asks only for the rest.
+
+`uri` is a [SEP-7](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0007.md)
+`web+stellar:pay` link. It always names the `G...` account with the memo above, because SEP-7 asks for
+"a valid account ID or payment address" and does not mention muxed accounts. A hash memo, stored as
+hex, is sent base64 as SEP-7 asks. `network` is required, because an expectation does not record one:
+`public` or `testnet`, where testnet adds `network_passphrase=Test SDF Network ; September 2015`. A
+contract token has no link (`uri: null`, with a `no_link` warning), because SEP-7 names assets by code
+and issuer. The link is not signed: nostro holds no keys.
+
+A debit expectation is refused (HTTP 422 `not_payable`): it is money you pay. A settled or cancelled
+one is refused too (HTTP 409 `expectation_closed`). An expectation past its `expiresAt` still gets a
+request, with an `expired` warning, because a payment now will not settle it.
+
 ### Amend and cancel
 
 `nostro amend <reference> --reason <why> ...` (or `POST /v1/expectations/:id/amend`) calls the store
@@ -204,12 +247,13 @@ allocation.
 ### Expiry sweep
 
 `EXPECTATION_EXPIRED` is an expectation-level exception, not a movement disposition.
-`sweepExpectations({ store, tenantId, asOf?, limit? })` pages through open and part-paid expectations
-(500 at a time by default) and opens one exception for each whose `expiresAt` is on or before `asOf`
-(default now). The exception carries the expectation id, account, current amount, a detail with the
-reference and expiry, and evidence `{ asOf, status }`. The sweep is idempotent: an expectation with
-any earlier `EXPECTATION_EXPIRED` exception, open, resolved or dismissed, is left alone. It does not
-settle, cancel or otherwise change the expectation. The sweep treats expiry as inclusive; matching's
+`sweepExpectations({ store, tenantId, asOf?, limit? })` uses the indexed `expiresBefore` filter
+to page through open or partially paid invoices expiring by the cutoff (default now).
+The exception records the unpaid balance at detection and the expiry date in evidence.
+Settlement, cancellation and expiry changes resolve the open exception atomically.
+A dismissed date stays dismissed, but a later date can trigger a new exception.
+Check `errors` for failed writes. Constraint conflicts and already handled dates count as skipped.
+The sweep treats expiry as inclusive; matching's
 late exception is a separate, strict past-due-window check that refuses only payments made after the
 expiry instant with `LATE_BEYOND_WINDOW`. Both can legitimately produce an exception for the same truly
 late, unpaid expectation: the sweep raises `EXPECTATION_EXPIRED` against the expectation and matching
@@ -254,3 +298,31 @@ that needs a new receivable must record a new expectation explicitly. No transac
 Read links through `store.listRefundLinks({tenantId,creditMovementId})`, by `refundMovementId`, or
 by `movementIds`. `GET /v1/movements/{id}` returns `refunds` on either side, with exact decimal
 amounts. See [journal treatment](./journal.md#refunds).
+
+### Payments received before invoicing
+
+After reconciliation, `nostro serve` runs `rematch`. Run `nostro reconcile --rematch`
+to do the same manually. The first run starts at the current invoice event position.
+Use `--rematch --all` to check the entire waiting queue once, including older invoices.
+The batch size controls page length. A private tenant cursor watches invoice creation
+and amendment without holding back webhook retention. A pruned gap triggers a full pass.
+
+Only open unmatched, unexpected credit/debit, missing memo and ambiguous exceptions
+with no allocations qualify. The engine compares all current candidates and requires
+an identifier on the winner. A tie or payer and amount alone stays with a person.
+Resolution preserves prior evidence and records the new decision and journal adjustment
+in the transaction holding the payment lock.
+
+### Subscription schedules
+
+Use `nostro schedule create 'SUB-{period}' --account <G-address> --amount 10 --cadence monthly:31 --start-at 2026-01-01 --memo SUB-42 --payers <G-address> --due-after-days 2 --expires-after-days 14`.
+The monthly day clamps to the last day of shorter months. Due and expiry offsets count
+UTC days from the period date. Due defaults to zero days and expiry is optional.
+Generation records its last period transactionally. Amending metadata preserves the
+schedule identity. When identifiers tie within one schedule, the oldest unpaid period
+wins. Excess stays an overpayment and a fully paid schedule yields a duplicate.
+Ties across schedules still require review.
+
+### Allocation reversals
+
+Run `nostro reverse <allocation-id> --reason "wrong invoice"` or POST a JSON reason to `/v1/allocations/:id/reverse`. The invoice reopens and the entire unexplained balance returns to manual review as PARTIAL_UNRESOLVED. Use apply to select the correct invoice. Refunded payments and prohibited journal entries cannot be reversed.

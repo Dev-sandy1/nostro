@@ -6,8 +6,8 @@ export interface SchemaDifference {
   readonly kind: SchemaObjectKind
   readonly name: string
   readonly status: 'missing' | 'extra' | 'different'
-  readonly expected?: string
-  readonly actual?: string
+  readonly expected?: string | undefined
+  readonly actual?: string | undefined
 }
 
 export interface SchemaCheckResult {
@@ -84,20 +84,20 @@ export function compareSchemaManifest(expected: SchemaManifest, actual: SchemaMa
     for (const [kind, expMap, actMap] of sections) {
       for (const name of Object.keys(expMap).sort()) {
         if (!(name in actMap)) {
-          differences.push({ kind, name: `${table}.${name}`, status: 'missing', expected: expMap[name] })
+          differences.push({ kind, name: `${table}.${name}`, status: 'missing', expected: expMap[name]! })
         } else if (expMap[name] !== actMap[name]) {
           differences.push({
             kind,
             name: `${table}.${name}`,
             status: 'different',
-            expected: expMap[name],
-            actual: actMap[name],
+            expected: expMap[name]!,
+            actual: actMap[name]!,
           })
         }
       }
       for (const name of Object.keys(actMap).sort()) {
         if (!(name in expMap)) {
-          differences.push({ kind, name: `${table}.${name}`, status: 'extra', actual: actMap[name] })
+          differences.push({ kind, name: `${table}.${name}`, status: 'extra', actual: actMap[name]! })
         }
       }
     }

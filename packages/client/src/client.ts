@@ -10,41 +10,77 @@
 import { ApiError } from './error.js'
 import { pageIterable, type Page, type PageIterable } from './page.js'
 import type {
+  AccountEntityRecord,
   AccountLedgerParams,
   AccountLedgerReport,
+  AccountOpeningRecord,
+  AllocationJson,
+  AllocationsCsvParams,
   AmendExpectationBody,
+  ApiKeyCreatedRecord,
+  ApiKeySummaryRecord,
+  ApiWriteAuditRecord,
+  AssignEntityAccountBody,
   BalanceSheetParams,
   BalanceSheetReport,
   BatchCreateResult,
   BatchResolution,
+  AgingReportParams,
+  AgingReportResult,
   CancelExpectationBody,
+  CheckPeriodParams,
+  ClosePeriodBody,
+  ClosePeriodResult,
   ConsumerStatus,
+  CreateEntityBody,
   CreateExpectationBody,
+  CreateOperatorKeyBody,
   CreateScheduleBody,
+  EntityRecord,
   ExceptionDecision,
   ExceptionDetail,
+  ExceptionsCsvParams,
   ExpectationDetail,
+  ExpectationsCsvParams,
+  ExportAccountingBody,
+  ExportFormat,
   GetExpectationByReferenceParams,
+  GetPaymentRequestParams,
+  PaymentRequest,
   IncomeStatementParams,
   IncomeStatementReport,
+  IntercompanyParams,
+  IntercompanyReport,
   JournalCsvParams,
+  JournalPeriodAction,
   JsonObject,
+  ListAuditParams,
   ListExceptionsParams,
   ListExpectationsParams,
   ListJournalEntriesParams,
   ListMovementsParams,
+  ListOpeningsParams,
+  ListOperatorKeysParams,
   ListSchedulesParams,
   MovementJson,
+  MovementsCsvParams,
   MoveAccountBody,
   MoveAccountResult,
   MovementDetail,
+  SourceRecordJson,
   OpenApiDocument,
   PagingParams,
+  PeriodCheckReport,
   PostJournalEntryBody,
   Query,
+  ReopenPeriodBody,
+  ReopenPeriodResult,
+  ReportChangesParams,
+  ReportChangesResult,
   ReplayDecisionsParams,
   ReplayWebhookBody,
   ResolveExceptionsBody,
+  ReverseAllocationBody,
   Resolution,
   Rewind,
   Round,
@@ -89,6 +125,7 @@ export interface NostroClient {
   listMovements(params?: ListMovementsParams): PageIterable<MovementJson>
   /** `{ movement, allocations, exceptions, journal, refunds, decision }`. */
   getMovement(id: string): Promise<MovementDetail>
+  getMovementSourceRecords(id: string): Promise<readonly SourceRecordJson[]>
   explainMovement(id: string): Promise<JsonObject>
   replayDecisions(params?: ReplayDecisionsParams): Promise<JsonObject>
   listSchedules(params?: ListSchedulesParams): PageIterable<ScheduleJson>
@@ -101,6 +138,8 @@ export interface NostroClient {
   /** `{ expectation, allocations }`; parse either record with `*FromJson`. */
   getExpectationByReference(params: GetExpectationByReferenceParams): Promise<ExpectationDetail>
   getExpectation(id: string): Promise<ExpectationDetail>
+  /** Account, memo, amount still owed and a SEP-7 link for an expectation, for an invoice. */
+  getPaymentRequest(id: string, params: GetPaymentRequestParams): Promise<PaymentRequest>
   cancelExpectation(id: string, body: CancelExpectationBody): Promise<ExpectationJson>
   amendExpectation(id: string, body: AmendExpectationBody): Promise<ExpectationJson>
   listExceptions(params?: ListExceptionsParams): PageIterable<ExceptionJson>
@@ -109,6 +148,8 @@ export interface NostroClient {
   resolveException(id: string, body: ExceptionDecision): Promise<Resolution>
   /** `{ mode, applied, errors, results }` with one result per submitted decision. */
   resolveExceptions(body: ResolveExceptionsBody): Promise<BatchResolution>
+  /** Reverse a live allocation; the payment goes back to manual review. */
+  reverseAllocation(id: string, body: ReverseAllocationBody): Promise<AllocationJson>
   listEvents(params?: PagingParams): PageIterable<JsonObject>
   triggerRound(body?: TriggerRoundBody): Promise<Round>
   getRound(id: string): Promise<Round>
@@ -122,8 +163,29 @@ export interface NostroClient {
   trialBalance(params?: TrialBalanceParams): Promise<TrialBalanceReport>
   accountLedger(params: AccountLedgerParams): Promise<AccountLedgerReport>
   balanceSheet(params?: BalanceSheetParams): Promise<BalanceSheetReport>
+  intercompanyReport(params?: IntercompanyParams): Promise<IntercompanyReport>
   incomeStatement(params?: IncomeStatementParams): Promise<IncomeStatementReport>
   moveAccount(body: MoveAccountBody): Promise<MoveAccountResult>
+  listPeriods(): Promise<readonly JournalPeriodAction[]>
+  checkPeriod(params: CheckPeriodParams): Promise<PeriodCheckReport>
+  closePeriod(body: ClosePeriodBody): Promise<ClosePeriodResult>
+  reopenPeriod(body: ReopenPeriodBody): Promise<ReopenPeriodResult>
+  agingReport(params?: AgingReportParams): Promise<AgingReportResult>
+  reportChanges(params: ReportChangesParams): Promise<ReportChangesResult>
+  listEntities(): Promise<readonly EntityRecord[]>
+  createEntity(body: CreateEntityBody): Promise<EntityRecord>
+  listEntityAccounts(id: string): Promise<readonly AccountEntityRecord[]>
+  assignEntityAccount(id: string, body: AssignEntityAccountBody): Promise<AccountEntityRecord>
+  listOpenings(params?: ListOpeningsParams): Promise<readonly AccountOpeningRecord[]>
+  listOperatorKeys(params?: ListOperatorKeysParams): Promise<readonly ApiKeySummaryRecord[]>
+  createOperatorKey(body: CreateOperatorKeyBody): Promise<ApiKeyCreatedRecord>
+  revokeOperatorKey(id: string): Promise<ApiKeySummaryRecord>
+  exportAccounting(format: ExportFormat, body?: ExportAccountingBody): AsyncIterable<Uint8Array>
+  exportMovementsCsv(params?: MovementsCsvParams): AsyncIterable<Uint8Array>
+  exportExpectationsCsv(params?: ExpectationsCsvParams): AsyncIterable<Uint8Array>
+  exportExceptionsCsv(params?: ExceptionsCsvParams): AsyncIterable<Uint8Array>
+  exportAllocationsCsv(params?: AllocationsCsvParams): AsyncIterable<Uint8Array>
+  listAuditWrites(params?: ListAuditParams): PageIterable<ApiWriteAuditRecord>
 }
 
 interface RequestOptions {
@@ -221,6 +283,46 @@ class Client implements NostroClient {
     return pageIterable<T>((query) => this.request<unknown>({ method: 'GET', path, query }).then((v) => asPage<T>(v)), params)
   }
 
+  private async *stream(options: RequestOptions): AsyncIterable<Uint8Array> {
+    const init: FetchInit = {
+      method: options.method,
+      headers: {
+        Authorization: `Bearer ${this.options.apiKey}`,
+        ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        Accept: '*/*',
+      },
+    }
+    if (options.body !== undefined) init.body = JSON.stringify(options.body)
+    let response: FetchResponse
+    try {
+      response = await this.doFetch(this.buildUrl(options.path, options.query), init)
+    } catch {
+      throw new ApiError({ status: 0, code: 'network_error', detail: 'The request could not be completed.' })
+    }
+    if (!response.ok) throw await toApiError(response)
+    if (response.body === null) {
+      const text = await response.text()
+      if (text !== '') yield new TextEncoder().encode(text)
+      return
+    }
+    const reader = response.body.getReader()
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        if (value !== undefined && value.byteLength > 0) yield value
+      }
+    } catch {
+      throw new ApiError({
+        status: response.status,
+        code: 'incomplete_download',
+        detail: 'The export stream ended before completion.',
+      })
+    } finally {
+      reader.releaseLock()
+    }
+  }
+
   health(): Promise<JsonObject> {
     return this.request({ method: 'GET', path: '/v1/health' })
   }
@@ -247,6 +349,10 @@ class Client implements NostroClient {
 
   getMovement(id: string): Promise<MovementDetail> {
     return this.request({ method: 'GET', path: `/v1/movements/${encodeURIComponent(id)}` })
+  }
+
+  getMovementSourceRecords(id: string): Promise<readonly SourceRecordJson[]> {
+    return this.request({ method: 'GET', path: `/v1/movements/${encodeURIComponent(id)}/source-records` })
   }
 
   explainMovement(id: string): Promise<JsonObject> {
@@ -293,6 +399,10 @@ class Client implements NostroClient {
     return this.request({ method: 'GET', path: `/v1/expectations/${encodeURIComponent(id)}` })
   }
 
+  getPaymentRequest(id: string, params: GetPaymentRequestParams): Promise<PaymentRequest> {
+    return this.request({ method: 'GET', path: `/v1/expectations/${encodeURIComponent(id)}/payment-request`, query: { ...params } })
+  }
+
   cancelExpectation(id: string, body: CancelExpectationBody): Promise<ExpectationJson> {
     return this.request({ method: 'POST', path: `/v1/expectations/${encodeURIComponent(id)}/cancel`, body })
   }
@@ -315,6 +425,10 @@ class Client implements NostroClient {
 
   resolveExceptions(body: ResolveExceptionsBody): Promise<BatchResolution> {
     return this.request({ method: 'POST', path: '/v1/exceptions/resolve', body })
+  }
+
+  reverseAllocation(id: string, body: ReverseAllocationBody): Promise<AllocationJson> {
+    return this.request({ method: 'POST', path: `/v1/allocations/${encodeURIComponent(id)}/reverse`, body })
   }
 
   listEvents(params: PagingParams = {}): PageIterable<JsonObject> {
@@ -369,12 +483,111 @@ class Client implements NostroClient {
     return this.request({ method: 'GET', path: '/v1/reports/balance-sheet', query: { ...params } })
   }
 
+  intercompanyReport(params: IntercompanyParams = {}): Promise<IntercompanyReport> {
+    return this.request({ method: 'GET', path: '/v1/reports/intercompany', query: { ...params } })
+  }
+
   incomeStatement(params: IncomeStatementParams = {}): Promise<IncomeStatementReport> {
     return this.request({ method: 'GET', path: '/v1/reports/income', query: { ...params } })
   }
 
   moveAccount(body: MoveAccountBody): Promise<MoveAccountResult> {
     return this.request({ method: 'POST', path: '/v1/chart/move', body })
+  }
+
+  listPeriods(): Promise<readonly JournalPeriodAction[]> {
+    return this.request({ method: 'GET', path: '/v1/periods' })
+  }
+
+  checkPeriod(params: CheckPeriodParams): Promise<PeriodCheckReport> {
+    return this.request({ method: 'GET', path: '/v1/periods/check', query: { ...params } })
+  }
+
+  closePeriod(body: ClosePeriodBody): Promise<ClosePeriodResult> {
+    return this.request({ method: 'POST', path: '/v1/periods/close', body })
+  }
+
+  reopenPeriod(body: ReopenPeriodBody): Promise<ReopenPeriodResult> {
+    return this.request({ method: 'POST', path: '/v1/periods/reopen', body })
+  }
+
+  agingReport(params: AgingReportParams = {}): Promise<AgingReportResult> {
+    return this.request({ method: 'GET', path: '/v1/reports/aging', query: { ...params } })
+  }
+
+  reportChanges(params: ReportChangesParams): Promise<ReportChangesResult> {
+    return this.request({ method: 'GET', path: '/v1/reports/changes', query: { ...params } })
+  }
+
+  async listEntities(): Promise<readonly EntityRecord[]> {
+    const res = await this.request<{ data: EntityRecord[] }>({ method: 'GET', path: '/v1/entities' })
+    return res.data
+  }
+
+  createEntity(body: CreateEntityBody): Promise<EntityRecord> {
+    return this.request({ method: 'POST', path: '/v1/entities', body })
+  }
+
+  async listEntityAccounts(id: string): Promise<readonly AccountEntityRecord[]> {
+    const res = await this.request<{ data: AccountEntityRecord[] }>({
+      method: 'GET',
+      path: `/v1/entities/${encodeURIComponent(id)}/accounts`,
+    })
+    return res.data
+  }
+
+  assignEntityAccount(id: string, body: AssignEntityAccountBody): Promise<AccountEntityRecord> {
+    return this.request({ method: 'POST', path: `/v1/entities/${encodeURIComponent(id)}/accounts`, body })
+  }
+
+  async listOpenings(params: ListOpeningsParams = {}): Promise<readonly AccountOpeningRecord[]> {
+    const res = await this.request<{ data: AccountOpeningRecord[] }>({
+      method: 'GET',
+      path: '/v1/openings',
+      query: { ...params },
+    })
+    return res.data
+  }
+
+  async listOperatorKeys(params: ListOperatorKeysParams = {}): Promise<readonly ApiKeySummaryRecord[]> {
+    const res = await this.request<{ data: ApiKeySummaryRecord[] }>({
+      method: 'GET',
+      path: '/v1/operator/keys',
+      query: { ...params },
+    })
+    return res.data
+  }
+
+  createOperatorKey(body: CreateOperatorKeyBody): Promise<ApiKeyCreatedRecord> {
+    return this.request({ method: 'POST', path: '/v1/operator/keys', body })
+  }
+
+  revokeOperatorKey(id: string): Promise<ApiKeySummaryRecord> {
+    return this.request({ method: 'DELETE', path: `/v1/operator/keys/${encodeURIComponent(id)}` })
+  }
+
+  exportAccounting(format: ExportFormat, body: ExportAccountingBody = {}): AsyncIterable<Uint8Array> {
+    return this.stream({ method: 'POST', path: `/v1/exports/${encodeURIComponent(format)}`, body })
+  }
+
+  exportMovementsCsv(params: MovementsCsvParams = {}): AsyncIterable<Uint8Array> {
+    return this.stream({ method: 'GET', path: '/v1/movements.csv', query: { ...params } })
+  }
+
+  exportExpectationsCsv(params: ExpectationsCsvParams = {}): AsyncIterable<Uint8Array> {
+    return this.stream({ method: 'GET', path: '/v1/expectations.csv', query: { ...params } })
+  }
+
+  exportExceptionsCsv(params: ExceptionsCsvParams = {}): AsyncIterable<Uint8Array> {
+    return this.stream({ method: 'GET', path: '/v1/exceptions.csv', query: { ...params } })
+  }
+
+  exportAllocationsCsv(params: AllocationsCsvParams = {}): AsyncIterable<Uint8Array> {
+    return this.stream({ method: 'GET', path: '/v1/allocations.csv', query: { ...params } })
+  }
+
+  listAuditWrites(params: ListAuditParams = {}): PageIterable<ApiWriteAuditRecord> {
+    return this.paged('/v1/audit', { ...params })
   }
 }
 

@@ -29,7 +29,10 @@ nostro export --output journal.csv                   # the journal, a row per li
 | `expect` | Records an expectation: a reference, an account, an amount, and optionally a muxed id, a memo, payers, due and expiry dates. Never rounds an amount. |
 | `import` | Records many expectations from a CSV or JSON Lines file, all or nothing, with `--dry-run` to check first. Re-running is safe. See [Importing expectations](#importing-expectations). |
 | `expectations` | Lists expectations with what has been allocated to each. |
+| `payment-request` | Prints what a customer needs to pay an expectation: the account, the `M...` address if there is one, the memo, the amount still owed and a SEP-7 `web+stellar:pay` link. `--network public\|testnet` is required. See [docs/matching.md](../../docs/matching.md#telling-the-payer-what-to-send). |
 | `reconcile` | Matches pending movements against expectations and posts each decision to the journal. |
+| `movements` | Lists payments and other movements, newest ledger first, and finds one: `--tx <hash>`, `--payer <G...>`, `--memo <value>` (exact, any memo type), `--kind`, `--from`/`--to` (dates; `--to` exclusive), `--from-ledger`/`--to-ledger`, plus disposition, account, asset and amount filters. `--after <seq>` pages in seq order. See [Finding a payment](#finding-a-payment). |
+| `show` | Traces one record: a movement id, a transaction hash, an exception id, an expectation id or reference. A hash with several movements lists them so you can pick an id. |
 | `exceptions` | Lists what reconcile would not decide alone, with the reason (and, in `--json`, the evidence). |
 | `review` | Walks through open exceptions one at a time in a terminal: shows the payment and the candidate invoices, then applies, ignores, closes or skips each, with a note. Needs a terminal; scripts use `resolve`. |
 | `resolve` | Answers an exception: `--apply <reference[=amount]>` (this payment was for that invoice), `--ignore` (not something to reconcile) or `--close`, with a required `--note`. Moves the movement, its exceptions and the journal together. |
@@ -62,6 +65,30 @@ refuses `--from` and `--to`; its format and `--entity` are fixed by its first ba
 writes a batch again, and exits 1 if it no longer matches the checksum first recorded. Details in
 [docs/journal.md](../../docs/journal.md#export).
 
+### Accounting reports
+
+```sh
+nostro report trial-balance [--as-of <date>] [--entity <id>] [--consolidated]
+nostro report balance-sheet [--as-of <date>] [--entity <id>] [--consolidated]
+nostro report ledger --account <code> --asset <id> [--from <date>] [--to <date>]
+nostro report income [--from <date>] [--to <date>] [--entity <id>]
+nostro report aging [--as-of <date>] [--buckets 30,60,90]
+nostro report intercompany [--as-of <date>]
+nostro report gains --asset <id> [--from <date>] [--to <date>] [--method fifo]
+```
+
+`report intercompany` prints one row per pair of entities and per asset: what the first paid the
+second, what came back, the net, and who owes it. Entity `none` is a normal row; it holds wallets
+that were never assigned an entity. Each pair's two sides must agree: when one leg is missing
+(typically its period was closed, so it posts later) or the amounts differ, the row is marked and
+the command exits 1, so cron and CI notice a one-sided figure instead of trusting it. `--as-of`
+limits the report to legs effective before that instant.
+
+`--consolidated` (trial-balance and balance-sheet) removes the `due_to` and `due_from` amounts that
+match between the tenant's entities, prints what was removed, and keeps anything unmatched visible,
+so the group's books balance without owing itself anything. It is a usage error together with
+`--entity`. All report output is exact: amounts are decimal strings in `--json`.
+
 ### Record CSV exports
 
 Bare `nostro export` still writes the journal. Pass a record type to export the underlying records:
@@ -90,6 +117,14 @@ and `amount_outstanding` on expectations.
 escaped. Movements, expectations and exceptions page by `afterSeq` in bounded reads. Allocations
 have no `seq` or cursor in the store contract, so that export reads the tenant's allocations in one
 list; it cannot be bounded by a resume point.
+
+`nostro keys create --expires <date|30d> --rate <n>` gives a stored key an end date and its own request
+limit; `nostro keys rotate <id> --overlap <hours>` replaces a key with one of the same tenant, label,
+scopes and rate, prints it once, and lets the old key work for the overlap (default 24 hours) before
+it expires. An expired key gets the same 401 as a wrong one; `nostro keys list` shows it as
+`expired`. `serve --api-rate <n>` limits each key to `n` requests a minute (default 600; `0` turns the
+default off); over the limit is 429 with `Retry-After`. The count is kept in each `serve` process, so
+two processes count separately. (`--rate-limit` is a different thing: Horizon's request budget.)
 
 `serve` accepts keys from the store (`nostro keys create`), and also reads `tenant:key` pairs from
 `NOSTRO_API_KEYS` (comma-separated) or
@@ -218,8 +253,9 @@ Codes: `usage` (exit 2), `no_database`, `schema_mismatch`, `horizon`, `failed` a
 Scripts should branch on `code`, not on `message`, which is for people and may change.
 
 Lists take `--after <seq>`, which returns only records after that `seq`. To page through a list, pass
-the `seq` of the last record you received; a page shorter than `--limit` is the last one. `exceptions`
-and `expectations` also take `--jsonl`, one JSON record per line, for streaming. `--json` and `--jsonl`
+the `seq` of the last record you received; a page shorter than `--limit` is the last one. `movements`
+lists the newest ledger first; with `--after` it pages in `seq` order like the other lists. `exceptions`,
+`expectations` and `movements` also take `--jsonl`, one JSON record per line, for streaming. `--json` and `--jsonl`
 cannot be combined.
 
 The shapes are described in `schemas/output.schema.json` (JSON Schema 2020-12, shipped in the package).
@@ -227,6 +263,24 @@ The shapes are described in `schemas/output.schema.json` (JSON Schema 2020-12, s
 What counts as a breaking change: removing or renaming a field, changing an existing field's type, or
 renaming an error code. Adding a field or an error code is not breaking. Breaking changes are listed in
 CHANGELOG.md.
+
+## Finding a payment
+
+A customer says "I paid yesterday, here is the transaction hash":
+
+```sh
+nostro show 3389e9f0f1a65f19736cacf544c2e825313e8447f569233bb8db39aa607c8889   # that transaction
+nostro movements --tx 3389e9f0f1a65f19736cacf544c2e825313e8447f569233bb8db39aa607c8889
+nostro movements --memo INV-1042                     # an exact memo: text, id digits or hash hex
+nostro movements --payer G... --from 2026-10-30 --to 2026-10-31
+```
+
+`show <hash>` prints the one movement of that transaction, or lists them when there are several (a
+payment and its fee, say) and exits 1, so you can run `show <id>` with the one you want. The table
+shows each movement's transaction and, when it was paid to one, the `M...` address. A wrong memo is
+the most common reason a payment is not settled, so `--memo` matches the stored value exactly, of any
+memo type; it does not match part of a memo or a misspelling. Memos are printed escaped, so one
+carrying terminal control characters cannot rewrite the screen.
 
 ## Importing expectations
 

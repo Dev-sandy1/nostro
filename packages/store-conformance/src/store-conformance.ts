@@ -10,16 +10,19 @@ import { describeRefundConformance } from './refund-conformance.js'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type {
   Disposition,
+  HubbleTransferRow,
   NewAccountOpening,
   NewDeliveryAttempt,
   NewException,
   NewInternalTransferLink,
   NewMovement,
+  MovementSource,
   NewSchedule,
   Store,
   StoreTx,
 } from '@nostro-labs/nostro'
 import { describeJournalConformance } from './journal-conformance.js'
+import { describeDumpLoadConformance } from './dump-conformance.js'
 import {
   ConsumerPositionConflict,
   ConstraintError,
@@ -33,12 +36,16 @@ import {
   doctor,
   eventCursorKey,
   failureReason,
+  importHistory,
+  reingest,
   getConsumerStatus,
   normalizeReference,
   postJournal,
-  reconcile,
+  applyMovement, poolAsset, rematch,
+  reconcile, reverseAllocation,
   rewindConsumer,
   sweepExpectations,
+  generateExpectations,
 } from '@nostro-labs/nostro'
 import type { ConformanceOptions } from './contract.js'
 import { assertContractVersion } from './contract.js'
@@ -87,6 +94,7 @@ export function describeStoreConformance(
   assertContractVersion(options.contractVersion)
   describeRefundConformance(name, makeStore, options)
   describeJournalConformance(name, makeStore, options)
+  describeDumpLoadConformance(name, makeStore, options)
   describe(`Store conformance: ${name}`, () => {
     let store: Store
 
@@ -109,7 +117,89 @@ export function describeStoreConformance(
       )
     }
 
+    describe('reingest apply', () => {
+      it('does not add a second exception or movement when applied twice', async () => {
+        const incoming = movement({ externalId: 'reingest-different' })
+        const missing = movement({ externalId: 'reingest-missing', ledger: incoming.ledger })
+        const extra = movement({ externalId: 'reingest-extra', ledger: incoming.ledger })
+        await store.transaction((tx) => tx.insertMovements([{ ...incoming, amount: usdc('11') }, extra]))
+        const source: MovementSource = {
+          name: incoming.source,
+          network: incoming.network,
+          async historyWindow() { return { elderLedger: incoming.ledger, latestLedger: incoming.ledger } },
+          async pull() { return { movements: [incoming, missing], cursor: 'page-1', caughtUp: true } },
+        }
+        const options = { store, source, tenantId: T, account: ACCOUNT, from: incoming.ledger, to: incoming.ledger, apply: true }
+        await reingest(options)
+        expect((await store.listMovements({ tenantId: T })).find((m) => m.externalId === missing.externalId)?.disposition).toBe('pending')
+        const afterFirst = (await store.listMovements({ tenantId: T })).length
+        const exceptionsBeforeRepeat = await store.listExceptions({ tenantId: T, code: 'SOURCE_GAP_DETECTED' })
+        const eventsBeforeRepeat = await store.listEvents({ tenantId: T })
+        await reingest(options)
+        expect((await store.listMovements({ tenantId: T })).length).toBe(afterFirst)
+        expect(await store.listExceptions({ tenantId: T, code: 'SOURCE_GAP_DETECTED' })).toEqual(exceptionsBeforeRepeat)
+        expect(await store.listEvents({ tenantId: T })).toEqual(eventsBeforeRepeat)
+      })
+    })
+
+    describe('network pins', () => {
+      it('pins a label once, shared by every tenant', async () => {
+        expect(await store.getNetwork('conformance-net')).toBeNull()
+        await store.transaction((tx) => tx.pinNetwork({ label: 'conformance-net', passphrase: 'First ; 2026' }))
+        await store.transaction((tx) => tx.pinNetwork({ label: 'conformance-net', passphrase: 'Second ; 2026' }))
+        const pin = await store.getNetwork('conformance-net')
+        expect(pin).toMatchObject({ label: 'conformance-net', passphrase: 'First ; 2026' })
+        expect(pin!.pinnedAt).toBeInstanceOf(Date)
+        await expect(store.transaction(async (tx) => {
+          await tx.pinNetwork({ label: 'rolled-back', passphrase: 'x' })
+          throw new Error('rollback')
+        })).rejects.toThrow('rollback')
+        expect(await store.getNetwork('rolled-back')).toBeNull()
+      })
+    })
+
+    describe('movement source records', () => {
+      it('stores, shares, versions and tenant-scopes evidence links', async () => {
+        const a = await record()
+        const b = await record()
+        const recordInput = { tenantId: T, network: 'testnet', kind: 'effect' as const, id: 'shared-effect', digest: 'a'.repeat(64),
+          json: { id: 'shared-effect', type: 'account_credited' }, firstSeenAt: new Date('2026-10-01T00:00:00Z') }
+        await store.transaction(async tx => tx.insertMovementSourceRecords([
+          { ...recordInput, movementId: a.id }, { ...recordInput, movementId: b.id },
+          { ...recordInput, digest: 'b'.repeat(64), json: { id: 'shared-effect', type: 'account_debited' }, movementId: b.id },
+        ]))
+        expect((await store.listMovementSourceRecords(T, a.id)).map(r => r.digest)).toEqual(['a'.repeat(64)])
+        expect((await store.listMovementSourceRecords(T, b.id)).map(r => r.digest)).toEqual(['a'.repeat(64), 'b'.repeat(64)])
+        expect(await store.listMovementSourceRecords(T2, a.id)).toEqual([])
+        const other = await record({ tenantId: T2 })
+        await store.transaction(tx => tx.insertMovementSourceRecords([{ ...recordInput, tenantId: T2, movementId: other.id }]))
+        expect((await store.listMovementSourceRecords(T2, other.id))).toHaveLength(1)
+        await expect(store.transaction(async tx => {
+          await tx.insertMovementSourceRecords([{ ...recordInput, digest: 'c'.repeat(64), movementId: a.id }])
+          throw new Error('rollback')
+        })).rejects.toThrow('rollback')
+        expect((await store.listMovementSourceRecords(T, a.id))).toHaveLength(1)
+      })
+    })
+
     describe('movements', () => {
+      it('imports Hubble history idempotently', async () => {
+        const transfer: HubbleTransferRow = {
+          transaction_hash: 'a'.repeat(64), operation_id: 17, event_topic: 'transfer', from: PAYER, to: ACCOUNT,
+          to_muxed: null, to_muxed_id: null, asset_type: 'native', asset_code: null, asset_issuer: null,
+          amount_raw: '10000000', ledger_sequence: 10, closed_at: '2025-01-01T00:00:00Z',
+          memo_type: 'MemoTypeMemoNone', memo: null,
+        }
+        const fee = { ...transfer, transaction_hash: 'b'.repeat(64), operation_id: null, event_topic: 'fee', from: ACCOUNT, to: null, amount_raw: '100' }
+        const source = async function* () { yield transfer; yield fee }
+        const first = await importHistory({ store, tenantId: T, network: 'testnet', account: ACCOUNT, rows: source() })
+        const snapshot = await store.listMovements({ tenantId: T, account: ACCOUNT })
+        const second = await importHistory({ store, tenantId: T, network: 'testnet', account: ACCOUNT, rows: source() })
+        expect(first).toMatchObject({ imported: 2, duplicates: 0 })
+        expect(second).toMatchObject({ imported: 0, duplicates: 2 })
+        expect(await store.listMovements({ tenantId: T, account: ACCOUNT })).toEqual(snapshot)
+      })
+
       it('records movements in ingest order with store-assigned identity', async () => {
         const a = await record()
         const b = await record()
@@ -130,6 +220,15 @@ export function describeStoreConformance(
         expect(read!.amount.raw).toBe(2n ** 62n + 1n)
         expect(read!.muxedId).toBe(muxedId)
         expect(read!.memo).toEqual({ type: 'id', value: muxedId })
+      })
+
+      it('stores and reads liquidity pool share assets at seven decimals', async () => {
+        const shares = poolAsset('a'.repeat(64))
+        const saved = await record({ amount: Money.parse('4.2500001', shares) })
+        const read = await store.getMovement(T, saved.id)
+        expect(read?.amount.asset).toBe(shares)
+        expect(read?.amount.decimals).toBe(7)
+        expect(read?.amount.toString()).toBe('4.2500001')
       })
 
       it('deduplicates a re-delivery within a batch and across transactions', async () => {
@@ -265,20 +364,70 @@ export function describeStoreConformance(
         expect(combined2.map((m) => m.id)).toEqual([m4.id])
       })
 
+      it('orders newest first by ledger then seq, even when movements were recorded out of ledger order', async () => {
+        // Recorded (seq) order: 500, 300, 700, 300, 100. A backfill writes old ledgers last.
+        const m500 = await record({ ledger: 500 })
+        const m300a = await record({ ledger: 300 })
+        const m700 = await record({ ledger: 700 })
+        const m300b = await record({ ledger: 300 })
+        const m100 = await record({ ledger: 100 })
+        const newest = await store.listMovements({ tenantId: T, order: 'newest' })
+        expect(newest.map((m) => m.id)).toEqual([m700.id, m500.id, m300b.id, m300a.id, m100.id])
+        expect((await store.listMovements({ tenantId: T, order: 'newest', limit: 2 })).map((m) => m.id)).toEqual([m700.id, m500.id])
+        expect((await store.listMovements({ tenantId: T, order: 'newest', fromLedger: 200, toLedger: 600 })).map((m) => m.id)).toEqual([
+          m500.id,
+          m300b.id,
+          m300a.id,
+        ])
+        // seq is a synonym for asc, which is recording order.
+        expect((await store.listMovements({ tenantId: T, order: 'seq' })).map((m) => m.id)).toEqual([m500.id, m300a.id, m700.id, m300b.id, m100.id])
+        expect(await store.listMovements({ tenantId: T2, order: 'newest' })).toEqual([])
+        // newest cannot page by seq.
+        await expect(store.listMovements({ tenantId: T, order: 'newest', afterSeq: m300a.seq })).rejects.toThrow(/newest/)
+      })
+
+      it('finds movements by exact memo value, of any memo type, within the tenant', async () => {
+        const text = await record({ memo: { type: 'text', value: 'INV 2042' } })
+        const id = await record({ memo: { type: 'id', value: 2042n } })
+        const textDigits = await record({ memo: { type: 'text', value: '2042' } })
+        const hash = await record({ memo: { type: 'hash', value: 'ab'.repeat(32) } })
+        await record({ memo: null })
+        await record({ memo: { type: 'text', value: 'inv 2042' } })
+        expect((await store.listMovements({ tenantId: T, memo: 'INV 2042' })).map((m) => m.id)).toEqual([text.id])
+        // An id memo and a text memo of the same digits both match.
+        expect((await store.listMovements({ tenantId: T, memo: '2042' })).map((m) => m.id)).toEqual([id.id, textDigits.id])
+        expect((await store.listMovements({ tenantId: T, memo: 'ab'.repeat(32) })).map((m) => m.id)).toEqual([hash.id])
+        expect(await store.listMovements({ tenantId: T, memo: 'INV' })).toEqual([])
+        expect(await store.listMovements({ tenantId: T2, memo: 'INV 2042' })).toEqual([])
+        expect((await store.listMovements({ tenantId: T, memo: '2042', order: 'newest' })).map((m) => m.id)).toEqual([textDigits.id, id.id])
+        expect((await store.listMovements({ tenantId: T, memo: '2042', afterSeq: id.seq })).map((m) => m.id)).toEqual([textDigits.id])
+      })
+
       it('preserves event order, intra-batch duplicates, and multi-tenant batches in insertMovements and insertExpectations', async () => {
         const mA1 = movement({ tenantId: T, externalId: 'batch-1' })
         const mB1 = movement({ tenantId: T2, externalId: 'batch-b1' })
         const mA2 = movement({ tenantId: T, externalId: 'batch-2' })
-        // Duplicate of mA1 inside the same batch + second tenant + second movement for T
-        const res = await store.transaction((tx) => tx.insertMovements([mA1, mB1, mA1, mA2]))
-        expect(res.inserted.map((m) => m.externalId)).toEqual(['batch-1', 'batch-b1', 'batch-2'])
-        expect(res.duplicates.map((m) => m.externalId)).toEqual(['batch-1'])
-        expect(res.conflicts).toEqual([])
+        if (options.singleTenantWrites === true) {
+          // A batch spanning tenants is refused whole; each tenant's batch keeps its order and duplicates.
+          await expect(store.transaction((tx) => tx.insertMovements([mA1, mB1, mA1, mA2]))).rejects.toThrow(/exactly one tenant/)
+          expect(await store.listMovements({ tenantId: T })).toEqual([])
+          expect(await store.listMovements({ tenantId: T2 })).toEqual([])
+          const res = await store.transaction((tx) => tx.insertMovements([mA1, mA1, mA2]))
+          expect(res.inserted.map((m) => m.externalId)).toEqual(['batch-1', 'batch-2'])
+          expect(res.duplicates.map((m) => m.externalId)).toEqual(['batch-1'])
+          expect((await store.listEvents({ tenantId: T })).map((e) => e.subjectId)).toEqual(res.inserted.map((m) => m.id))
+        } else {
+          // Duplicate of mA1 inside the same batch + second tenant + second movement for T
+          const res = await store.transaction((tx) => tx.insertMovements([mA1, mB1, mA1, mA2]))
+          expect(res.inserted.map((m) => m.externalId)).toEqual(['batch-1', 'batch-b1', 'batch-2'])
+          expect(res.duplicates.map((m) => m.externalId)).toEqual(['batch-1'])
+          expect(res.conflicts).toEqual([])
 
-        const eventsT = await store.listEvents({ tenantId: T })
-        const eventsT2 = await store.listEvents({ tenantId: T2 })
-        expect(eventsT.map((e) => e.subjectId)).toEqual([res.inserted[0]!.id, res.inserted[2]!.id])
-        expect(eventsT2.map((e) => e.subjectId)).toEqual([res.inserted[1]!.id])
+          const eventsT = await store.listEvents({ tenantId: T })
+          const eventsT2 = await store.listEvents({ tenantId: T2 })
+          expect(eventsT.map((e) => e.subjectId)).toEqual([res.inserted[0]!.id, res.inserted[2]!.id])
+          expect(eventsT2.map((e) => e.subjectId)).toEqual([res.inserted[1]!.id])
+        }
 
         // insertExpectations: batch insert + validation error naming the failing index
         const exps = await store.transaction((tx) =>
@@ -400,6 +549,38 @@ export function describeStoreConformance(
           ]),
         )
         expect((await store.findApiKeyByDigest(digestOf(5)))?.lastUsedAt?.toISOString()).toBe('2026-05-02T00:00:00.000Z')
+      })
+
+      it('gives a key no expiry, default rate and no replacement unless asked', async () => {
+        const row = await store.transaction((tx) => tx.insertApiKey(newKey('k1', { digest: digestOf(6) })))
+        expect(row).toMatchObject({ expiresAt: null, ratePerMinute: null, replacedBy: null })
+        expect(await store.findApiKeyByDigest(digestOf(6))).toMatchObject({ expiresAt: null, ratePerMinute: null, replacedBy: null })
+      })
+
+      it('stores an expiry and a rate', async () => {
+        const expiresAt = new Date('2026-06-01T12:30:00.123Z')
+        await store.transaction((tx) => tx.insertApiKey({ ...newKey('k1', { digest: digestOf(7) }), expiresAt, ratePerMinute: 120 }))
+        const row = await store.findApiKeyByDigest(digestOf(7))
+        expect(row?.expiresAt?.toISOString()).toBe(expiresAt.toISOString())
+        expect(row?.ratePerMinute).toBe(120)
+        expect((await store.listApiKeys(T))[0]).toMatchObject({ id: 'k1', ratePerMinute: 120 })
+      })
+
+      it('records a replacement and its overlap, keeping an earlier expiry, and refuses an unknown id', async () => {
+        const own = new Date('2026-07-01T00:00:00Z')
+        await store.transaction(async (tx) => {
+          await tx.insertApiKey(newKey('old', { digest: digestOf(8) }))
+          await tx.insertApiKey({ ...newKey('short', { digest: digestOf(9) }), expiresAt: own })
+          await tx.insertApiKey(newKey('new', { digest: digestOf(10) }))
+        })
+        const overlap = new Date('2026-08-01T00:00:00Z')
+        const replaced = await store.transaction((tx) => tx.replaceApiKey('old', 'new', overlap))
+        expect(replaced).toMatchObject({ id: 'old', replacedBy: 'new', revokedAt: null })
+        expect(replaced.expiresAt?.toISOString()).toBe(overlap.toISOString())
+        const kept = await store.transaction((tx) => tx.replaceApiKey('short', 'new', overlap))
+        expect(kept.expiresAt?.toISOString()).toBe(own.toISOString())
+        expect((await store.findApiKeyByDigest(digestOf(8)))?.replacedBy).toBe('new')
+        await expect(store.transaction((tx) => tx.replaceApiKey('nope', 'new', overlap))).rejects.toMatchObject({ code: 'NOT_FOUND' })
       })
     })
 
@@ -659,7 +840,8 @@ export function describeStoreConformance(
         const e1 = await expect10()
         const e2 = await expect10()
         const e3 = await expect10()
-        const m1 = await record({ amount: usdc('3') })
+        // m1 pays 3 to e1 and 2 to e2, so it is a 5 movement; m2 pays 4 more to e1.
+        const m1 = await record({ amount: usdc('5') })
         const m2 = await record({ amount: usdc('4') })
         await alloc(m1.id, e1.id, usdc('3'))
         await alloc(m2.id, e1.id, usdc('4'))
@@ -1433,10 +1615,58 @@ export function describeStoreConformance(
         expect(first.scanned).toBe(2)
         expect(first.expired).toBe(2)
         const raised = await store.listExceptions({ tenantId: T, code: 'EXPECTATION_EXPIRED' })
+        expect(raised.find((x) => x.expectationId === part.id)?.amount).toEqual(usdc('6'))
         expect(raised.map((x) => x.expectationId).sort()).toEqual([open.id, part.id].sort())
         const second = await sweepExpectations({ store, tenantId: T, asOf })
         expect(second.expired).toBe(0)
         expect(await store.listExceptions({ tenantId: T, code: 'EXPECTATION_EXPIRED' })).toHaveLength(2)
+      })
+
+      for (const action of ['settle', 'cancel', 'extend', 'clear'] as const) {
+        it('resolves an expiry on ' + action, async () => {
+          const e = await store.transaction(tx => tx.insertExpectation({
+            tenantId: T, reference: 'EXP', account: ACCOUNT, amount: usdc('10'), expiresAt: new Date('2026-01-01'),
+          }))
+          const sweep = () => sweepExpectations({ store, tenantId: T, asOf: new Date('2026-03-01') })
+          expect((await sweep()).expired).toBe(1)
+          if (action === 'settle') {
+            const m = await record({ amount: e.amount })
+            await store.transaction(tx => tx.allocate({
+              tenantId: T, movementId: m.id, expectationId: e.id, amount: e.amount, strategy: 'manual',
+            }))
+          } else if (action === 'cancel') {
+            await store.transaction(tx => tx.cancelExpectation(T, e.id, 'void'))
+          } else {
+            const expiresAt = action === 'clear' ? null : new Date('2026-02-01')
+            await store.transaction(tx => tx.amendExpectation(T, e.id, { expiresAt }, 'change expiry'))
+          }
+          const [old] = await store.listExceptions({ tenantId: T, expectationId: e.id })
+          expect(old?.status).toBe('resolved')
+          expect(await store.listEvents({ tenantId: T })).toContainEqual(
+            expect.objectContaining({ type: 'exception.resolved', subjectId: old!.id }),
+          )
+          expect((await sweep()).expired).toBe(action === 'extend' ? 1 : 0)
+          if (action === 'extend') {
+            const [fresh] = await store.listExceptions({ tenantId: T, expectationId: e.id, status: 'open' })
+            await store.transaction(tx => tx.resolveException(T, fresh!.id, { status: 'dismissed', note: 'accepted' }))
+            expect((await sweep()).expired).toBe(0)
+          }
+        })
+      }
+
+      it('leaves no open expiry when payment races the sweep', async () => {
+        const e = await store.transaction(tx => tx.insertExpectation({
+          tenantId: T, reference: 'EXP', account: ACCOUNT, amount: usdc('10'), expiresAt: new Date('2026-01-01'),
+        }))
+        const m = await record({ amount: e.amount })
+        const [result] = await Promise.all([
+          sweepExpectations({ store, tenantId: T, asOf: new Date('2026-03-01') }),
+          store.transaction(tx => tx.allocate({
+            tenantId: T, movementId: m.id, expectationId: e.id, amount: e.amount, strategy: 'manual',
+          })),
+        ])
+        expect(result.errors).toEqual([])
+        expect(await store.listExceptions({ tenantId: T, expectationId: e.id, status: 'open' })).toEqual([])
       })
 
       it('raises only one expiry when two sweeps race', async () => {
@@ -1563,7 +1793,140 @@ export function describeStoreConformance(
       })
     })
 
+    describe('allocation reversals', () => {
+      for (const mode of ['automatic', 'manual', 'partial'] as const) {
+        it('reverses a ' + mode + ' payment and permits reassignment', async () => {
+          const wrong = await expect10('WRONG')
+          const m = await record({
+            amount: usdc('10'), ...(mode === 'automatic' ? { memo: { type: 'text' as const, value: wrong.reference } } : {}),
+          })
+          await reconcile({ store, tenantId: T })
+          const apply = (expectationId: string) => applyMovement({
+            store, tenantId: T, movementId: m.id, allocations: [{ expectationId }], note: 'correct invoice',
+          })
+          if (mode !== 'automatic') {
+            await applyMovement({ store, tenantId: T, movementId: m.id, note: 'initial',
+              allocations: [{ expectationId: wrong.id, amount: usdc(mode === 'partial' ? '4' : '10') }] })
+          }
+          const query = { tenantId: T, movementId: m.id }
+          const [a] = await store.listAllocations(query)
+          const reverse = () => reverseAllocation({ store, tenantId: T, allocationId: a!.id, reason: 'wrong invoice' })
+          await reverse()
+          await expect(reverse()).rejects.toBeInstanceOf(ConstraintError)
+          expect(await store.listAllocations(query)).toEqual([])
+          expect(await store.listAllocations({ ...query, includeReversed: true })).toMatchObject([{ reversalReason: 'wrong invoice' }])
+          expect((await store.getExpectation(T, wrong.id))?.status).toBe('open')
+          expect(await store.listExceptions({ ...query, status: 'open' })).toMatchObject([
+            { code: 'PARTIAL_UNRESOLVED', amount: m.amount },
+          ])
+          expect((await reconcile({ store, tenantId: T })).processed).toBe(0)
+          expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+          const target = mode === 'manual' ? wrong : await expect10('RIGHT')
+          await apply(target.id)
+          expect(await store.listAllocations(query)).toMatchObject([{ expectationId: target.id }])
+          expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+        })
+      }
+
+      it('serializes reversal against an allocation to the same invoice', async () => {
+        const e = await expect10('RACE')
+        const m = await record({ memo: { type: 'text', value: 'RACE' }, amount: usdc('10') })
+        await reconcile({ store, tenantId: T })
+        const [a] = await store.listAllocations({ tenantId: T, movementId: m.id })
+        const other = await record({ amount: usdc('10') })
+        const [reverse] = await Promise.allSettled([
+          reverseAllocation({ store, tenantId: T, allocationId: a!.id, reason: 'wrong payer' }),
+          applyMovement({ store, tenantId: T, movementId: other.id, allocations: [{ expectationId: e.id }], note: 'right payer' }),
+        ])
+        expect(reverse.status).toBe('fulfilled')
+        const live = await store.listAllocations({ tenantId: T, expectationId: e.id })
+        expect(live.length).toBeLessThanOrEqual(1)
+        expect((await store.getExpectation(T, e.id))?.status).toBe(live.length ? 'settled' : 'open')
+      })
+    })
+
+    describe('late invoices', () => {
+      const retry = () => rematch({ store, tenantId: T, limit: 1 })
+      const memo = { type: 'text' as const, value: 'INV-1042' }
+      for (const mode of ['reference', 'muxed', 'memoId', 'amend'] as const) {
+        it('settles a waiting payment via ' + mode + ' once', async () => {
+          const m = await record({ amount: usdc('10'), ...(mode === 'muxed' ? { muxedId: 42n } :
+            { memo: mode === 'memoId' ? { type: 'id' as const, value: 42n } : memo }) })
+          await reconcile({ store, tenantId: T })
+          expect((await retry()).allocated).toBe(0)
+          const e = await store.transaction(tx => tx.insertExpectation({
+            tenantId: T, reference: mode === 'reference' ? memo.value : 'OTHER', account: ACCOUNT,
+            amount: m.amount, ...(mode === 'muxed' ? { muxedId: 42n } : {}),
+            ...(mode === 'memoId' ? { memo: { type: 'id' as const, value: 42n } } : {}),
+          }))
+          if (mode === 'amend') await store.transaction(tx => tx.amendExpectation(T, e.id, { memo }, 'correct memo'))
+          expect((await retry()).allocated).toBe(1)
+          expect((await retry()).scanned).toBe(0)
+          expect((await store.listExceptions({ tenantId: T, movementId: m.id }))[0]?.status).toBe('resolved')
+          expect((await store.listAllocations({ tenantId: T, movementId: m.id }))[0]?.score).toBeGreaterThan(0)
+          expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+        })
+      }
+
+      it('leaves ties and amount-only matches for review', async () => {
+        await record({ memo, amount: usdc('10') })
+        await record({ amount: usdc('10') })
+        await reconcile({ store, tenantId: T })
+        await retry()
+        for (const reference of ['A-1', 'A-2']) {
+          await store.transaction(tx => tx.insertExpectation({ tenantId: T, account: ACCOUNT, reference, memo, amount: usdc('10') }))
+        }
+        expect((await retry()).allocated).toBe(0)
+        expect(await store.listExceptions({ tenantId: T, status: 'open' })).toHaveLength(2)
+      })
+
+      it('serializes a manual decision against rematching', async () => {
+        const m = await record({ memo, amount: usdc('10') })
+        await reconcile({ store, tenantId: T })
+        await retry()
+        const e = await expect10(memo.value)
+        const [automatic] = await Promise.allSettled([retry(), applyMovement({
+          store, tenantId: T, movementId: m.id, allocations: [{ expectationId: e.id }], note: 'operator',
+        })])
+        expect(automatic.status).toBe('fulfilled')
+        expect(await store.listAllocations({ tenantId: T, movementId: m.id })).toHaveLength(1)
+        expect((await doctor({ store, tenantId: T })).ok).toBe(true)
+      })
+    })
+
     describe('schedules', () => {
+      it('settles September through November in order for one fixed memo', async () => {
+        const memo = { type: 'text' as const, value: 'SUB-42' }
+        await store.transaction(tx => tx.insertSchedule(schedule({
+          referencePattern: 'SUB-42-{period}', memo, payers: [], amount: usdc('10'),
+          startAt: new Date('2026-09-01'),
+        })))
+        await generateExpectations({ store, tenantId: T, until: new Date('2026-11-30') })
+        for (const period of ['2026-09', '2026-10', '2026-11']) {
+          await record({ memo, amount: usdc('10') })
+          expect((await reconcile({ store, tenantId: T })).allocated).toBe(1)
+          expect((await store.getExpectationByReference(T, 'SUB-42-' + period))?.status).toBe('settled')
+        }
+        expect(await store.listExceptions({ tenantId: T })).toEqual([])
+      })
+
+      it('claims each month once and clamps day 31 in leap February', async () => {
+        const sc = await store.transaction(tx => tx.insertSchedule(schedule({
+          referencePattern: 'SUB-{period}', cadence: { type: 'monthly', dayOfMonth: 31 },
+          startAt: new Date('2024-01-01'), endAt: new Date('2024-03-31'),
+          dueAfterDays: 1, expiresAfterDays: 10,
+        })))
+        const generate = () => generateExpectations({ store, tenantId: T, until: new Date('2024-05-01') })
+        const runs = await Promise.all([generate(), generate()])
+        expect(runs.reduce((count, r) => count + r.created, 0)).toBe(3)
+        const rows = await store.listExpectations({ tenantId: T })
+        expect(rows.map(e => e.schedulePeriod)).toEqual(['2024-01', '2024-02', '2024-03'])
+        expect(rows[1]).toMatchObject({ scheduleId: sc.id, dueAt: new Date('2024-03-01'), expiresAt: new Date('2024-03-10') })
+        await store.transaction(tx => tx.amendExpectation(T, rows[1]!.id, { metadata: { changed: 'yes' } }, 'test'))
+        expect((await store.getExpectation(T, rows[1]!.id))?.scheduleId).toBe(sc.id)
+        expect((await generate()).created).toBe(0)
+      })
+
       const schedule = (over: Partial<NewSchedule> = {}): NewSchedule => ({
         tenantId: T,
         referencePattern: 'RENT-{YYYY}-{MM}',

@@ -1,210 +1,172 @@
 /**
- * Smoke test for the invoicing example: pay an invoice, overpay one, and send
- * a payment with no memo. Checks each invoice's final status and the
- * exceptions list. Also verifies that a replayed webhook does not change an
- * invoice twice.
+ * npm test: the example end to end, through the same entry point as npm start.
+ *
+ * Starts everything against the Horizon stand-in, creates three invoices,
+ * releases three recorded payments (exact, overpaid, and with no memo), and
+ * checks what the app shows. Then it checks the webhook receiver: a wrong
+ * signature is refused, a late event does not move an invoice back, and one
+ * event sent twice with an app restart in between changes the invoice once.
+ * Exits non-zero on the first failure.
  */
-import { strict as assert } from 'node:assert'
-import {
-  MemoryStore,
-  Money,
-  NATIVE,
-  HorizonEffectsSource,
-  HorizonFeesSource,
-  HorizonBalanceSource,
-  syncUntilCaughtUp,
-  reconcileUntilDone,
-  deliverUntilDone,
-  verifyWebhook,
-  signWebhook,
-  doctor,
-} from '@nostro-labs/nostro'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import Database from 'better-sqlite3'
+import { signWebhook } from '@nostro-labs/nostro'
 
-const TENANT = 'smoke'
-const NETWORK = 'testnet'
-const ACCOUNT = 'G' + 'A'.repeat(55)
-const PAYER = 'G' + 'B'.repeat(55)
-const SECRET = 'a'.repeat(64)
+const here = dirname(fileURLToPath(import.meta.url))
+const data = mkdtempSync(join(tmpdir(), 'nostro-invoicing-'))
 
-// ---------------------------------------------------------------------------
-// Simulated Horizon (inline, same shape as examples/before-after/horizon.mjs)
-// ---------------------------------------------------------------------------
-
-class SimHorizon {
-  url = 'https://horizon.example'
-  #ledger = 100
-  #effects = []
-
-  payment({ amount, memo, muxedId }) {
-    const ledger = ++this.#ledger
-    const id = String((BigInt(ledger) << 32n) | 4097n)
-    const createdAt = new Date().toISOString()
-    this.#effects.push({
-      id: `${id}-1`,
-      paging_token: `${id}-1`,
-      account: ACCOUNT,
-      type: 'account_credited',
-      created_at: createdAt,
-      amount: String(amount),
-      asset_type: 'native',
-      ...(muxedId === undefined ? {} : { account_muxed_id: String(muxedId) }),
+const freePort = () =>
+  new Promise((resolve) => {
+    const s = createServer().listen(0, '127.0.0.1', () => {
+      const { port } = s.address()
+      s.close(() => resolve(port))
     })
-    this.#effects.push({
-      id: `${id}-2`,
-      paging_token: `${id}-2`,
-      account: ACCOUNT,
-      type: 'account_debited',
-      created_at: createdAt,
-      amount: '0.00001',
-      asset_type: 'native',
-    })
-  }
+  })
+const ports = { horizon: await freePort(), nostro: await freePort(), app: await freePort() }
+const app = `http://127.0.0.1:${ports.app}`
+const horizon = `http://127.0.0.1:${ports.horizon}`
 
-  fetch = async (input) => {
-    const url = new URL(String(input))
-    const q = url.searchParams
-    const cursor = q.get('cursor')
-    const limit = Number(q.get('limit') ?? 10)
-    const records = cursor ? this.#effects.filter((r) => BigInt(r.paging_token) > BigInt(cursor)) : this.#effects
-    const sliced = records.slice(0, limit)
-    const headers = { 'content-type': 'application/json', 'latest-ledger': String(this.#ledger) }
-    if (url.pathname.endsWith('/effects')) {
-      return new Response(JSON.stringify({ _embedded: { records: sliced } }), { status: 200, headers })
-    }
-    if (url.pathname.endsWith('/operations')) {
-      return new Response(JSON.stringify({ _embedded: { records: sliced } }), { status: 200, headers })
-    }
-    if (url.pathname === `/accounts/${ACCOUNT}`) {
-      return new Response(
-        JSON.stringify({ id: ACCOUNT, last_modified_ledger: this.#ledger, balances: [{ balance: '100', asset_type: 'native' }] }),
-        { status: 200, headers },
-      )
-    }
-    return new Response(JSON.stringify({ status: 404 }), { status: 404 })
+let example
+let output = ''
+function startExample() {
+  output = ''
+  example = spawn(process.execPath, [join(here, 'start.mjs')], {
+    cwd: here,
+    env: { ...process.env, INVOICING_DATA: data, HORIZON_PORT: String(ports.horizon), NOSTRO_PORT: String(ports.nostro), APP_PORT: String(ports.app), SYNC_INTERVAL: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  example.stdout.on('data', (c) => (output += c))
+  example.stderr.on('data', (c) => (output += c))
+  return waitFor('the example to start', () => output.includes('Ready.') || example.exitCode !== null).then(() => {
+    assert.equal(example.exitCode, null, `the example exited early:\n${output}`)
+  })
+}
+async function stopExample() {
+  const exited = new Promise((resolve) => example.once('exit', (code) => resolve(code)))
+  example.kill('SIGINT')
+  const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r('timeout'), 15_000))])
+  assert.equal(code, 0, `Ctrl-C should stop everything cleanly:\n${output}`)
+}
+
+async function waitFor(what, check, ms = 30_000) {
+  const until = Date.now() + ms
+  for (;;) {
+    const value = await check()
+    if (value) return value
+    if (Date.now() > until) throw new Error(`timed out waiting for ${what}\n${output}`)
+    await new Promise((r) => setTimeout(r, 200))
   }
 }
 
-class FakeClient {
-  url = 'https://horizon.example'
-  fetch = null
-  constructor(fetchFn) {
-    this.fetch = fetchFn
-  }
-  async resource(path, query = {}) {
-    const qs = new URLSearchParams()
-    for (const [k, v] of Object.entries(query)) qs.set(k, String(v))
-    const res = await this.fetch(`${this.url}${path}?${qs}`)
-    const body = await res.json()
-    const latestLedger = Number(res.headers.get('latest-ledger') ?? 0)
-    return { body, latestLedger }
-  }
-  async page(path, query = {}) {
-    const qs = new URLSearchParams()
-    for (const [k, v] of Object.entries(query)) qs.set(k, String(v))
-    const res = await this.fetch(`${this.url}${path}?${qs}`)
-    const body = await res.json()
-    return { records: body._embedded?.records ?? [], lastCursor: null }
-  }
+const call = async (method, url, body, headers = {}) => {
+  const res = await fetch(url, {
+    method,
+    headers: body === undefined ? headers : { 'content-type': 'application/json', ...headers },
+    ...(body === undefined ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
+  })
+  return { status: res.status, body: await res.json() }
+}
+const invoice = async (reference) => (await call('GET', `${app}/invoices/${reference}`)).body
+const ok = (what) => console.log(`ok   ${what}`)
+
+/** Sign and post an event to the app as nostro would. */
+function sendWebhook(event, secret) {
+  const body = JSON.stringify(event)
+  return call('POST', `${app}/webhooks/nostro`, body, { 'nostro-signature': signWebhook(secret, body, Math.floor(Date.now() / 1000)) })
 }
 
-// ---------------------------------------------------------------------------
-// Test
-// ---------------------------------------------------------------------------
+try {
+  await startExample()
+  ok('npm start brings up the Horizon stand-in, nostro serve and the app')
 
-const horizon = new SimHorizon()
-const client = new FakeClient(horizon.fetch)
-const sources = [
-  new HorizonEffectsSource({ client, network: NETWORK }),
-  new HorizonFeesSource({ client, network: NETWORK }),
-]
-const balanceSource = new HorizonBalanceSource({ client, network: NETWORK })
-const store = new MemoryStore()
-
-// Create three invoices
-await store.transaction((tx) =>
-  tx.insertExpectation({ tenantId: TENANT, reference: 'INV-1', account: ACCOUNT, amount: Money.parse('25', NATIVE), muxedId: 1n }),
-)
-await store.transaction((tx) =>
-  tx.insertExpectation({ tenantId: TENANT, reference: 'INV-2', account: ACCOUNT, amount: Money.parse('10', NATIVE), muxedId: 2n }),
-)
-await store.transaction((tx) =>
-  tx.insertExpectation({ tenantId: TENANT, reference: 'INV-3', account: ACCOUNT, amount: Money.parse('50', NATIVE), muxedId: 3n }),
-)
-
-// 1. Pay INV-1 correctly (25 XLM with muxed id 1)
-horizon.payment({ amount: '25', memo: null, muxedId: 1 })
-
-// 2. Overpay INV-2 (send 15 XLM, but only 10 was owed)
-horizon.payment({ amount: '15', memo: null, muxedId: 2 })
-
-// 3. Send a payment with no memo (should not match any invoice)
-horizon.payment({ amount: '30', memo: null })
-
-// Sync and reconcile
-await syncUntilCaughtUp({ store, tenantId: TENANT, accounts: [ACCOUNT], sources })
-await reconcileUntilDone({ store, tenantId: TENANT, limit: 100 })
-
-// Check invoice statuses
-const inv1 = await store.getExpectationByReference(TENANT, 'INV-1')
-const inv2 = await store.getExpectationByReference(TENANT, 'INV-2')
-const inv3 = await store.getExpectationByReference(TENANT, 'INV-3')
-
-assert.equal(inv1.status, 'settled', `INV-1 should be settled, got ${inv1.status}`)
-assert.equal(inv2.status, 'partial', `INV-2 should be partial (overpaid), got ${inv2.status}`)
-assert.equal(inv3.status, 'open', `INV-3 should still be open, got ${inv3.status}`)
-
-// Check exceptions: INV-2 should have an OVERPAYMENT, and the no-memo payment should have an exception
-const exceptions = await store.listExceptions({ tenantId: TENANT, status: 'open' })
-const codes = exceptions.map((x) => x.code)
-assert.ok(codes.includes('OVERPAYMENT'), `expected OVERPAYMENT in ${codes}`)
-assert.ok(exceptions.length >= 2, `expected at least 2 exceptions (overpayment + unmatched), got ${exceptions.length}`)
-
-// Deliver webhooks to an in-process receiver
-const seen = new Set()
-let deliveredCount = 0
-
-async function receiver(url, opts) {
-  const body = opts.body
-  const signature = opts.headers['nostro-signature']
-
-  // 1. Verify the signature on the raw body before parsing
-  assert.ok(verifyWebhook({ secret: SECRET, header: signature, body }), 'webhook signature should verify')
-
-  const event = JSON.parse(body)
-
-  // 2. Deduplicate on the event id
-  if (seen.has(event.id)) {
-    return { status: 200, body: { cancel: async () => {} } }
+  for (const [reference, amount] of [['INV-1001', '25'], ['INV-1002', '25'], ['INV-1003', '10']]) {
+    const made = await call('POST', `${app}/invoices`, { reference, amount })
+    assert.equal(made.status, 201, JSON.stringify(made.body))
+    assert.equal(made.body.status, 'open')
+    assert.equal(made.body.pay.memo, reference)
+    assert.match(made.body.pay.destination, /^M[A-Z2-7]{68}$/)
   }
-  seen.add(event.id)
-  deliveredCount++
+  ok('three invoices created; each tells the payer its memo and M... address')
 
-  return { status: 200, body: { cancel: async () => {} } }
+  for (let i = 0; i < 3; i++) assert.equal((await call('POST', `${horizon}/_pay`)).status, 200)
+
+  await waitFor('INV-1001 and INV-1002 to settle', async () => (await invoice('INV-1001')).status === 'settled' && (await invoice('INV-1002')).status === 'settled')
+  ok('an exact payment settles INV-1001')
+  const exceptions = await waitFor('two open exceptions', async () => {
+    const list = (await call('GET', `${app}/exceptions`)).body
+    return list.length >= 2 ? list : null
+  })
+  const overpaid = exceptions.find((x) => x.code === 'OVERPAYMENT')
+  assert.ok(overpaid, JSON.stringify(exceptions))
+  assert.equal(overpaid.invoice, 'INV-1002')
+  assert.match(overpaid.resolve, /^npx nostro resolve \S+ --ignore --note ".+" --db /)
+  ok('an overpayment settles INV-1002 and opens an OVERPAYMENT exception, with its resolve command')
+  const noMemo = exceptions.find((x) => x.code !== 'OVERPAYMENT')
+  assert.ok(noMemo, JSON.stringify(exceptions))
+  assert.equal(noMemo.amount, '10.0000000')
+  assert.match(noMemo.resolve, /^npx nostro resolve \S+ --apply \S+ --note ".+" --db /)
+  assert.equal((await invoice('INV-1003')).status, 'open')
+  ok(`a payment with no memo is not guessed at: ${noMemo.code}, INV-1003 stays open`)
+
+  const { webhookSecret } = JSON.parse(readFileSync(join(data, 'secrets.json'), 'utf8'))
+  const wrong = await sendWebhook({ id: randomUUID(), type: 'expectation.settled', data: {} }, 'x'.repeat(64))
+  assert.equal(wrong.status, 401)
+  ok('a webhook with a wrong signature is refused')
+
+  const late = await sendWebhook(
+    { id: randomUUID(), seq: 1, type: 'expectation.partially_paid', subjectId: 'x', createdAt: new Date().toISOString(), data: { expectation: { id: (await expectationId('INV-1001')), status: 'partially_paid' } } },
+    webhookSecret,
+  )
+  assert.equal(late.body.outcome, 'kept settled')
+  assert.equal((await invoice('INV-1001')).status, 'settled')
+  ok('a late event does not move a settled invoice back')
+
+  const made = await call('POST', `${app}/invoices`, { reference: 'INV-1004', amount: '5' })
+  assert.equal(made.status, 201)
+  const event = {
+    id: randomUUID(),
+    seq: 999,
+    type: 'expectation.partially_paid',
+    subjectId: await expectationId('INV-1004'),
+    createdAt: new Date().toISOString(),
+    data: { expectation: { id: await expectationId('INV-1004'), status: 'partially_paid' } },
+  }
+  assert.equal((await sendWebhook(event, webhookSecret)).body.outcome, 'open -> partially_paid')
+  await stopExample()
+  ok('Ctrl-C stops everything')
+  await startExample()
+  assert.equal((await sendWebhook(event, webhookSecret)).body.outcome, 'duplicate')
+  assert.equal((await invoice('INV-1004')).status, 'partially_paid')
+  const db = new Database(join(data, 'app.db'), { readonly: true })
+  assert.equal(db.prepare('SELECT count(*) AS n FROM handled_events WHERE event_id = ?').get(event.id).n, 1)
+  db.close()
+  ok('the same event sent twice, with a restart in between, changes the invoice once')
+  assert.equal((await invoice('INV-1001')).status, 'settled')
+  ok('invoices survive the restart')
+
+  await stopExample()
+  console.log('smoke test passed')
+} catch (err) {
+  console.error(err)
+  if (example?.exitCode === null) example.kill('SIGTERM')
+  process.exitCode = 1
+} finally {
+  rmSync(data, { recursive: true, force: true })
 }
 
-const report = await deliverUntilDone({
-  store,
-  tenantId: TENANT,
-  url: 'http://receiver',
-  secret: SECRET,
-  fetch: receiver,
-})
-
-assert.ok(report.delivered > 0, `should have delivered events, got ${report.delivered}`)
-
-// 4. A replayed webhook does not change an invoice twice
-const report2 = await deliverUntilDone({
-  store,
-  tenantId: TENANT,
-  url: 'http://receiver',
-  secret: SECRET,
-  fetch: receiver,
-})
-
-assert.equal(report2.delivered, 0, 'replaying webhooks should deliver nothing new')
-
-// Doctor should pass (all invariants hold)
-const doc = await doctor({ store, tenantId: TENANT })
-assert.ok(doc.ok, `doctor should pass, got findings: ${JSON.stringify(doc.findings.map((f) => f.code))}`)
-
-console.log('smoke test passed: 3 invoices, 1 settled, 1 overpaid, 1 open, exceptions raised, webhooks delivered and deduplicated, doctor ok')
+/** The expectation id the app keeps for an invoice. */
+async function expectationId(reference) {
+  const db = new Database(join(data, 'app.db'), { readonly: true })
+  try {
+    return db.prepare('SELECT expectation_id FROM invoices WHERE reference = ?').get(reference).expectation_id
+  } finally {
+    db.close()
+  }
+}

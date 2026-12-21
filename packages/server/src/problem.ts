@@ -21,8 +21,18 @@ export type ProblemCode =
   | 'invalid_replay'
   | 'config_managed'
   | 'has_open_expectations'
+  | 'journal_period_has_blockers'
+  | 'journal_period_backwards'
+  | 'journal_period_not_closed'
+  | 'aging_history_pruned'
+  | 'entity_exists'
+  | 'account_assigned'
+  | 'invalid_key'
+  | 'invalid_export'
   | 'internal'
   | 'not_supported'
+  | 'not_payable'
+  | 'expectation_closed'
   | 'too_many_requests'
 
 export interface Problem {
@@ -53,6 +63,8 @@ export class HttpProblem extends Error {
     public readonly status: number,
     public readonly code: ProblemCode,
     detail: string,
+    /** Response headers to send with the problem, e.g. `retry-after` on a 429. */
+    public readonly headers: Readonly<Record<string, string>> = {},
   ) {
     super(detail)
     this.name = 'HttpProblem'
