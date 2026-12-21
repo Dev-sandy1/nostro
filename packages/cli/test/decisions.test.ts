@@ -115,6 +115,49 @@ describe('nostro resolve --file', () => {
     }
     expect((await nostro(cwd, ['resolve', '--file', 'close.csv', '--mode', 'some'])).stderr).toContain('--mode must be atomic or row')
   })
+
+  it('reads a file with named columns, in any order, with quoted notes', async () => {
+    const { cwd, exceptions } = await books()
+    const [first, second] = exceptions as [Exception, Exception]
+    // dismiss closes an exception as dismissed; like close, it is refused while a movement depends on the exception.
+    writeFileSync(join(cwd, 'dismiss.csv'), `exception_id,action,note\n${second.id},dismiss,not a payment\n`)
+    const dismiss = await nostro(cwd, ['resolve', '--file', 'dismiss.csv', '--json'])
+    expect(dismiss.code).toBe(1)
+    expect(JSON.parse(dismiss.stdout).results[0].error).toMatchObject({ code: 'resolution_refused' })
+
+    writeFileSync(
+      join(cwd, 'named.csv'),
+      `note,action,apply,exception_id\n"paid INV-2, see ticket\nline two",apply,INV-2=7,${first.id}\nnot a payment,ignore,,${second.id}\n`,
+    )
+    const run = await nostro(cwd, ['resolve', '--file', 'named.csv', '--json'])
+    expect(run.code, run.stdout + run.stderr).toBe(0)
+    expect(JSON.parse(run.stdout)).toMatchObject({ applied: 2, errors: 0 })
+    expect(JSON.parse((await nostro(cwd, ['exceptions', '--json'])).stdout)).toEqual([])
+    const all = JSON.parse((await nostro(cwd, ['exceptions', '--status', 'all', '--json'])).stdout) as (Exception & { resolutionNote: string })[]
+    expect(all.find((x) => x.id === first.id)).toMatchObject({ resolutionNote: 'paid INV-2, see ticket\nline two' })
+    expect(all.find((x) => x.id === second.id)).toMatchObject({ resolutionNote: 'not a payment' })
+  })
+
+  it('refuses a named-column file it would have to guess at', async () => {
+    const { cwd, exceptions } = await books()
+    const id = exceptions[0]!.id
+    for (const [text, message] of [
+      ['action,note\nignore,n\n', 'must include exception_id (or id) and action'],
+      [`id,action,apply,note\n${id},apply,,n\n`, 'apply needs a reference in the apply column'],
+      [`id,action,apply,note\n${id},ignore,,\n`, 'note is required'],
+      [`id,action,apply,note\n,ignore,,n\n`, 'need exception id'],
+      [`id,action,apply,note\n${id},,,n\n`, 'need action'],
+      [`id,action,apply,note\n${id},frobnicate,,n\n`, 'unknown action frobnicate'],
+      [`${id},apply,n\n`, 'apply needs at least one reference and a note'],
+      [`${id},apply,,n\n`, 'apply needs a reference'],
+      [`${id},ignore,a,b,c\n`, 'extra columns would lose text'],
+      ['"unterminated\n', 'a quoted cell is never closed'],
+    ] as const) {
+      writeFileSync(join(cwd, 'bad.csv'), text)
+      expect(await nostro(cwd, ['resolve', '--file', 'bad.csv']), text).toMatchObject({ code: 2, stderr: expect.stringContaining(message) })
+    }
+    expect(JSON.parse((await nostro(cwd, ['exceptions', '--json'])).stdout)).toHaveLength(2)
+  })
 })
 
 describe('nostro journal post', () => {

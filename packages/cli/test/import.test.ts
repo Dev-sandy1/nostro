@@ -118,4 +118,49 @@ describe('nostro import', () => {
     expect(number.stdout + number.stderr).toContain('amount must be a string, not a JSON number')
     expect((await expectationsJson(cwd)).map((r) => r.reference).sort()).toEqual(['J-1', 'J-2'])
   })
+
+  it('refuses JSON Lines values it could only guess at, line by line', async () => {
+    const cwd = await migrated()
+    const lines = [
+      JSON.stringify({ reference: 'K-1', account: A, amount: '5', muxed_id: 7 }),
+      JSON.stringify({ reference: 'K-2', account: A, amount: '5', memo_id: 8 }),
+      JSON.stringify({ reference: 'K-3', account: A, amount: '5', colour: 'red' }),
+      JSON.stringify({ reference: 'K-4', account: A, amount: '5', 'meta.flag': true }),
+      JSON.stringify({ reference: 'K-5', account: A, amount: '5', memo_text: null }),
+    ]
+    const run = await nostro(cwd, ['import', writeFile(cwd, 'k.jsonl', lines.join('\n') + '\n'), '--json'])
+    const out = JSON.parse(run.stdout) as { created: number; refused: { line: number; error: string }[] }
+    expect(run.code).toBe(1)
+    expect(out.refused.map((r) => [r.line, r.error])).toEqual([
+      [1, 'muxed_id must be a string, not a JSON number (write it quoted to avoid rounding).'],
+      [2, 'memo_id must be a string, not a JSON number (write it quoted to avoid rounding).'],
+      [3, 'Unknown field "colour".'],
+      [4, 'meta.flag must be a string.'],
+    ])
+    // A refused line means nothing is written.
+    expect(await expectationsJson(cwd)).toEqual([])
+    const good = await nostro(cwd, ['import', writeFile(cwd, 'k5.jsonl', lines[4]! + '\n')])
+    expect(good.code, good.stdout + good.stderr).toBe(0)
+    expect((await expectationsJson(cwd)).map((r) => r.reference)).toEqual(['K-5'])
+  })
+
+  it('renames columns with --map, and refuses a map that leaves two columns with one name', async () => {
+    const cwd = await migrated()
+    const file = writeFile(cwd, 'm.csv', `Invoice No,Wallet,Total\nM-1,${A},12\nM-2,${A}\n`)
+    const run = await nostro(cwd, ['import', file, '--map', 'Invoice No=reference', '--map', 'Wallet=account', '--map', 'Total=amount', '--json'])
+    const out = JSON.parse(run.stdout) as { created: number; refused: { line: number; error: string }[] }
+    expect(run.code).toBe(1)
+    expect(out.refused).toEqual([{ line: 3, error: 'expected 3 cells, found 2.' }])
+    expect(await expectationsJson(cwd)).toEqual([])
+    const good = writeFile(cwd, 'm1.csv', `Invoice No,Wallet,Total\nM-1,${A},12\n`)
+    expect((await nostro(cwd, ['import', good, '--map', 'Invoice No=reference', '--map', 'Wallet=account', '--map', 'Total=amount'])).code).toBe(0)
+    expect((await expectationsJson(cwd)).map((r) => r.reference)).toEqual(['M-1'])
+
+    const twice = await nostro(cwd, ['import', file, '--map', 'Invoice No=reference', '--map', 'Wallet=reference', '--map', 'Total=amount'])
+    expect(twice).toMatchObject({ code: 2, stderr: expect.stringContaining('Duplicate column "reference" in the header after mapping.') })
+    const bad = await nostro(cwd, ['import', file, '--map', 'reference'])
+    expect(bad).toMatchObject({ code: 2, stderr: expect.stringContaining('--map must be source=target, not "reference".') })
+    const broken = await nostro(cwd, ['import', writeFile(cwd, 'q.csv', `${HEADER}\n"INV,${A},1,,,\n`)])
+    expect(broken).toMatchObject({ code: 2, stderr: expect.stringContaining('a quoted cell is never closed') })
+  })
 })
