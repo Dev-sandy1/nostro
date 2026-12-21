@@ -28,38 +28,37 @@ func SignWebhook(secret string, body []byte, t time.Time) string {
 // VerifyWebhook verifies Nostro-Signature over the raw body.
 // It compares in constant time and rejects stale/future timestamps.
 func VerifyWebhook(secret string, header string, body []byte, tolerance time.Duration, now time.Time) bool {
-	if tolerance <= 0 {
+	if tolerance < 0 {
 		tolerance = DefaultWebhookTolerance
 	}
-	parts := strings.Split(header, ",")
-	values := make(map[string]string, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
+	// Parse like core parseSignatures: split on ',', skip parts without '=', trim key/value.
+	var tsRaw string
+	var haveT bool
+	var v1 string
+	var haveV1 bool
+	for _, part := range strings.Split(header, ",") {
+		i := strings.Index(part, "=")
+		if i < 0 {
 			continue
 		}
-		kv := strings.SplitN(part, "=", 2)
-		if len(kv) != 2 {
-			return false
+		key := strings.TrimSpace(part[:i])
+		value := strings.TrimSpace(part[i+1:])
+		if key == "t" {
+			tsRaw = value
+			haveT = true
+		} else if key == "v1" && isLowerHex64(value) {
+			v1 = value
+			haveV1 = true
 		}
-		values[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
 	}
-	tsRaw, okT := values["t"]
-	v1, okV1 := values["v1"]
-	if !okT || !okV1 || len(tsRaw) == 0 || len(tsRaw) > 12 {
+	if !haveT || !haveV1 {
+		return false
+	}
+	if len(tsRaw) == 0 || len(tsRaw) > 12 {
 		return false
 	}
 	for i := 0; i < len(tsRaw); i++ {
 		if tsRaw[i] < '0' || tsRaw[i] > '9' {
-			return false
-		}
-	}
-	if len(v1) != 64 {
-		return false
-	}
-	for i := 0; i < len(v1); i++ {
-		c := v1[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
 	}
@@ -82,4 +81,17 @@ func VerifyWebhook(secret string, header string, body []byte, tolerance time.Dur
 	_, _ = fmt.Fprintf(mac, "%d.%s", ts, body)
 	expected := mac.Sum(nil)
 	return hmac.Equal(sig, expected)
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
