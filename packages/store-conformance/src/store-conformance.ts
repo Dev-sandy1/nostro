@@ -2286,6 +2286,88 @@ export function describeStoreConformance(
       })
     })
 
+    describe('webhook retry state, parked events and idempotency keys (issues #246, #249)', () => {
+      const AT = new Date('2026-11-01T12:00:00Z')
+      const OTHER = `${T}-other`
+
+      it('keeps one retry state per consumer, replaces it and clears it, for its own tenant only', async () => {
+        expect(await store.getWebhookRetryState(T, 'webhook')).toBeNull()
+        const state = { tenantId: T, consumer: 'webhook', consecutiveFailures: 1, nextAttemptAt: AT, lastFailureReason: 'http_503: Service Unavailable' }
+        await store.transaction((tx) => tx.setWebhookRetryState(T, 'webhook', state))
+        expect(await store.getWebhookRetryState(T, 'webhook')).toEqual(state)
+        expect(await store.getWebhookRetryState(T, 'billing')).toBeNull()
+        expect(await store.getWebhookRetryState(OTHER, 'webhook')).toBeNull()
+
+        const later = new Date(AT.getTime() + 60_000)
+        await store.transaction((tx) => tx.setWebhookRetryState(T, 'webhook', { tenantId: T, consumer: 'webhook', consecutiveFailures: 2, nextAttemptAt: later }))
+        expect(await store.getWebhookRetryState(T, 'webhook')).toEqual({ tenantId: T, consumer: 'webhook', consecutiveFailures: 2, nextAttemptAt: later })
+
+        await store.transaction((tx) => tx.clearWebhookRetryState(T, 'webhook'))
+        expect(await store.getWebhookRetryState(T, 'webhook')).toBeNull()
+        // Clearing what is not there is not an error.
+        await store.transaction((tx) => tx.clearWebhookRetryState(T, 'webhook'))
+      })
+
+      it('parks events in seq order, unparks one, and clears those before a seq', async () => {
+        const parked = await store.transaction((tx) => tx.parkEvent(T, 'webhook', 7, 'refusal'))
+        expect(parked).toMatchObject({ tenantId: T, consumer: 'webhook', eventSeq: 7, parkedReason: 'refusal', refusalCount: 1 })
+        expect(parked.parkedAt).toBeInstanceOf(Date)
+        await store.transaction(async (tx) => {
+          await tx.parkEvent(T, 'webhook', 3, 'permanent_http_404: Not Found')
+          await tx.parkEvent(T, 'webhook', 9, 'refusal')
+          await tx.parkEvent(T, 'billing', 4, 'refusal')
+          await tx.parkEvent(OTHER, 'webhook', 5, 'refusal')
+        })
+        expect((await store.getParkedEvents(T, 'webhook')).map((p) => p.eventSeq)).toEqual([3, 7, 9])
+        expect((await store.getParkedEvents(T, 'webhook')).find((p) => p.eventSeq === 7)).toEqual(parked)
+
+        await store.transaction((tx) => tx.unparkEvent(T, 'webhook', 7))
+        expect((await store.getParkedEvents(T, 'webhook')).map((p) => p.eventSeq)).toEqual([3, 9])
+        await store.transaction((tx) => tx.clearParkedEventsBeforeSeq(T, 'webhook', 9))
+        expect((await store.getParkedEvents(T, 'webhook')).map((p) => p.eventSeq)).toEqual([9])
+        expect((await store.getParkedEvents(T, 'billing')).map((p) => p.eventSeq)).toEqual([4])
+        expect((await store.getParkedEvents(OTHER, 'webhook')).map((p) => p.eventSeq)).toEqual([5])
+      })
+
+      it('rolls back retry state and parked events with the transaction', async () => {
+        await expect(
+          store.transaction(async (tx) => {
+            await tx.setWebhookRetryState(T, 'webhook', { tenantId: T, consumer: 'webhook', consecutiveFailures: 1, nextAttemptAt: AT })
+            await tx.parkEvent(T, 'webhook', 1, 'refusal')
+            throw new Error('boom')
+          }),
+        ).rejects.toThrow('boom')
+        expect(await store.getWebhookRetryState(T, 'webhook')).toBeNull()
+        expect(await store.getParkedEvents(T, 'webhook')).toEqual([])
+      })
+
+      it('stores an idempotency key by fingerprint, replaces it, and prunes expired keys', async () => {
+        const key = {
+          id: 'idem-1',
+          tenantId: T,
+          fingerprint: 'f'.repeat(64),
+          statusCode: 201,
+          responseBody: '{"id":"x"}',
+          createdAt: AT,
+          expiresAt: new Date(AT.getTime() + 86_400_000),
+        }
+        expect(await store.getIdempotencyKey(T, key.fingerprint)).toBeNull()
+        await store.transaction((tx) => tx.setIdempotencyKey(key))
+        expect(await store.getIdempotencyKey(T, key.fingerprint)).toEqual(key)
+        expect(await store.getIdempotencyKey(OTHER, key.fingerprint)).toBeNull()
+
+        const replaced = { ...key, id: 'idem-2', statusCode: 200, responseBody: '{"id":"y"}' }
+        await store.transaction((tx) => tx.setIdempotencyKey(replaced))
+        expect(await store.getIdempotencyKey(T, key.fingerprint)).toEqual(replaced)
+
+        const stale = { ...key, id: 'idem-3', fingerprint: 'e'.repeat(64), expiresAt: AT }
+        await store.transaction((tx) => tx.setIdempotencyKey(stale))
+        expect(await store.transaction((tx) => tx.pruneIdempotencyKeys(AT))).toBe(1)
+        expect(await store.getIdempotencyKey(T, stale.fingerprint)).toBeNull()
+        expect(await store.getIdempotencyKey(T, key.fingerprint)).toEqual(replaced)
+      })
+    })
+
     describe('allocation reversals', () => {
       for (const mode of ['automatic', 'manual', 'partial'] as const) {
         it('reverses a ' + mode + ' payment and permits reassignment', async () => {

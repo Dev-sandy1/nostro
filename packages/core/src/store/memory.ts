@@ -625,6 +625,12 @@ abstract class MemoryReader implements StoreReader {
     for (const a of state.deliveryAttempts.values()) {
       if (a.tenantId === tenantId) consumers.add(a.consumer)
     }
+    for (const r of state.parkedEvents.values()) {
+      if (r.tenantId === tenantId) consumers.add(r.consumer)
+    }
+    for (const r of state.webhookRetryStates.values()) {
+      if (r.tenantId === tenantId) consumers.add(r.consumer)
+    }
     for (const r of state.rewinds.values()) {
       if (r.tenantId === tenantId) consumers.add(r.consumer)
     }
@@ -2010,6 +2016,7 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
       const deferredCursors: { network: string; source: string; account: string; value: string }[] = []
       const deferredAttempts: Extract<DumpRecord, { kind: 'delivery_attempt' }>['data'][] = []
       const deferredRewinds: Extract<DumpRecord, { kind: 'rewind' }>['data'][] = []
+      const deferredParked: Extract<DumpRecord, { kind: 'parked_event' }>['data'][] = []
       const deferredBatches: Extract<DumpRecord, { kind: 'export_batch' }>['data'][] = []
       let deferredPruneThrough: number | null = null
 
@@ -2134,6 +2141,12 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
           case 'rewind':
             deferredRewinds.push(rec.data)
             break
+          case 'webhook_retry_state':
+            draft.webhookRetryStates.set(key(tenantId, rec.data.consumer), Object.freeze({ ...rec.data, tenantId }))
+            break
+          case 'parked_event':
+            deferredParked.push(rec.data)
+            break
         }
       }
 
@@ -2152,6 +2165,9 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
       }
       for (const r of oldestFirst(deferredRewinds)) {
         draft.rewinds.set(r.id, Object.freeze({ ...r, tenantId, seq: ++draft.rewindSeq, fromSeq: mapEventSeq(r.fromSeq), toSeq: mapEventSeq(r.toSeq) }))
+      }
+      for (const p of deferredParked) {
+        draft.parkedEvents.set(p.id, Object.freeze({ ...p, tenantId, eventSeq: mapEventSeq(p.eventSeq) }))
       }
       await verifyLoadedMovements(tx, tenantId)
       // Export batches live outside the transactional state, so record them only once the load has verified.
@@ -2336,6 +2352,8 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
       addCount('event_prune_state', hadPrune ? 1 : 0)
       dropMapValues('webhook_delivery_attempts', draft.deliveryAttempts)
       dropMapValues('webhook_rewinds', draft.rewinds)
+      dropMapValues('webhook_retry_states', draft.webhookRetryStates)
+      dropMapValues('webhook_parked_events', draft.parkedEvents)
       dropMapByTenantPrefix('cursors', draft.cursors)
 
       let batchCount = 0
@@ -2353,6 +2371,7 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
       dropMapValues('sync_state', draft.syncState)
       dropMapValues('watched_accounts', draft.watched)
       dropMapValues('api_keys', draft.apiKeys)
+      dropMapValues('idempotency_keys', draft.idempotencyKeys)
 
       const now = this.now()
       const id = this.ids()

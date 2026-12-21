@@ -65,6 +65,9 @@ import type {
   NewSchedule,
   OutboxEvent,
   Rewind,
+  WebhookRetryState,
+  ParkedEvent,
+  IdempotencyKey,
   RewindInput,
   RewindQuery,
   PruneEventsResult,
@@ -267,6 +270,63 @@ class Where {
     return this.clauses.length === 0 ? '' : ` WHERE ${this.clauses.join(' AND ')}`
   }
 }
+
+interface RetryStateRow {
+  tenant_id: string
+  consumer: string
+  consecutive_failures: number
+  next_attempt_at: Date
+  last_failure_reason: string | null
+}
+interface ParkedEventRow {
+  id: string
+  tenant_id: string
+  consumer: string
+  event_seq: string | number
+  parked_at: Date
+  parked_reason: string
+  refusal_count: number
+}
+interface IdempotencyKeyRow {
+  id: string
+  tenant_id: string
+  fingerprint: string
+  status_code: number
+  response_body: string
+  created_at: Date
+  expires_at: Date
+}
+
+const toWebhookRetryState = (r: RetryStateRow): WebhookRetryState =>
+  Object.freeze({
+    tenantId: r.tenant_id,
+    consumer: r.consumer,
+    consecutiveFailures: Number(r.consecutive_failures),
+    nextAttemptAt: r.next_attempt_at,
+    ...(r.last_failure_reason === null ? {} : { lastFailureReason: r.last_failure_reason }),
+  })
+
+const toParkedEvent = (r: ParkedEventRow): ParkedEvent =>
+  Object.freeze({
+    id: r.id,
+    tenantId: r.tenant_id,
+    consumer: r.consumer,
+    eventSeq: Number(r.event_seq),
+    parkedAt: r.parked_at,
+    parkedReason: r.parked_reason,
+    refusalCount: Number(r.refusal_count),
+  })
+
+const toIdempotencyKey = (r: IdempotencyKeyRow): IdempotencyKey =>
+  Object.freeze({
+    id: r.id,
+    tenantId: r.tenant_id,
+    fingerprint: r.fingerprint,
+    statusCode: Number(r.status_code),
+    responseBody: r.response_body,
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+  })
 
 const MAX_MYSQL_BATCH_ROWS = 1_000
 const MAX_MYSQL_BATCH_BYTES = 2 * 1024 * 1024
@@ -677,8 +737,12 @@ class MysqlReader implements StoreReader {
        SELECT DISTINCT consumer AS account FROM ${this.s}.webhook_delivery_attempts WHERE tenant_id = ?
        UNION
        SELECT DISTINCT consumer AS account FROM ${this.s}.webhook_rewinds WHERE tenant_id = ?
+       UNION
+       SELECT consumer AS account FROM ${this.s}.webhook_retry_states WHERE tenant_id = ?
+       UNION
+       SELECT DISTINCT consumer AS account FROM ${this.s}.webhook_parked_events WHERE tenant_id = ?
        ORDER BY account`,
-      [tenantId, tenantId, tenantId],
+      [tenantId, tenantId, tenantId, tenantId, tenantId],
     )
     return rows.map((r) => r.account)
   }
@@ -690,6 +754,30 @@ class MysqlReader implements StoreReader {
       w.params,
     )
     return rows.map(toRewind)
+  }
+
+  async getWebhookRetryState(tenantId: string, consumer: string): Promise<WebhookRetryState | null> {
+    const [row] = await this.run<RetryStateRow>(
+      `SELECT * FROM ${this.s}.webhook_retry_states WHERE tenant_id = ? AND consumer = ?`,
+      [tenantId, consumer],
+    )
+    return row === undefined ? null : toWebhookRetryState(row)
+  }
+
+  async getParkedEvents(tenantId: string, consumer: string): Promise<ParkedEvent[]> {
+    const rows = await this.run<ParkedEventRow>(
+      `SELECT * FROM ${this.s}.webhook_parked_events WHERE tenant_id = ? AND consumer = ? ORDER BY event_seq, id`,
+      [tenantId, consumer],
+    )
+    return rows.map(toParkedEvent)
+  }
+
+  async getIdempotencyKey(tenantId: string, fingerprint: string): Promise<IdempotencyKey | null> {
+    const [row] = await this.run<IdempotencyKeyRow>(
+      `SELECT * FROM ${this.s}.idempotency_keys WHERE tenant_id = ? AND fingerprint = ?`,
+      [tenantId, fingerprint],
+    )
+    return row === undefined ? null : toIdempotencyKey(row)
   }
 
   async rematchWindow(k: CursorKey) {
@@ -1315,6 +1403,63 @@ class MysqlTx extends MysqlReader implements StoreTx {
       `SELECT * FROM ${this.s}.webhook_delivery_attempts WHERE id = ?`, [id],
     )
     return toDeliveryAttempt(row!)
+  }
+
+  async setWebhookRetryState(tenantId: string, consumer: string, state: WebhookRetryState): Promise<void> {
+    await this.run(
+      `INSERT INTO ${this.s}.webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason)
+       VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         consecutive_failures = VALUES(consecutive_failures),
+         next_attempt_at = VALUES(next_attempt_at),
+         last_failure_reason = VALUES(last_failure_reason)`,
+      [tenantId, consumer, state.consecutiveFailures, state.nextAttemptAt, state.lastFailureReason ?? null],
+    )
+  }
+
+  async clearWebhookRetryState(tenantId: string, consumer: string): Promise<void> {
+    await this.run(`DELETE FROM ${this.s}.webhook_retry_states WHERE tenant_id = ? AND consumer = ?`, [tenantId, consumer])
+  }
+
+  async parkEvent(tenantId: string, consumer: string, eventSeq: number, reason: string): Promise<ParkedEvent> {
+    const id = this.ids()
+    await this.run(
+      `INSERT INTO ${this.s}.webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count)
+       VALUES (?, ?, ?, ?, ?, ?, 1)`,
+      [id, tenantId, consumer, eventSeq, this.now(), reason],
+    )
+    const [row] = await this.run<ParkedEventRow>(`SELECT * FROM ${this.s}.webhook_parked_events WHERE id = ?`, [id])
+    return toParkedEvent(row!)
+  }
+
+  async unparkEvent(tenantId: string, consumer: string, eventSeq: number): Promise<void> {
+    await this.run(
+      `DELETE FROM ${this.s}.webhook_parked_events WHERE tenant_id = ? AND consumer = ? AND event_seq = ?`,
+      [tenantId, consumer, eventSeq],
+    )
+  }
+
+  async clearParkedEventsBeforeSeq(tenantId: string, consumer: string, seq: number): Promise<void> {
+    await this.run(
+      `DELETE FROM ${this.s}.webhook_parked_events WHERE tenant_id = ? AND consumer = ? AND event_seq < ?`,
+      [tenantId, consumer, seq],
+    )
+  }
+
+  async setIdempotencyKey(key: IdempotencyKey): Promise<void> {
+    await this.run(
+      `INSERT INTO ${this.s}.idempotency_keys (id, tenant_id, fingerprint, status_code, response_body, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         id = VALUES(id), status_code = VALUES(status_code), response_body = VALUES(response_body),
+         created_at = VALUES(created_at), expires_at = VALUES(expires_at)`,
+      [key.id, key.tenantId, key.fingerprint, key.statusCode, key.responseBody, key.createdAt, key.expiresAt],
+    )
+  }
+
+  async pruneIdempotencyKeys(before: Date): Promise<number> {
+    const result = await this.exec(`DELETE FROM ${this.s}.idempotency_keys WHERE expires_at <= ?`, [before])
+    return result.affectedRows
   }
 
   async rewindConsumer(input: RewindInput): Promise<Rewind | null> {
@@ -2643,6 +2788,7 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
       const deferredCursors: { network: string; source: string; account: string; value: string }[] = []
       const deferredAttempts: Extract<DumpRecord, { kind: 'delivery_attempt' }>['data'][] = []
       const deferredRewinds: Extract<DumpRecord, { kind: 'rewind' }>['data'][] = []
+      const deferredParked: Extract<DumpRecord, { kind: 'parked_event' }>['data'][] = []
       const deferredBatches: Extract<DumpRecord, { kind: 'export_batch' }>['data'][] = []
       let deferredPruneThrough: number | null = null
 
@@ -2739,15 +2885,16 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
             ])
             break
           case 'journal_entry': {
-            await exec(`INSERT INTO ${this.s}.journal_entries (id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
-              rec.data.id, tenantId, rec.data.movementId, rec.data.postingNo, rec.data.kind, rec.data.effectiveAt, rec.data.postedAt, rec.data.description,
+            await exec(`INSERT INTO ${this.s}.journal_entries (id, tenant_id, movement_id, expectation_id, reverses_entry_id, posting_no, kind, effective_at, posted_at, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+              rec.data.id, tenantId, rec.data.movementId, rec.data.expectationId ?? null, rec.data.reversesEntryId ?? null, rec.data.postingNo, rec.data.kind, rec.data.effectiveAt, rec.data.postedAt, rec.data.description,
             ])
             const seqRowsJ = await exec(`SELECT seq FROM ${this.s}.journal_entries WHERE id = ?`, [rec.data.id])
             journalSeqMap.set(rec.data.seq, Number(((seqRowsJ[0] as unknown) as { seq: number }).seq))
             for (let idx = 0; idx < rec.data.lines.length; idx++) {
               const line = rec.data.lines[idx]!
-              await exec(`INSERT INTO ${this.s}.journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+              await exec(`INSERT INTO ${this.s}.journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
                 rec.data.id, idx + 1, tenantId, line.account, line.entityId ?? null, line.role, line.side, line.amount.asset, line.amount.decimals, line.amount.raw.toString(), line.expectationId, line.exceptionId,
+                line.dimensions == null ? null : JSON.stringify(line.dimensions),
               ])
             }
             break
@@ -2780,6 +2927,14 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
           case 'rewind':
             deferredRewinds.push(rec.data)
             break
+          case 'webhook_retry_state':
+            await exec(`INSERT INTO ${this.s}.webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason) VALUES (?, ?, ?, ?, ?)`, [
+              tenantId, rec.data.consumer, rec.data.consecutiveFailures, rec.data.nextAttemptAt, rec.data.lastFailureReason ?? null,
+            ])
+            break
+          case 'parked_event':
+            deferredParked.push(rec.data)
+            break
         }
       }
 
@@ -2804,6 +2959,11 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
       for (const r of oldestFirst(deferredRewinds)) {
         await exec(`INSERT INTO ${this.s}.webhook_rewinds (id, tenant_id, consumer, from_seq, to_seq, actor, at) VALUES (?, ?, ?, ?, ?, ?, ?)`, [
           r.id, tenantId, r.consumer, mapEventSeq(r.fromSeq), mapEventSeq(r.toSeq), r.actor, r.at,
+        ])
+      }
+      for (const p of deferredParked) {
+        await exec(`INSERT INTO ${this.s}.webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count) VALUES (?, ?, ?, ?, ?, ?, ?)`, [
+          p.id, tenantId, p.consumer, mapEventSeq(p.eventSeq), p.parkedAt, p.parkedReason, p.refusalCount,
         ])
       }
       for (const b of deferredBatches) {

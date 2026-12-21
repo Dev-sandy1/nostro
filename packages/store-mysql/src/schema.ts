@@ -856,6 +856,38 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
     `ALTER TABLE ${s}.journal_entries ADD CONSTRAINT journal_entries_reversal UNIQUE (tenant_id, reverses_entry_id)`,
     `ALTER TABLE ${s}.journal_lines ADD COLUMN dimensions JSON NULL`,
   ],
+  // Webhook retry state, parked events and idempotency keys (issues #246, #249).
+  (s) => [
+    `CREATE TABLE IF NOT EXISTS ${s}.webhook_retry_states (
+       tenant_id            ${T} NOT NULL,
+       consumer             ${T} NOT NULL,
+       consecutive_failures INT NOT NULL CONSTRAINT webhook_retry_states_failures_check CHECK (consecutive_failures >= 0),
+       next_attempt_at      ${TIME} NOT NULL,
+       last_failure_reason  TEXT,
+       PRIMARY KEY (tenant_id, consumer)
+     )${ENGINE}`,
+    `CREATE TABLE IF NOT EXISTS ${s}.webhook_parked_events (
+       id            ${T} PRIMARY KEY,
+       tenant_id     ${T} NOT NULL,
+       consumer      ${T} NOT NULL,
+       event_seq     BIGINT NOT NULL CONSTRAINT webhook_parked_events_seq_check CHECK (event_seq >= 0),
+       parked_at     ${TIME} NOT NULL,
+       parked_reason TEXT NOT NULL,
+       refusal_count INT NOT NULL CONSTRAINT webhook_parked_events_count_check CHECK (refusal_count >= 1)
+     )${ENGINE}`,
+    `CREATE INDEX webhook_parked_events_consumer ON ${s}.webhook_parked_events (tenant_id, consumer, event_seq)`,
+    `CREATE TABLE IF NOT EXISTS ${s}.idempotency_keys (
+       id            ${T} NOT NULL,
+       tenant_id     ${T} NOT NULL,
+       fingerprint   ${T} NOT NULL,
+       status_code   INT NOT NULL CONSTRAINT idempotency_keys_status_check CHECK (status_code BETWEEN 100 AND 599),
+       response_body LONGTEXT NOT NULL,
+       created_at    ${TIME} NOT NULL,
+       expires_at    ${TIME} NOT NULL,
+       PRIMARY KEY (tenant_id, fingerprint)
+     )${ENGINE}`,
+    `CREATE INDEX idempotency_keys_expiry ON ${s}.idempotency_keys (expires_at)`,
+  ],
 ]
 
 export const SCHEMA_LISTS = {

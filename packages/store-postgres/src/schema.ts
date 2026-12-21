@@ -89,6 +89,9 @@ export const TENANT_TABLES = [
   'api_keys',
   'watched_accounts',
   'sync_state',
+  'webhook_retry_states',
+  'webhook_parked_events',
+  'idempotency_keys',
 ] as const
 
 export const RLS_TENANT_SETTING = 'nostro.tenant'
@@ -1109,6 +1112,39 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     ALTER TABLE ${s}.journal_entries ADD COLUMN IF NOT EXISTS reverses_entry_id text REFERENCES ${s}.journal_entries (id);
     CREATE UNIQUE INDEX IF NOT EXISTS journal_entries_reversal ON ${s}.journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
     ALTER TABLE ${s}.journal_lines ADD COLUMN IF NOT EXISTS dimensions jsonb;
+  `,
+  // Webhook retry state, parked events and idempotency keys (issues #246, #249).
+  (s) => `
+    CREATE TABLE IF NOT EXISTS ${s}.webhook_retry_states (
+      tenant_id            text NOT NULL,
+      consumer             text NOT NULL,
+      consecutive_failures integer NOT NULL CHECK (consecutive_failures >= 0),
+      next_attempt_at      timestamptz NOT NULL,
+      last_failure_reason  text,
+      PRIMARY KEY (tenant_id, consumer)
+    );
+    CREATE TABLE IF NOT EXISTS ${s}.webhook_parked_events (
+      id            text PRIMARY KEY,
+      tenant_id     text NOT NULL,
+      consumer      text NOT NULL,
+      event_seq     bigint NOT NULL CHECK (event_seq >= 0),
+      parked_at     timestamptz NOT NULL,
+      parked_reason text NOT NULL,
+      refusal_count integer NOT NULL CHECK (refusal_count >= 1)
+    );
+    CREATE INDEX IF NOT EXISTS webhook_parked_events_consumer ON ${s}.webhook_parked_events (tenant_id, consumer, event_seq);
+    CREATE TABLE IF NOT EXISTS ${s}.idempotency_keys (
+      id            text NOT NULL,
+      tenant_id     text NOT NULL,
+      fingerprint   text NOT NULL,
+      status_code   integer NOT NULL CHECK (status_code BETWEEN 100 AND 599),
+      response_body text NOT NULL,
+      created_at    timestamptz NOT NULL,
+      expires_at    timestamptz NOT NULL,
+      PRIMARY KEY (tenant_id, fingerprint)
+    );
+    CREATE INDEX IF NOT EXISTS idempotency_keys_expiry ON ${s}.idempotency_keys (expires_at);
+    ${rlsPolicySql(s, RLS_TENANT_SETTING, ['webhook_retry_states', 'webhook_parked_events', 'idempotency_keys'])}
   `,
 ]
 

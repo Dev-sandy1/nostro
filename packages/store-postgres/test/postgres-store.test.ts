@@ -815,6 +815,10 @@ if (pool === undefined) {
           refund_links: 'refund_link',
           webhook_delivery_attempts: 'delivery_attempt',
           webhook_rewinds: 'rewind',
+          webhook_retry_states: 'webhook_retry_state',
+          webhook_parked_events: 'parked_event',
+          // A 24-hour cache of responses, not books: left out of a dump like API keys.
+          idempotency_keys: 'omitted',
           account_openings: 'account_opening',
           entities: 'entity',
           account_entities: 'account_entity',

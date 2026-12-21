@@ -1193,6 +1193,38 @@ PRIMARY KEY (tenant_id, destination)
     CREATE UNIQUE INDEX journal_entries_reversal ON journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
     ALTER TABLE journal_lines ADD COLUMN dimensions TEXT;
   `,
+  // Webhook retry state, parked events and idempotency keys (issues #246, #249).
+  `
+    CREATE TABLE IF NOT EXISTS webhook_retry_states (
+      tenant_id            TEXT NOT NULL,
+      consumer             TEXT NOT NULL,
+      consecutive_failures INTEGER NOT NULL CHECK (consecutive_failures >= 0),
+      next_attempt_at      INTEGER NOT NULL,
+      last_failure_reason  TEXT,
+      PRIMARY KEY (tenant_id, consumer)
+    );
+    CREATE TABLE IF NOT EXISTS webhook_parked_events (
+      id            TEXT PRIMARY KEY,
+      tenant_id     TEXT NOT NULL,
+      consumer      TEXT NOT NULL,
+      event_seq     INTEGER NOT NULL CHECK (event_seq >= 0),
+      parked_at     INTEGER NOT NULL,
+      parked_reason TEXT NOT NULL,
+      refusal_count INTEGER NOT NULL CHECK (refusal_count >= 1)
+    );
+    CREATE INDEX IF NOT EXISTS webhook_parked_events_consumer ON webhook_parked_events (tenant_id, consumer, event_seq);
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      id            TEXT NOT NULL,
+      tenant_id     TEXT NOT NULL,
+      fingerprint   TEXT NOT NULL,
+      status_code   INTEGER NOT NULL CHECK (status_code BETWEEN 100 AND 599),
+      response_body TEXT NOT NULL,
+      created_at    INTEGER NOT NULL,
+      expires_at    INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id, fingerprint)
+    );
+    CREATE INDEX IF NOT EXISTS idempotency_keys_expiry ON idempotency_keys (expires_at);
+  `,
 ]
 
 export const SCHEMA_LISTS = {

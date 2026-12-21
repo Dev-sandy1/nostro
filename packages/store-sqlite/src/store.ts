@@ -79,6 +79,9 @@ import type {
   NewOutboxEvent,
   OutboxEvent,
   Rewind,
+  WebhookRetryState,
+  ParkedEvent,
+  IdempotencyKey,
   RewindInput,
   RewindQuery,
   PruneEventsResult,
@@ -487,6 +490,37 @@ const toRewind = (r: Row): Rewind =>
     at: date(r.at)!,
   })
 
+const toWebhookRetryState = (r: Row): WebhookRetryState =>
+  Object.freeze({
+    tenantId: r.tenant_id as string,
+    consumer: r.consumer as string,
+    consecutiveFailures: Number(r.consecutive_failures),
+    nextAttemptAt: date(r.next_attempt_at)!,
+    ...(r.last_failure_reason == null ? {} : { lastFailureReason: r.last_failure_reason as string }),
+  })
+
+const toParkedEvent = (r: Row): ParkedEvent =>
+  Object.freeze({
+    id: r.id as string,
+    tenantId: r.tenant_id as string,
+    consumer: r.consumer as string,
+    eventSeq: Number(r.event_seq),
+    parkedAt: date(r.parked_at)!,
+    parkedReason: r.parked_reason as string,
+    refusalCount: Number(r.refusal_count),
+  })
+
+const toIdempotencyKey = (r: Row): IdempotencyKey =>
+  Object.freeze({
+    id: r.id as string,
+    tenantId: r.tenant_id as string,
+    fingerprint: r.fingerprint as string,
+    statusCode: Number(r.status_code),
+    responseBody: r.response_body as string,
+    createdAt: date(r.created_at)!,
+    expiresAt: date(r.expires_at)!,
+  })
+
 const toJournalEntry = (r: Row, lines: readonly Row[]): JournalEntry =>
   Object.freeze({
     id: r.id as string,
@@ -822,8 +856,12 @@ w.add('tenant_id = ?', query.tenantId)
        SELECT DISTINCT consumer AS account FROM webhook_delivery_attempts WHERE tenant_id = ?
        UNION
        SELECT DISTINCT consumer AS account FROM webhook_rewinds WHERE tenant_id = ?
+       UNION
+       SELECT consumer AS account FROM webhook_retry_states WHERE tenant_id = ?
+       UNION
+       SELECT DISTINCT consumer AS account FROM webhook_parked_events WHERE tenant_id = ?
        ORDER BY account`,
-      [tenantId, tenantId, tenantId],
+      [tenantId, tenantId, tenantId, tenantId, tenantId],
     )
     return rows.map((r) => r.account as string)
   }
@@ -831,6 +869,20 @@ w.add('tenant_id = ?', query.tenantId)
   async listRewinds(q: RewindQuery): Promise<Rewind[]> {
     const w = new Where().add('tenant_id = ?', q.tenantId).add('consumer = ?', q.consumer)
     return this.all(`SELECT * FROM webhook_rewinds${w} ORDER BY seq DESC${w.limit(q.limit ?? DELIVERY_ATTEMPT_LIMIT)}`, w.params).map(toRewind)
+  }
+
+  async getWebhookRetryState(tenantId: string, consumer: string): Promise<WebhookRetryState | null> {
+    const row = this.one('SELECT * FROM webhook_retry_states WHERE tenant_id = ? AND consumer = ?', [tenantId, consumer])
+    return row === undefined ? null : toWebhookRetryState(row)
+  }
+
+  async getParkedEvents(tenantId: string, consumer: string): Promise<ParkedEvent[]> {
+    return this.all('SELECT * FROM webhook_parked_events WHERE tenant_id = ? AND consumer = ? ORDER BY event_seq, id', [tenantId, consumer]).map(toParkedEvent)
+  }
+
+  async getIdempotencyKey(tenantId: string, fingerprint: string): Promise<IdempotencyKey | null> {
+    const row = this.one('SELECT * FROM idempotency_keys WHERE tenant_id = ? AND fingerprint = ?', [tenantId, fingerprint])
+    return row === undefined ? null : toIdempotencyKey(row)
   }
 
   async getEntity(tenantId: string, id: string): Promise<Entity | null> {
@@ -1350,6 +1402,56 @@ class SqliteTx extends SqliteReader implements StoreTx {
       [attempt.tenantId, attempt.consumer, attempt.tenantId, attempt.consumer, DELIVERY_ATTEMPT_LIMIT - 1, attempt.at.getTime() - DELIVERY_ATTEMPT_TTL_MS],
     )
     return toDeliveryAttempt(this.one('SELECT * FROM webhook_delivery_attempts WHERE id = ?', [id])!)
+  }
+
+  async setWebhookRetryState(tenantId: string, consumer: string, state: WebhookRetryState): Promise<void> {
+    this.exec(
+      `INSERT INTO webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, consumer) DO UPDATE SET
+         consecutive_failures = excluded.consecutive_failures,
+         next_attempt_at = excluded.next_attempt_at,
+         last_failure_reason = excluded.last_failure_reason`,
+      [tenantId, consumer, state.consecutiveFailures, state.nextAttemptAt.getTime(), state.lastFailureReason ?? null],
+    )
+  }
+
+  async clearWebhookRetryState(tenantId: string, consumer: string): Promise<void> {
+    this.exec('DELETE FROM webhook_retry_states WHERE tenant_id = ? AND consumer = ?', [tenantId, consumer])
+  }
+
+  async parkEvent(tenantId: string, consumer: string, eventSeq: number, reason: string): Promise<ParkedEvent> {
+    const id = this.ids()
+    this.exec(
+      `INSERT INTO webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count)
+       VALUES (?, ?, ?, ?, ?, ?, 1)`,
+      [id, tenantId, consumer, eventSeq, this.now().getTime(), reason],
+    )
+    return toParkedEvent(this.one('SELECT * FROM webhook_parked_events WHERE id = ?', [id])!)
+  }
+
+  async unparkEvent(tenantId: string, consumer: string, eventSeq: number): Promise<void> {
+    this.exec('DELETE FROM webhook_parked_events WHERE tenant_id = ? AND consumer = ? AND event_seq = ?', [tenantId, consumer, eventSeq])
+  }
+
+  async clearParkedEventsBeforeSeq(tenantId: string, consumer: string, seq: number): Promise<void> {
+    this.exec('DELETE FROM webhook_parked_events WHERE tenant_id = ? AND consumer = ? AND event_seq < ?', [tenantId, consumer, seq])
+  }
+
+  async setIdempotencyKey(key: IdempotencyKey): Promise<void> {
+    this.exec(
+      `INSERT INTO idempotency_keys (id, tenant_id, fingerprint, status_code, response_body, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, fingerprint) DO UPDATE SET
+         id = excluded.id, status_code = excluded.status_code, response_body = excluded.response_body,
+         created_at = excluded.created_at, expires_at = excluded.expires_at`,
+      [key.id, key.tenantId, key.fingerprint, key.statusCode, key.responseBody, key.createdAt.getTime(), key.expiresAt.getTime()],
+    )
+  }
+
+  async pruneIdempotencyKeys(before: Date): Promise<number> {
+    if (!this.open) throw new TransactionClosedError()
+    return statement(this.db, 'DELETE FROM idempotency_keys WHERE expires_at <= ?').run(before.getTime()).changes
   }
 
   async rewindConsumer(input: RewindInput): Promise<Rewind | null> {
@@ -2404,6 +2506,7 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
       const deferredCursors: { network: string; source: string; account: string; value: string }[] = []
       const deferredAttempts: Extract<DumpRecord, { kind: 'delivery_attempt' }>['data'][] = []
       const deferredRewinds: Extract<DumpRecord, { kind: 'rewind' }>['data'][] = []
+      const deferredParked: Extract<DumpRecord, { kind: 'parked_event' }>['data'][] = []
       const deferredBatches: Extract<DumpRecord, { kind: 'export_batch' }>['data'][] = []
       let deferredPruneThrough: number | null = null
 
@@ -2499,12 +2602,13 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
             break
           case 'journal_entry': {
             rec.data.lines.forEach((line, idx) => {
-              db.prepare('INSERT INTO journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              db.prepare('INSERT INTO journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
                 rec.data.id, idx + 1, tenantId, line.account, line.entityId ?? null, line.role, line.side, line.amount.asset, line.amount.decimals, line.amount.raw.toString(), line.expectationId, line.exceptionId,
+                JSON.stringify(line.dimensions ?? null),
               )
             })
-            const row = db.prepare('INSERT INTO journal_entries (id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq').get(
-              rec.data.id, tenantId, rec.data.movementId, rec.data.postingNo, rec.data.kind, rec.data.effectiveAt.getTime(), rec.data.postedAt.getTime(), rec.data.description,
+            const row = db.prepare('INSERT INTO journal_entries (id, tenant_id, movement_id, expectation_id, reverses_entry_id, posting_no, kind, effective_at, posted_at, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq').get(
+              rec.data.id, tenantId, rec.data.movementId, rec.data.expectationId ?? null, rec.data.reversesEntryId ?? null, rec.data.postingNo, rec.data.kind, rec.data.effectiveAt.getTime(), rec.data.postedAt.getTime(), rec.data.description,
             ) as { seq: number }
             journalSeqMap.set(rec.data.seq, row.seq)
             break
@@ -2534,6 +2638,14 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
           case 'rewind':
             deferredRewinds.push(rec.data)
             break
+          case 'webhook_retry_state':
+            db.prepare('INSERT INTO webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason) VALUES (?, ?, ?, ?, ?)').run(
+              tenantId, rec.data.consumer, rec.data.consecutiveFailures, rec.data.nextAttemptAt.getTime(), rec.data.lastFailureReason ?? null,
+            )
+            break
+          case 'parked_event':
+            deferredParked.push(rec.data)
+            break
         }
       }
 
@@ -2558,6 +2670,11 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
       for (const r of oldestFirst(deferredRewinds)) {
         db.prepare('INSERT INTO webhook_rewinds (id, tenant_id, consumer, from_seq, to_seq, actor, at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
           r.id, tenantId, r.consumer, mapEventSeq(r.fromSeq), mapEventSeq(r.toSeq), r.actor, r.at.getTime(),
+        )
+      }
+      for (const p of deferredParked) {
+        db.prepare('INSERT INTO webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+          p.id, tenantId, p.consumer, mapEventSeq(p.eventSeq), p.parkedAt.getTime(), p.parkedReason, p.refusalCount,
         )
       }
       for (const b of deferredBatches) {

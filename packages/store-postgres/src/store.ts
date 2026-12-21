@@ -81,6 +81,9 @@ import type {
   NewOutboxEvent,
   OutboxEvent,
   Rewind,
+  WebhookRetryState,
+  ParkedEvent,
+  IdempotencyKey,
   RewindInput,
   RewindQuery,
   PruneEventsResult,
@@ -220,7 +223,7 @@ export interface TenantScopedStore {
 
 type Run = <R extends QueryResultRow>(sql: string, params?: readonly unknown[]) => Promise<R[]>
 
-const tenantlessMethods = new Set(['findApiKeyByDigest', 'revokeApiKey', 'replaceApiKey', 'recordApiKeyUse', 'migrate', 'schemaVersion', 'checkSchema', 'close', 'transaction', 'forTenant', 'listTenants'])
+const tenantlessMethods = new Set(['pruneIdempotencyKeys', 'findApiKeyByDigest', 'revokeApiKey', 'replaceApiKey', 'recordApiKeyUse', 'migrate', 'schemaVersion', 'checkSchema', 'close', 'transaction', 'forTenant', 'listTenants'])
 
 function tenantOf(method: string, args: readonly unknown[]): string | undefined {
   if (tenantlessMethods.has(method)) return undefined
@@ -244,6 +247,63 @@ function tenantOf(method: string, args: readonly unknown[]): string | undefined 
   }
   return undefined
 }
+
+interface RetryStateRow {
+  tenant_id: string
+  consumer: string
+  consecutive_failures: number
+  next_attempt_at: Date
+  last_failure_reason: string | null
+}
+interface ParkedEventRow {
+  id: string
+  tenant_id: string
+  consumer: string
+  event_seq: string | number
+  parked_at: Date
+  parked_reason: string
+  refusal_count: number
+}
+interface IdempotencyKeyRow {
+  id: string
+  tenant_id: string
+  fingerprint: string
+  status_code: number
+  response_body: string
+  created_at: Date
+  expires_at: Date
+}
+
+const toWebhookRetryState = (r: RetryStateRow): WebhookRetryState =>
+  Object.freeze({
+    tenantId: r.tenant_id,
+    consumer: r.consumer,
+    consecutiveFailures: Number(r.consecutive_failures),
+    nextAttemptAt: r.next_attempt_at,
+    ...(r.last_failure_reason === null ? {} : { lastFailureReason: r.last_failure_reason }),
+  })
+
+const toParkedEvent = (r: ParkedEventRow): ParkedEvent =>
+  Object.freeze({
+    id: r.id,
+    tenantId: r.tenant_id,
+    consumer: r.consumer,
+    eventSeq: Number(r.event_seq),
+    parkedAt: r.parked_at,
+    parkedReason: r.parked_reason,
+    refusalCount: Number(r.refusal_count),
+  })
+
+const toIdempotencyKey = (r: IdempotencyKeyRow): IdempotencyKey =>
+  Object.freeze({
+    id: r.id,
+    tenantId: r.tenant_id,
+    fingerprint: r.fingerprint,
+    statusCode: Number(r.status_code),
+    responseBody: r.response_body,
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+  })
 
 class TenantPin {
   private pinned: string | undefined
@@ -671,8 +731,12 @@ class PgReader implements StoreReader {
        SELECT DISTINCT consumer AS account FROM ${this.s}.webhook_delivery_attempts WHERE tenant_id = $2
        UNION
        SELECT DISTINCT consumer AS account FROM ${this.s}.webhook_rewinds WHERE tenant_id = $3
+       UNION
+       SELECT consumer AS account FROM ${this.s}.webhook_retry_states WHERE tenant_id = $4
+       UNION
+       SELECT DISTINCT consumer AS account FROM ${this.s}.webhook_parked_events WHERE tenant_id = $5
        ORDER BY account`,
-      [tenantId, tenantId, tenantId],
+      [tenantId, tenantId, tenantId, tenantId, tenantId],
     )
     return rows.map((r) => r.account)
   }
@@ -684,6 +748,30 @@ class PgReader implements StoreReader {
       w.params,
     )
     return rows.map(toRewind)
+  }
+
+  async getWebhookRetryState(tenantId: string, consumer: string): Promise<WebhookRetryState | null> {
+    const [row] = await this.run<RetryStateRow>(
+      `SELECT * FROM ${this.s}.webhook_retry_states WHERE tenant_id = $1 AND consumer = $2`,
+      [tenantId, consumer],
+    )
+    return row === undefined ? null : toWebhookRetryState(row)
+  }
+
+  async getParkedEvents(tenantId: string, consumer: string): Promise<ParkedEvent[]> {
+    const rows = await this.run<ParkedEventRow>(
+      `SELECT * FROM ${this.s}.webhook_parked_events WHERE tenant_id = $1 AND consumer = $2 ORDER BY event_seq, id`,
+      [tenantId, consumer],
+    )
+    return rows.map(toParkedEvent)
+  }
+
+  async getIdempotencyKey(tenantId: string, fingerprint: string): Promise<IdempotencyKey | null> {
+    const [row] = await this.run<IdempotencyKeyRow>(
+      `SELECT * FROM ${this.s}.idempotency_keys WHERE tenant_id = $1 AND fingerprint = $2`,
+      [tenantId, fingerprint],
+    )
+    return row === undefined ? null : toIdempotencyKey(row)
   }
 
   async rematchWindow(k: CursorKey) {
@@ -1320,6 +1408,64 @@ class PgTx extends PgReader implements StoreTx {
       [attempt.tenantId, attempt.consumer, attempt.tenantId, attempt.consumer, DELIVERY_ATTEMPT_LIMIT - 1, new Date(attempt.at.getTime() - DELIVERY_ATTEMPT_TTL_MS)],
     )
     return toDeliveryAttempt(row!)
+  }
+
+  async setWebhookRetryState(tenantId: string, consumer: string, state: WebhookRetryState): Promise<void> {
+    await this.run(
+      `INSERT INTO ${this.s}.webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (tenant_id, consumer) DO UPDATE SET
+         consecutive_failures = EXCLUDED.consecutive_failures,
+         next_attempt_at = EXCLUDED.next_attempt_at,
+         last_failure_reason = EXCLUDED.last_failure_reason`,
+      [tenantId, consumer, state.consecutiveFailures, state.nextAttemptAt, state.lastFailureReason ?? null],
+    )
+  }
+
+  async clearWebhookRetryState(tenantId: string, consumer: string): Promise<void> {
+    await this.run(`DELETE FROM ${this.s}.webhook_retry_states WHERE tenant_id = $1 AND consumer = $2`, [tenantId, consumer])
+  }
+
+  async parkEvent(tenantId: string, consumer: string, eventSeq: number, reason: string): Promise<ParkedEvent> {
+    const [row] = await this.run<ParkedEventRow>(
+      `INSERT INTO ${this.s}.webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count)
+       VALUES ($1, $2, $3, $4, $5, $6, 1) RETURNING *`,
+      [this.ids(), tenantId, consumer, eventSeq, this.now(), reason],
+    )
+    return toParkedEvent(row!)
+  }
+
+  async unparkEvent(tenantId: string, consumer: string, eventSeq: number): Promise<void> {
+    await this.run(
+      `DELETE FROM ${this.s}.webhook_parked_events WHERE tenant_id = $1 AND consumer = $2 AND event_seq = $3`,
+      [tenantId, consumer, eventSeq],
+    )
+  }
+
+  async clearParkedEventsBeforeSeq(tenantId: string, consumer: string, seq: number): Promise<void> {
+    await this.run(
+      `DELETE FROM ${this.s}.webhook_parked_events WHERE tenant_id = $1 AND consumer = $2 AND event_seq < $3`,
+      [tenantId, consumer, seq],
+    )
+  }
+
+  async setIdempotencyKey(key: IdempotencyKey): Promise<void> {
+    await this.run(
+      `INSERT INTO ${this.s}.idempotency_keys (id, tenant_id, fingerprint, status_code, response_body, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (tenant_id, fingerprint) DO UPDATE SET
+         id = EXCLUDED.id, status_code = EXCLUDED.status_code, response_body = EXCLUDED.response_body,
+         created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at`,
+      [key.id, key.tenantId, key.fingerprint, key.statusCode, key.responseBody, key.createdAt, key.expiresAt],
+    )
+  }
+
+  /** Expired keys of every tenant; a transaction pinned to a tenant prunes only that tenant's. */
+  async pruneIdempotencyKeys(before: Date): Promise<number> {
+    return this.keyAdmin(async (run) => {
+      const rows = await run<{ id: string }>(`DELETE FROM ${this.s}.idempotency_keys WHERE expires_at <= $1 RETURNING id`, [before])
+      return rows.length
+    })
   }
 
   async rewindConsumer(input: RewindInput): Promise<Rewind | null> {
@@ -2775,6 +2921,7 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
       const deferredCursors: { network: string; source: string; account: string; value: string }[] = []
       const deferredAttempts: Extract<DumpRecord, { kind: 'delivery_attempt' }>['data'][] = []
       const deferredRewinds: Extract<DumpRecord, { kind: 'rewind' }>['data'][] = []
+      const deferredParked: Extract<DumpRecord, { kind: 'parked_event' }>['data'][] = []
       const deferredBatches: Extract<DumpRecord, { kind: 'export_batch' }>['data'][] = []
       let deferredPruneThrough: number | null = null
 
@@ -2872,14 +3019,15 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
             break
           case 'journal_entry': {
             const [row] = await exec<{ seq: number }>(
-              `INSERT INTO ${this.s}.journal_entries (id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING seq::int AS seq`,
-              [rec.data.id, tenantId, rec.data.movementId, rec.data.postingNo, rec.data.kind, rec.data.effectiveAt, rec.data.postedAt, rec.data.description],
+              `INSERT INTO ${this.s}.journal_entries (id, tenant_id, movement_id, expectation_id, reverses_entry_id, posting_no, kind, effective_at, posted_at, description) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING seq::int AS seq`,
+              [rec.data.id, tenantId, rec.data.movementId, rec.data.expectationId ?? null, rec.data.reversesEntryId ?? null, rec.data.postingNo, rec.data.kind, rec.data.effectiveAt, rec.data.postedAt, rec.data.description],
             )
             journalSeqMap.set(rec.data.seq, row!.seq)
             for (let idx = 0; idx < rec.data.lines.length; idx++) {
               const line = rec.data.lines[idx]!
-              await exec(`INSERT INTO ${this.s}.journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`, [
+              await exec(`INSERT INTO ${this.s}.journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)`, [
                 rec.data.id, idx + 1, tenantId, line.account, line.entityId ?? null, line.role, line.side, line.amount.asset, line.amount.decimals, line.amount.raw.toString(), line.expectationId, line.exceptionId,
+                line.dimensions == null ? null : JSON.stringify(line.dimensions),
               ])
             }
             break
@@ -2912,6 +3060,14 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
           case 'rewind':
             deferredRewinds.push(rec.data)
             break
+          case 'webhook_retry_state':
+            await exec(`INSERT INTO ${this.s}.webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason) VALUES ($1, $2, $3, $4, $5)`, [
+              tenantId, rec.data.consumer, rec.data.consecutiveFailures, rec.data.nextAttemptAt, rec.data.lastFailureReason ?? null,
+            ])
+            break
+          case 'parked_event':
+            deferredParked.push(rec.data)
+            break
         }
       }
 
@@ -2936,6 +3092,11 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
       for (const r of oldestFirst(deferredRewinds)) {
         await exec(`INSERT INTO ${this.s}.webhook_rewinds (id, tenant_id, consumer, from_seq, to_seq, actor, at) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [
           r.id, tenantId, r.consumer, mapEventSeq(r.fromSeq), mapEventSeq(r.toSeq), r.actor, r.at,
+        ])
+      }
+      for (const p of deferredParked) {
+        await exec(`INSERT INTO ${this.s}.webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [
+          p.id, tenantId, p.consumer, mapEventSeq(p.eventSeq), p.parkedAt, p.parkedReason, p.refusalCount,
         ])
       }
       for (const b of deferredBatches) {
