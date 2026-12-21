@@ -7,94 +7,92 @@
  * of values) as a backstop behind the shared rules in `nostro`.
  *
  * Append new migrations; never edit one that has shipped.
+ *
+ * How to add a new value to a closed list (e.g. EXCEPTION_CODES, LINE_ROLES, EVENT_TYPES):
+ * 1. Add the value to the exported constant in `@nostro-labs/nostro`.
+ * 2. Leave existing migrations untouched with their literal lists so their checksums never change.
+ * 3. Append a new migration that updates the CHECK constraint using the imported list from `@nostro-labs/nostro`.
+ * 4. Update `SCHEMA_LISTS` and regenerate `schema-manifest.json`.
  */
+import {
+  DISPOSITIONS as CORE_DISPOSITIONS,
+  EVENT_TYPES as CORE_EVENT_TYPES,
+  EXCEPTION_CODES as CORE_EXCEPTION_CODES,
+  EXPECTATION_STATUSES as CORE_EXPECTATION_STATUSES,
+  JOURNAL_ENTRY_KINDS as CORE_JOURNAL_ENTRY_KINDS,
+  LINE_ROLES as CORE_LINE_ROLES,
+  MOVEMENT_KINDS as CORE_MOVEMENT_KINDS,
+  migrationChecksum,
+} from '@nostro-labs/nostro'
 
-const SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+const SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/
 
 /** Quote a schema name after checking it is a plain identifier. */
 export function quoteSchema(schema: string): string {
   if (!SCHEMA_RE.test(schema)) {
-    throw new Error(
-      `Invalid schema name ${JSON.stringify(schema)}: use lowercase letters, digits and _.`,
-    );
+    throw new Error(`Invalid schema name ${JSON.stringify(schema)}: use lowercase letters, digits and _.`)
   }
-  return `"${schema}"`;
+  return `"${schema}"`
 }
 
-const list = (values: readonly string[]) =>
-  values.map((v) => `'${v}'`).join(", ");
+const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(', ')
 
-const KINDS = list(["transfer", "mint", "burn", "clawback", "fee"]);
-const DIRECTIONS = list(["credit", "debit"]);
-const DISPOSITIONS = list([
-  "pending",
-  "allocated",
-  "partial",
-  "exception",
-  "ignored",
-]);
-const MEMO_TYPES = list(["text", "id", "hash", "return"]);
-const EXPECTATION_STATUSES = list([
-  "open",
-  "partially_paid",
-  "settled",
-  "cancelled",
-]);
-const EXCEPTION_STATUSES = list(["open", "resolved", "dismissed"]);
+const KINDS = list(['transfer', 'mint', 'burn', 'clawback', 'fee'])
+const DIRECTIONS = list(['credit', 'debit'])
+const DISPOSITIONS = list(['pending', 'allocated', 'partial', 'exception', 'ignored'])
+const MEMO_TYPES = list(['text', 'id', 'hash', 'return'])
+const EXPECTATION_STATUSES = list(['open', 'partially_paid', 'settled', 'cancelled'])
+const EXCEPTION_STATUSES = list(['open', 'resolved', 'dismissed'])
 const LINE_ROLES = list([
-  "cash",
-  "issued",
-  "receivable",
-  "payable",
-  "unapplied",
-  "customer_credit",
-  "unexplained",
-  "network_fees",
-  "uncategorized_income",
-  "uncategorized_expense",
-  "conversion",
-]);
-const ENTRY_KINDS = list(["initial", "reclass", "correction"]);
-const MANUAL_ENTRY_KINDS = list([
-  "initial",
-  "reclass",
-  "correction",
-  "conversion",
-  "manual",
-]);
-const BALANCE_ROLES = list(["cash", "issued"]);
+  'cash',
+  'issued',
+  'receivable',
+  'payable',
+  'unapplied',
+  'customer_credit',
+  'unexplained',
+  'network_fees',
+  'uncategorized_income',
+  'uncategorized_expense',
+  'conversion',
+])
+const ENTRY_KINDS = list(['initial', 'reclass', 'correction'])
+const MANUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual'])
+const BALANCE_ROLES = list(['cash', 'issued'])
 
 /** Every table whose rows belong to one tenant. `migrations` is deliberately global. */
 export const TENANT_TABLES = [
-  "movements",
-  "expectations",
-  "allocations",
-  "exceptions",
-  "cursors",
-  "journal_entries",
-  "journal_lines",
-  "events",
-  "journal_period_actions",
-  "expectation_reference_index",
-  "exports",
-  "export_batches",
-  "accrual_modes",
-  "event_prune_state",
-  "movement_valuations",
-  "refund_links",
-  "webhook_delivery_attempts",
-  "webhook_rewinds",
-  "account_openings",
-  "entities",
-  "account_entities",
-  "internal_transfer_links",
-  "api_keys",
-  "watched_accounts",
-  "sync_state",
-] as const;
+  'movements',
+  'expectations',
+  'allocations',
+  'exceptions',
+  'cursors',
+  'journal_entries',
+  'journal_lines',
+  'events',
+  'journal_period_actions',
+  'expectation_reference_index',
+  'exports',
+  'export_batches',
+  'accrual_modes',
+  'event_prune_state',
+  'movement_valuations',
+  'refund_links',
+  'webhook_delivery_attempts',
+  'webhook_rewinds',
+  'account_openings',
+  'entities',
+  'account_entities',
+  'internal_transfer_links',
+  'source_records',
+  'movement_source_records',
+  'api_keys',
+  'watched_accounts',
+  'sync_state',
+] as const
 
-export const RLS_TENANT_SETTING = "nostro.tenant";
-export const RLS_BYPASS_SETTING = "nostro.migrate_bypass";
+export const RLS_TENANT_SETTING = 'nostro.tenant'
+export const RLS_BYPASS_SETTING = 'nostro.migrate_bypass'
 
 /** Idempotent RLS policy statements, also used to retarget a custom tenant setting. */
 export function rlsPolicySql(
@@ -103,13 +101,9 @@ export function rlsPolicySql(
   tables: readonly string[] = TENANT_TABLES,
 ): string {
   if (!/^[a-z_][a-z0-9_.]*$/.test(setting)) {
-    throw new Error(
-      `Invalid tenant setting ${JSON.stringify(setting)}: use lowercase letters, digits, _ and .`,
-    );
+    throw new Error(`Invalid tenant setting ${JSON.stringify(setting)}: use lowercase letters, digits, _ and .`)
   }
-  return tables
-    .map(
-      (table) => `
+  return tables.map((table) => `
     ALTER TABLE ${schema}.${table} ENABLE ROW LEVEL SECURITY;
     ALTER TABLE ${schema}.${table} FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS ${table}_tenant ON ${schema}.${table};
@@ -126,81 +120,65 @@ export function rlsPolicySql(
     CREATE POLICY ${table}_owner ON ${schema}.${table} FOR ALL
       USING (pg_has_role(current_user, (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = '${schema}.${table}'::regclass), 'USAGE'))
       WITH CHECK (pg_has_role(current_user, (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = '${schema}.${table}'::regclass), 'USAGE'));
-  `,
-    )
-    .join("\n");
+  `).join('\n')
 }
 const CURRENT_LINE_ROLES = list([
-  "cash",
-  "issued",
-  "receivable",
-  "payable",
-  "unapplied",
-  "customer_credit",
-  "unexplained",
-  "network_fees",
-  "uncategorized_income",
-  "uncategorized_expense",
-  "conversion",
-  "refund_clearing",
-  "deposit_clearing",
-  "redemption_payable",
-  "clawback",
-  "due_to",
-  "due_from",
-  "in_transit",
-  "opening_balance",
-  "other",
-]);
-const CURRENT_ENTRY_KINDS = list([
-  "initial",
-  "reclass",
-  "correction",
-  "conversion",
-  "manual",
-  "opening",
-]);
-const ACCRUAL_ENTRY_KINDS = list([
-  "initial",
-  "reclass",
-  "correction",
-  "conversion",
-  "manual",
-  "opening",
-  "accrual",
-]);
+  'cash',
+  'issued',
+  'receivable',
+  'payable',
+  'unapplied',
+  'customer_credit',
+  'unexplained',
+  'network_fees',
+  'uncategorized_income',
+  'uncategorized_expense',
+  'conversion',
+  'refund_clearing',
+  'deposit_clearing',
+  'redemption_payable',
+  'clawback',
+  'due_to',
+  'due_from',
+  'in_transit',
+  'opening_balance',
+  'other',
+])
+const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+const ACCRUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening', 'accrual'])
 const EVENT_TYPES = list([
-  "movement.decided",
-  "expectation.partially_paid",
-  "expectation.settled",
-  "expectation.cancelled",
-  "expectation.amended",
-  "exception.opened",
-  "exception.resolved",
-  "exception.dismissed",
-  "expectation.created",
-  "movement.recorded",
-  "journal.posted",
-]);
+  'movement.decided',
+  'expectation.partially_paid',
+  'expectation.settled',
+  'expectation.cancelled',
+  'allocation.reversed',
+  'expectation.amended',
+  'exception.opened',
+  'exception.resolved',
+  'exception.dismissed',
+  'expectation.created',
+  'movement.recorded',
+  'journal.posted',
+])
 const EXCEPTION_CODES = list([
-  "UNMATCHED_NO_CANDIDATE",
-  "AMBIGUOUS_MATCH",
-  "WRONG_ASSET",
-  "OVERPAYMENT",
-  "DUPLICATE_PAYMENT",
-  "PARTIAL_UNRESOLVED",
-  "LATE_BEYOND_WINDOW",
-  "EXPECTATION_EXPIRED",
-  "MEMO_MISSING",
-  "MEMO_MALFORMED",
-  "MEMO_TRUNCATED",
-  "UNEXPECTED_CREDIT",
-  "UNEXPECTED_DEBIT",
-  "REFUND_UNLINKED",
-  "BALANCE_ATTESTATION_FAILED",
-  "SOURCE_GAP_DETECTED",
-  "ENRICHMENT_MISSING",
-]);
+  'UNMATCHED_NO_CANDIDATE',
+  'AMBIGUOUS_MATCH',
+  'WRONG_ASSET',
+  'OVERPAYMENT',
+  'DUPLICATE_PAYMENT',
+  'PARTIAL_UNRESOLVED',
+  'LATE_BEYOND_WINDOW',
+  'EXPECTATION_EXPIRED',
+  'MEMO_MISSING',
+  'MEMO_MALFORMED',
+  'MEMO_TRUNCATED',
+  'UNEXPECTED_CREDIT',
+  'UNEXPECTED_DEBIT',
+  'REFUND_UNLINKED',
+  'BALANCE_ATTESTATION_FAILED',
+  'SOURCE_GAP_DETECTED',
+  'ENRICHMENT_MISSING',
+])
 
 /** Each migration is a function of the quoted schema name. */
 export const MIGRATIONS: readonly ((s: string) => string)[] = [
@@ -819,12 +797,34 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
 
   // Row-level security is available in the schema. Applications opt in by
   // setting the tenant GUC; the migration bypass is set only by migrate().
-  (s) =>
-    rlsPolicySql(
-      s,
-      RLS_TENANT_SETTING,
-      TENANT_TABLES.filter((table) => table !== "export_batches"),
-    ),
+  // The tables that existed when RLS was introduced. A literal list, so later tenant tables (which get
+  // their policies in their own migration) never change this migration's SQL or checksum.
+  (s) => rlsPolicySql(s, RLS_TENANT_SETTING, [
+    'movements',
+    'expectations',
+    'allocations',
+    'exceptions',
+    'cursors',
+    'journal_entries',
+    'journal_lines',
+    'events',
+    'journal_period_actions',
+    'expectation_reference_index',
+    'exports',
+    'accrual_modes',
+    'event_prune_state',
+    'movement_valuations',
+    'refund_links',
+    'webhook_delivery_attempts',
+    'webhook_rewinds',
+    'account_openings',
+    'entities',
+    'account_entities',
+    'internal_transfer_links',
+    'api_keys',
+    'watched_accounts',
+    'sync_state',
+  ]),
   // 19: the engine decision behind every automatic allocation and every other
   // decided disposition, for audit and read-only replay.
   (s) => `
@@ -881,7 +881,7 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
       END LOOP;
     END $do$;
     ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}));
-  `, // Numbered export batches. Each mark from `exports` becomes batch 0.
+  `,  // Numbered export batches. Each mark from `exports` becomes batch 0.
   (s) => `
     CREATE TABLE IF NOT EXISTS ${s}.export_batches (
       tenant_id   text NOT NULL,
@@ -900,10 +900,167 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     INSERT INTO ${s}.export_batches (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
       SELECT tenant_id, destination, 0, '', 1, last_seq, NULL, 0, '{}', '', last_exported_at FROM ${s}.exports
       ON CONFLICT DO NOTHING;
-    ${rlsPolicySql(s, RLS_TENANT_SETTING, ["export_batches"])}
+    ${rlsPolicySql(s, RLS_TENANT_SETTING, ['export_batches'])}
+  `,
+  // Store SHA-256 checksums on applied migrations.
+  (s) => `
+    ALTER TABLE ${s}.migrations ADD COLUMN IF NOT EXISTS checksum text;
+  `,
+  // Tenant removal audit log and tenant-scoped delete guards on append-only tables.
+  (s) => `
+    CREATE TABLE IF NOT EXISTS ${s}.tenant_removals (
+      id                text PRIMARY KEY,
+      removed_tenant_id text NOT NULL,
+      removed_at        timestamptz NOT NULL,
+      actor             text NOT NULL,
+      reason            text NOT NULL,
+      row_counts        jsonb NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS tenant_removals_tenant ON ${s}.tenant_removals (removed_tenant_id, removed_at);
+
+    CREATE OR REPLACE FUNCTION ${s}.journal_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF TG_OP = 'DELETE' AND TG_LEVEL = 'ROW'
+         AND NULLIF(current_setting('nostro.tenant_removal', true), '') = OLD.tenant_id THEN
+        RETURN OLD;
+      END IF;
+      RAISE EXCEPTION 'the journal is append-only' USING ERRCODE = 'check_violation';
+    END $$;
+
+    CREATE OR REPLACE FUNCTION ${s}.journal_period_actions_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF TG_OP = 'DELETE' AND TG_LEVEL = 'ROW'
+         AND NULLIF(current_setting('nostro.tenant_removal', true), '') = OLD.tenant_id THEN
+        RETURN OLD;
+      END IF;
+      RAISE EXCEPTION 'journal period actions are append-only' USING ERRCODE = 'check_violation';
+    END $$;
+
+    CREATE OR REPLACE FUNCTION ${s}.events_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF TG_OP = 'DELETE' AND TG_LEVEL = 'ROW' AND (
+           current_setting('nostro.event_prune', true) = 'on'
+           OR NULLIF(current_setting('nostro.tenant_removal', true), '') = OLD.tenant_id
+         ) THEN
+        RETURN OLD;
+      END IF;
+      RAISE EXCEPTION 'the event log is append-only' USING ERRCODE = 'check_violation';
+    END $$;
+  `,
+  // Tenant-scoped keyset pages must not scan other tenants' sequence rows.
+  (s) => `
+    CREATE INDEX IF NOT EXISTS movements_tenant_seq ON ${s}.movements (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS expectations_tenant_seq ON ${s}.expectations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS exceptions_tenant_seq ON ${s}.exceptions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS journal_entries_tenant_seq ON ${s}.journal_entries (tenant_id, seq);
   `,
   (s) => `
-    ALTER TABLE ${s}.journal_entries ADD COLUMN expectation_id text REFERENCES ${s}.expectations (id);
+    UPDATE ${s}.exceptions x SET evidence = jsonb_set(x.evidence::jsonb, '{expiresAt}',
+      coalesce(to_jsonb(to_char(e.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')), 'null'::jsonb))::json
+      FROM ${s}.expectations e WHERE x.code = 'EXPECTATION_EXPIRED'
+      AND e.tenant_id = x.tenant_id AND e.id = x.expectation_id;
+    DROP INDEX ${s}.exceptions_expiry_once;
+    CREATE UNIQUE INDEX exceptions_expiry_once ON ${s}.exceptions (tenant_id, expectation_id)
+      WHERE code = 'EXPECTATION_EXPIRED' AND status = 'open';
+    CREATE INDEX IF NOT EXISTS expectations_expiry ON ${s}.expectations (tenant_id, status, expires_at);
+  `,
+  (s) => `
+    ALTER TABLE ${s}.expectations ADD COLUMN IF NOT EXISTS schedule_id TEXT;
+    ALTER TABLE ${s}.expectations ADD COLUMN IF NOT EXISTS schedule_period TEXT;
+    ALTER TABLE ${s}.schedules ADD COLUMN IF NOT EXISTS due_after_days INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE ${s}.schedules ADD COLUMN IF NOT EXISTS expires_after_days INTEGER;
+    ALTER TABLE ${s}.schedules ADD COLUMN IF NOT EXISTS generated_through timestamptz;
+    UPDATE ${s}.expectations SET schedule_id = metadata->>'scheduleId', schedule_period = metadata->>'schedulePeriod';
+  `,
+  (s) => `
+    ALTER TABLE ${s}.allocations ADD COLUMN IF NOT EXISTS reversed_at timestamptz,
+      ADD COLUMN IF NOT EXISTS reversal_reason text;
+    ALTER TABLE ${s}.allocations DROP CONSTRAINT IF EXISTS allocations_unique;
+    CREATE UNIQUE INDEX IF NOT EXISTS allocations_unique ON ${s}.allocations (movement_id, expectation_id) WHERE reversed_at IS NULL;
+    ALTER TABLE ${s}.events DROP CONSTRAINT IF EXISTS events_type_check;
+    ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}));
+  `,
+  // Query indexes for movements (asset, seq) and expectations (due_at), plus append-only api_writes audit table.
+  (s) => `
+    CREATE INDEX movements_tenant_asset_seq ON ${s}.movements (tenant_id, asset, seq);
+    CREATE INDEX expectations_tenant_due_at ON ${s}.expectations (tenant_id, due_at);
+
+    CREATE TABLE ${s}.api_writes (
+      seq          bigserial PRIMARY KEY,
+      request_id   text NOT NULL,
+      phase        text NOT NULL CHECK (phase IN ('started', 'finished')),
+      tenant_id    text NOT NULL,
+      occurred_at  timestamptz NOT NULL,
+      key_id       text NOT NULL,
+      key_label    text,
+      method       text NOT NULL CHECK (method IN ('POST', 'DELETE')),
+      operation_id text NOT NULL,
+      subject_id   text,
+      body_sha256  text,
+      status_code  integer,
+      problem_code text
+    );
+    CREATE INDEX api_writes_tenant_seq ON ${s}.api_writes (tenant_id, seq);
+    CREATE INDEX api_writes_tenant_request ON ${s}.api_writes (tenant_id, request_id);
+    CREATE INDEX api_writes_tenant_key ON ${s}.api_writes (tenant_id, key_id, seq);
+    CREATE INDEX api_writes_tenant_subject ON ${s}.api_writes (tenant_id, subject_id, seq);
+    CREATE INDEX api_writes_tenant_operation ON ${s}.api_writes (tenant_id, operation_id, seq);
+
+    CREATE OR REPLACE FUNCTION ${s}.api_writes_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF TG_OP = 'DELETE' AND TG_LEVEL = 'ROW'
+         AND NULLIF(current_setting('nostro.tenant_removal', true), '') = OLD.tenant_id THEN
+        RETURN OLD;
+      END IF;
+      RAISE EXCEPTION 'api_writes is append-only' USING ERRCODE = 'check_violation';
+    END $$;
+    CREATE TRIGGER api_writes_no_update BEFORE UPDATE ON ${s}.api_writes
+      FOR EACH ROW EXECUTE FUNCTION ${s}.api_writes_append_only();
+    CREATE TRIGGER api_writes_no_delete BEFORE DELETE ON ${s}.api_writes
+      FOR EACH ROW EXECUTE FUNCTION ${s}.api_writes_append_only();
+  `,
+  // A period close records the blockers it accepted and why (issue #220).
+  (s) => `
+    ALTER TABLE ${s}.journal_period_actions ADD COLUMN IF NOT EXISTS accepted_open text,
+      ADD COLUMN IF NOT EXISTS blocker_counts jsonb;
+  `,
+  (s) => `
+    CREATE TABLE ${s}.source_records (
+      id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tenant_id text NOT NULL, network text NOT NULL,
+      kind text NOT NULL CHECK (kind IN ('effect','operation','transaction')), horizon_id text NOT NULL,
+      digest text NOT NULL, json jsonb NOT NULL, first_seen_at timestamptz NOT NULL,
+      UNIQUE (tenant_id,network,kind,horizon_id,digest)
+    );
+    CREATE TABLE ${s}.movement_source_records (
+      tenant_id text NOT NULL, movement_id text NOT NULL REFERENCES ${s}.movements(id),
+      source_record_id bigint NOT NULL REFERENCES ${s}.source_records(id),
+      PRIMARY KEY (movement_id,source_record_id)
+    );
+    CREATE INDEX movement_source_records_tenant ON ${s}.movement_source_records(tenant_id,movement_id);
+    ${rlsPolicySql(s, RLS_TENANT_SETTING, ['source_records', 'movement_source_records'])}
+  `,
+  (s) => `
+    -- Each network label is pinned to one chain, shared by all tenants (#167).
+    CREATE TABLE ${s}.networks (
+      label      text PRIMARY KEY,
+      passphrase text NOT NULL,
+      pinned_at  timestamptz NOT NULL
+    );
+  `,
+  // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
+  // Existing keys get NULL in each: they never expire and use the server's default rate.
+  (s) => `
+    ALTER TABLE ${s}.api_keys ADD COLUMN IF NOT EXISTS expires_at timestamptz,
+      ADD COLUMN IF NOT EXISTS rate_per_minute integer CONSTRAINT api_keys_rate_positive CHECK (rate_per_minute IS NULL OR rate_per_minute > 0),
+      ADD COLUMN IF NOT EXISTS replaced_by text;
+  `,
+  // Find a payment by its memo, of any type (issue #258).
+  (s) => `
+    CREATE INDEX IF NOT EXISTS movements_memo_value ON ${s}.movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS movements_memo_text ON ${s}.movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  `,
+  (s) => `
+    ALTER TABLE ${s}.journal_entries ADD COLUMN IF NOT EXISTS expectation_id text REFERENCES ${s}.expectations (id);
     DO $do$
     DECLARE c text;
     BEGIN
@@ -943,14 +1100,38 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
      WHERE e.id = legacy.id;
     DROP TABLE legacy_accrual_entries;
     ALTER TABLE ${s}.journal_entries ENABLE TRIGGER journal_entries_append_only;
-    CREATE UNIQUE INDEX journal_entries_expectation_posting_unique
+    CREATE UNIQUE INDEX IF NOT EXISTS journal_entries_expectation_posting_unique
       ON ${s}.journal_entries (tenant_id, expectation_id, posting_no) WHERE expectation_id IS NOT NULL;
-    CREATE INDEX journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq) WHERE expectation_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq) WHERE expectation_id IS NOT NULL;
   `,
   // Reversal links and frozen dimension snapshots (issues #216, #217).
   (s) => `
-    ALTER TABLE ${s}.journal_entries ADD COLUMN reverses_entry_id text REFERENCES ${s}.journal_entries (id);
-    CREATE UNIQUE INDEX journal_entries_reversal ON ${s}.journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
-    ALTER TABLE ${s}.journal_lines ADD COLUMN dimensions jsonb;
+    ALTER TABLE ${s}.journal_entries ADD COLUMN IF NOT EXISTS reverses_entry_id text REFERENCES ${s}.journal_entries (id);
+    CREATE UNIQUE INDEX IF NOT EXISTS journal_entries_reversal ON ${s}.journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
+    ALTER TABLE ${s}.journal_lines ADD COLUMN IF NOT EXISTS dimensions jsonb;
   `,
-];
+]
+
+export const SCHEMA_LISTS = {
+  movementKinds: CORE_MOVEMENT_KINDS,
+  dispositions: CORE_DISPOSITIONS,
+  expectationStatuses: CORE_EXPECTATION_STATUSES,
+  exceptionCodes: CORE_EXCEPTION_CODES,
+  lineRoles: CORE_LINE_ROLES,
+  journalEntryKinds: CORE_JOURNAL_ENTRY_KINDS,
+  eventTypes: CORE_EVENT_TYPES,
+} as const
+
+const CANONICAL_SCHEMA = '"__nostro_schema__"'
+
+export const MIGRATION_CHECKSUMS: readonly string[] = MIGRATIONS.map((m) =>
+  migrationChecksum(m(CANONICAL_SCHEMA)),
+)
+
+/** Known checksums from published 0.1.0 releases for historical migrations. */
+export const KNOWN_010_CHECKSUMS: Readonly<Record<number, readonly string[]>> = {}
+
+export function isAcceptedMigrationChecksum(version: number, checksum: string): boolean {
+  if (MIGRATION_CHECKSUMS[version - 1] === checksum) return true
+  return KNOWN_010_CHECKSUMS[version]?.includes(checksum) ?? false
+}

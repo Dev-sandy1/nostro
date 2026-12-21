@@ -27,6 +27,14 @@ function beancountAccount(code: string): string {
   return account
 }
 
+/** A dimension name as a Beancount metadata key: a lowercase letter, then letters, digits, dashes or underscores. */
+function beancountKey(dimension: string): string {
+  if (!/^[a-z][A-Za-z0-9_-]*$/.test(dimension)) {
+    throw new Error(`Dimension ${JSON.stringify(dimension)} cannot be used as a Beancount metadata key.`)
+  }
+  return dimension
+}
+
 function commodityFor(asset: string, commodityMap: Readonly<Record<string, string>>): string {
   const commodity = commodityMap[asset]
   if (!Object.hasOwn(commodityMap, asset) || typeof commodity !== 'string' || !/^[A-Z][A-Z0-9]*$/.test(commodity)) {

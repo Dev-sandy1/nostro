@@ -78,3 +78,83 @@ describe('nostro keys', () => {
     expect((await nostro(cwd, ['serve'], { env: {} })).stderr).toContain('serve needs API keys: create one with "nostro keys create"')
   })
 })
+
+describe('nostro keys: expiry, rate and rotation', () => {
+  it('creates a key with an expiry and a rate, and lists its state', async () => {
+    const cwd = await migrated()
+    const res = await nostro(cwd, ['keys', 'create', '--tenant', 'acme', '--label', 'contractor', '--scopes', 'read', '--expires', '30d', '--rate', '60', '--json'])
+    expect(res.code).toBe(0)
+    const made = JSON.parse(res.stdout) as { id: string; expiresAt: string; ratePerMinute: number }
+    expect(made.ratePerMinute).toBe(60)
+    const days = (new Date(made.expiresAt).getTime() - Date.now()) / 86_400_000
+    expect(days).toBeGreaterThan(29.9)
+    expect(days).toBeLessThanOrEqual(30)
+    const listed = JSON.parse((await nostro(cwd, ['keys', 'list', '--json'])).stdout) as { id: string; state: string; ratePerMinute: number; expiresAt: string }[]
+    expect(listed).toEqual([expect.objectContaining({ id: made.id, state: 'active', ratePerMinute: 60, expiresAt: made.expiresAt })])
+    expect((await nostro(cwd, ['keys', 'list'])).stdout).toMatch(/STATE.*EXPIRES.*RATE/)
+  })
+
+  it('takes a date for --expires, and refuses a past or malformed one and a bad rate', async () => {
+    const cwd = await migrated()
+    const base = ['keys', 'create', '--tenant', 'acme', '--label', 'x', '--scopes', 'read']
+    const dated = await nostro(cwd, [...base, '--expires', '2099-01-31', '--json'])
+    expect(JSON.parse(dated.stdout).expiresAt).toBe('2099-01-31T00:00:00.000Z')
+    expect((await nostro(cwd, [...base, '--expires', '2001-01-01'])).stderr).toContain('--expires must be in the future')
+    expect((await nostro(cwd, [...base, '--expires', 'soon'])).stderr).toContain('--expires must be a date')
+    expect((await nostro(cwd, [...base, '--rate', '0'])).stderr).toContain('--rate must be a whole number')
+  })
+
+  it('rotates a key: same tenant, label, scopes and rate, and the old one expires after the overlap', async () => {
+    const cwd = await migrated()
+    const made = JSON.parse(
+      (await nostro(cwd, ['keys', 'create', '--tenant', 'acme', '--label', 'billing', '--scopes', 'read,events', '--rate', '30', '--json'])).stdout,
+    ) as { id: string; key: string }
+    const before = Date.now()
+    const rotated = await nostro(cwd, ['keys', 'rotate', made.id, '--overlap', '2', '--json'])
+    expect(rotated.code).toBe(0)
+    const body = JSON.parse(rotated.stdout) as { id: string; key: string; label: string; scopes: string[]; ratePerMinute: number; replaced: { id: string; expiresAt: string } }
+    expect(body).toMatchObject({ label: 'billing', scopes: ['read', 'events'], ratePerMinute: 30, replaced: { id: made.id } })
+    expect(body.key).toMatch(KEY_RE)
+    expect(body.key).not.toBe(made.key)
+    const overlap = new Date(body.replaced.expiresAt).getTime() - before
+    expect(overlap).toBeGreaterThanOrEqual(2 * 3_600_000 - 1000)
+    expect(overlap).toBeLessThanOrEqual(2 * 3_600_000 + 60_000)
+    const listed = JSON.parse((await nostro(cwd, ['keys', 'list', '--json'])).stdout) as { id: string; replacedBy: string | null }[]
+    expect(listed.find((k) => k.id === made.id)?.replacedBy).toBe(body.id)
+
+    const text = await nostro(cwd, ['keys', 'rotate', body.id])
+    expect(text.stdout).toMatch(/keeps working until/)
+    expect(text.stdout).toMatch(KEY_RE)
+  })
+
+  it('refuses to rotate a revoked, an expired or an unknown key', async () => {
+    const cwd = await migrated()
+    const made = await create(cwd, 'old', 'read')
+    await nostro(cwd, ['keys', 'revoke', made.id])
+    const revoked = await nostro(cwd, ['keys', 'rotate', made.id])
+    expect(revoked.code).toBe(1)
+    expect(revoked.stderr).toContain('is revoked')
+    const other = await create(cwd, 'other', 'read')
+    expect((await nostro(cwd, ['keys', 'rotate', other.id, '--overlap', '0'])).code).toBe(0)
+    const expired = await nostro(cwd, ['keys', 'rotate', other.id])
+    expect(expired.stderr).toContain('has expired')
+    expect(JSON.parse((await nostro(cwd, ['keys', 'list', '--json'])).stdout).find((k: { id: string }) => k.id === other.id).state).toBe('expired')
+    expect((await nostro(cwd, ['keys', 'rotate', 'nope'])).stderr).toContain('No key with id nope.')
+  })
+
+  it('serve limits a key with --api-rate and answers 429 with Retry-After', async () => {
+    const cwd = await migrated()
+    const made = await create(cwd, 'busy', 'read')
+    const server = await start(cwd, ['--api-rate', '2'], { env: {} })
+    try {
+      expect((await server.get('/v1/expectations', made.key)).status).toBe(200)
+      expect((await server.get('/v1/expectations', made.key)).status).toBe(200)
+      const refused = await server.get('/v1/expectations', made.key)
+      expect(refused.status).toBe(429)
+      expect(Number(refused.headers.get('retry-after'))).toBeGreaterThanOrEqual(1)
+      expect(Number(refused.headers.get('retry-after'))).toBeLessThanOrEqual(30)
+    } finally {
+      await server.stop()
+    }
+  })
+})

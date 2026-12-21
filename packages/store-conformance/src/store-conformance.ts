@@ -1,4 +1,4 @@
-import { describeRefundConformance } from "./refund-conformance.js";
+import { describeRefundConformance } from './refund-conformance.js'
 /**
  * The `Store` contract, as executable tests.
  *
@@ -7,19 +7,22 @@ import { describeRefundConformance } from "./refund-conformance.js";
  * be enforced by the SQL stores with constraints and locks, and this suite is
  * what notices when one of them doesn't.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type {
   Disposition,
+  HubbleTransferRow,
   NewAccountOpening,
   NewDeliveryAttempt,
   NewException,
   NewInternalTransferLink,
   NewMovement,
+  MovementSource,
   NewSchedule,
   Store,
   StoreTx,
-} from "@nostro-labs/nostro";
-import { describeJournalConformance } from "./journal-conformance.js";
+} from '@nostro-labs/nostro'
+import { describeJournalConformance } from './journal-conformance.js'
+import { describeDumpLoadConformance } from './dump-conformance.js'
 import {
   ConsumerPositionConflict,
   ConstraintError,
@@ -33,321 +36,362 @@ import {
   doctor,
   eventCursorKey,
   failureReason,
+  importHistory,
+  reingest,
   getConsumerStatus,
   normalizeReference,
   postJournal,
-  reconcile,
+  applyMovement, poolAsset, rematch,
+  reconcile, reverseAllocation,
   rewindConsumer,
   sweepExpectations,
-} from "@nostro-labs/nostro";
-import type { ConformanceOptions } from "./contract.js";
-import { assertContractVersion } from "./contract.js";
+  generateExpectations,
+} from '@nostro-labs/nostro'
+import type { ConformanceOptions } from './contract.js'
+import { assertContractVersion } from './contract.js'
 
-const T = "tenant-a";
-const T2 = "tenant-b";
-const ACCOUNT = `G${"A".repeat(55)}`;
-const OTHER_ACCOUNT = `G${"C".repeat(55)}`;
-const PAYER = `G${"B".repeat(55)}`;
-const CIRCLE = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-const LOOKALIKE = "GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW";
-const USDC = asset("USDC", CIRCLE);
-const FAKE_USDC = asset("USDC", LOOKALIKE);
-const usdc = (v: string) => Money.parse(v, USDC);
+const T = 'tenant-a'
+const T2 = 'tenant-b'
+const ACCOUNT = `G${'A'.repeat(55)}`
+const OTHER_ACCOUNT = `G${'C'.repeat(55)}`
+const PAYER = `G${'B'.repeat(55)}`
+const CIRCLE = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN'
+const LOOKALIKE = 'GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW'
+const USDC = asset('USDC', CIRCLE)
+const FAKE_USDC = asset('USDC', LOOKALIKE)
+const usdc = (v: string) => Money.parse(v, USDC)
 const CURSOR = {
   tenantId: T,
-  network: "testnet",
-  source: "horizon",
+  network: 'testnet',
+  source: 'horizon',
   account: ACCOUNT,
-};
+}
 
-let counter = 0;
+let counter = 0
 function movement(over: Partial<NewMovement> = {}): NewMovement {
-  counter += 1;
+  counter += 1
   return {
     tenantId: T,
-    network: "testnet",
-    source: "horizon",
+    network: 'testnet',
+    source: 'horizon',
     externalId: `effect-${counter}`,
     account: ACCOUNT,
-    direction: "credit",
-    kind: "transfer",
-    amount: usdc("10"),
+    direction: 'credit',
+    kind: 'transfer',
+    amount: usdc('10'),
     counterparty: PAYER,
-    memo: { type: "text", value: `INV-${counter}` },
+    memo: { type: 'text', value: `INV-${counter}` },
     ledger: 1_000 + counter,
-    txHash: counter.toString(16).padStart(64, "0"),
+    txHash: counter.toString(16).padStart(64, '0'),
     operationId: `op-${counter}`,
-    occurredAt: new Date("2026-10-01T12:00:00Z"),
+    occurredAt: new Date('2026-10-01T12:00:00Z'),
     ...over,
-  };
+  }
 }
 
 const constraint = (name: string) => ({
-  name: "ConstraintError",
+  name: 'ConstraintError',
   constraint: name,
-});
+})
 
 export function describeStoreConformance(
   name: string,
   makeStore: () => Store | Promise<Store>,
   options: ConformanceOptions,
 ): void {
-  assertContractVersion(options.contractVersion);
-  describeRefundConformance(name, makeStore, options);
-  describeJournalConformance(name, makeStore, options);
+  assertContractVersion(options.contractVersion)
+  describeRefundConformance(name, makeStore, options)
+  describeJournalConformance(name, makeStore, options)
+  describeDumpLoadConformance(name, makeStore, options)
   describe(`Store conformance: ${name}`, () => {
-    let store: Store;
+    let store: Store
 
     beforeEach(async () => {
-      store = await makeStore();
-    });
+      store = await makeStore()
+    })
     afterEach(async () => {
-      await store.close();
-    });
+      await store.close()
+    })
 
     /** Record one movement and return it. */
     async function record(over: Partial<NewMovement> = {}) {
-      const { inserted } = await store.transaction((tx) =>
-        tx.insertMovements([movement(over)]),
-      );
-      return inserted[0]!;
+      const { inserted } = await store.transaction((tx) => tx.insertMovements([movement(over)]))
+      return inserted[0]!
     }
 
-    async function expect10(
-      reference = `INV-${++counter}`,
-      over: { amount?: Money; direction?: "credit" | "debit" } = {},
-    ) {
+    async function expect10(reference = `INV-${++counter}`, over: { amount?: Money; direction?: 'credit' | 'debit' } = {}) {
       return store.transaction((tx) =>
         tx.insertExpectation({
           tenantId: T,
           reference,
           account: ACCOUNT,
-          amount: usdc("10"),
+          amount: usdc('10'),
           ...over,
         }),
-      );
+      )
     }
 
-    describe("movements", () => {
-      it("records movements in ingest order with store-assigned identity", async () => {
-        const a = await record();
-        const b = await record();
-        expect(a.id).not.toBe("");
-        expect(a.id).not.toBe(b.id);
-        expect(b.seq).toBeGreaterThan(a.seq);
-        expect(a).toMatchObject({
-          disposition: "pending",
-          revision: 1,
-          enrichment: "complete",
-        });
-        expect(Object.isFrozen(a)).toBe(true);
-        const listed = await store.listMovements({ tenantId: T });
-        expect(listed.map((m) => m.id)).toEqual([a.id, b.id]);
-      });
+    describe('reingest apply', () => {
+      it('does not add a second exception or movement when applied twice', async () => {
+        const incoming = movement({ externalId: 'reingest-different' })
+        const missing = movement({ externalId: 'reingest-missing', ledger: incoming.ledger })
+        const extra = movement({ externalId: 'reingest-extra', ledger: incoming.ledger })
+        await store.transaction((tx) => tx.insertMovements([{ ...incoming, amount: usdc('11') }, extra]))
+        const source: MovementSource = {
+          name: incoming.source,
+          network: incoming.network,
+          async historyWindow() { return { elderLedger: incoming.ledger, latestLedger: incoming.ledger } },
+          async pull() { return { movements: [incoming, missing], cursor: 'page-1', caughtUp: true } },
+        }
+        const options = { store, source, tenantId: T, account: ACCOUNT, from: incoming.ledger, to: incoming.ledger, apply: true }
+        await reingest(options)
+        expect((await store.listMovements({ tenantId: T })).find((m) => m.externalId === missing.externalId)?.disposition).toBe('pending')
+        const afterFirst = (await store.listMovements({ tenantId: T })).length
+        const exceptionsBeforeRepeat = await store.listExceptions({ tenantId: T, code: 'SOURCE_GAP_DETECTED' })
+        const eventsBeforeRepeat = await store.listEvents({ tenantId: T })
+        await reingest(options)
+        expect((await store.listMovements({ tenantId: T })).length).toBe(afterFirst)
+        expect(await store.listExceptions({ tenantId: T, code: 'SOURCE_GAP_DETECTED' })).toEqual(exceptionsBeforeRepeat)
+        expect(await store.listEvents({ tenantId: T })).toEqual(eventsBeforeRepeat)
+      })
+    })
 
-      it("preserves amounts and muxed ids beyond the float-safe range exactly", async () => {
-        const huge = Money.fromRaw(2n ** 62n + 1n, USDC);
-        const muxedId = 2n ** 64n - 1n;
+    describe('network pins', () => {
+      it('pins a label once, shared by every tenant', async () => {
+        expect(await store.getNetwork('conformance-net')).toBeNull()
+        await store.transaction((tx) => tx.pinNetwork({ label: 'conformance-net', passphrase: 'First ; 2026' }))
+        await store.transaction((tx) => tx.pinNetwork({ label: 'conformance-net', passphrase: 'Second ; 2026' }))
+        const pin = await store.getNetwork('conformance-net')
+        expect(pin).toMatchObject({ label: 'conformance-net', passphrase: 'First ; 2026' })
+        expect(pin!.pinnedAt).toBeInstanceOf(Date)
+        await expect(store.transaction(async (tx) => {
+          await tx.pinNetwork({ label: 'rolled-back', passphrase: 'x' })
+          throw new Error('rollback')
+        })).rejects.toThrow('rollback')
+        expect(await store.getNetwork('rolled-back')).toBeNull()
+      })
+    })
+
+    describe('movement source records', () => {
+      it('stores, shares, versions and tenant-scopes evidence links', async () => {
+        const a = await record()
+        const b = await record()
+        const recordInput = { tenantId: T, network: 'testnet', kind: 'effect' as const, id: 'shared-effect', digest: 'a'.repeat(64),
+          json: { id: 'shared-effect', type: 'account_credited' }, firstSeenAt: new Date('2026-10-01T00:00:00Z') }
+        await store.transaction(async tx => tx.insertMovementSourceRecords([
+          { ...recordInput, movementId: a.id }, { ...recordInput, movementId: b.id },
+          { ...recordInput, digest: 'b'.repeat(64), json: { id: 'shared-effect', type: 'account_debited' }, movementId: b.id },
+        ]))
+        expect((await store.listMovementSourceRecords(T, a.id)).map(r => r.digest)).toEqual(['a'.repeat(64)])
+        expect((await store.listMovementSourceRecords(T, b.id)).map(r => r.digest)).toEqual(['a'.repeat(64), 'b'.repeat(64)])
+        expect(await store.listMovementSourceRecords(T2, a.id)).toEqual([])
+        const other = await record({ tenantId: T2 })
+        await store.transaction(tx => tx.insertMovementSourceRecords([{ ...recordInput, tenantId: T2, movementId: other.id }]))
+        expect((await store.listMovementSourceRecords(T2, other.id))).toHaveLength(1)
+        await expect(store.transaction(async tx => {
+          await tx.insertMovementSourceRecords([{ ...recordInput, digest: 'c'.repeat(64), movementId: a.id }])
+          throw new Error('rollback')
+        })).rejects.toThrow('rollback')
+        expect((await store.listMovementSourceRecords(T, a.id))).toHaveLength(1)
+      })
+    })
+
+    describe('movements', () => {
+      it('imports Hubble history idempotently', async () => {
+        const transfer: HubbleTransferRow = {
+          transaction_hash: 'a'.repeat(64), operation_id: 17, event_topic: 'transfer', from: PAYER, to: ACCOUNT,
+          to_muxed: null, to_muxed_id: null, asset_type: 'native', asset_code: null, asset_issuer: null,
+          amount_raw: '10000000', ledger_sequence: 10, closed_at: '2025-01-01T00:00:00Z',
+          memo_type: 'MemoTypeMemoNone', memo: null,
+        }
+        const fee = { ...transfer, transaction_hash: 'b'.repeat(64), operation_id: null, event_topic: 'fee', from: ACCOUNT, to: null, amount_raw: '100' }
+        const source = async function* () { yield transfer; yield fee }
+        const first = await importHistory({ store, tenantId: T, network: 'testnet', account: ACCOUNT, rows: source() })
+        const snapshot = await store.listMovements({ tenantId: T, account: ACCOUNT })
+        const second = await importHistory({ store, tenantId: T, network: 'testnet', account: ACCOUNT, rows: source() })
+        expect(first).toMatchObject({ imported: 2, duplicates: 0 })
+        expect(second).toMatchObject({ imported: 0, duplicates: 2 })
+        expect(await store.listMovements({ tenantId: T, account: ACCOUNT })).toEqual(snapshot)
+      })
+
+      it('records movements in ingest order with store-assigned identity', async () => {
+        const a = await record()
+        const b = await record()
+        expect(a.id).not.toBe('')
+        expect(a.id).not.toBe(b.id)
+        expect(b.seq).toBeGreaterThan(a.seq)
+        expect(a).toMatchObject({
+          disposition: 'pending',
+          revision: 1,
+          enrichment: 'complete',
+        })
+        expect(Object.isFrozen(a)).toBe(true)
+        const listed = await store.listMovements({ tenantId: T })
+        expect(listed.map((m) => m.id)).toEqual([a.id, b.id])
+      })
+
+      it('preserves amounts and muxed ids beyond the float-safe range exactly', async () => {
+        const huge = Money.fromRaw(2n ** 62n + 1n, USDC)
+        const muxedId = 2n ** 64n - 1n
         const m = await record({
           amount: huge,
           muxedId,
-          memo: { type: "id", value: muxedId },
-        });
-        const read = await store.getMovement(T, m.id);
-        expect(read!.amount.raw).toBe(2n ** 62n + 1n);
-        expect(read!.muxedId).toBe(muxedId);
-        expect(read!.memo).toEqual({ type: "id", value: muxedId });
-      });
+          memo: { type: 'id', value: muxedId },
+        })
+        const read = await store.getMovement(T, m.id)
+        expect(read!.amount.raw).toBe(2n ** 62n + 1n)
+        expect(read!.muxedId).toBe(muxedId)
+        expect(read!.memo).toEqual({ type: 'id', value: muxedId })
+      })
 
-      it("deduplicates a re-delivery within a batch and across transactions", async () => {
-        const m = movement();
-        const first = await store.transaction((tx) =>
-          tx.insertMovements([m, m]),
-        );
-        expect(first.inserted).toHaveLength(1);
-        expect(first.duplicates).toHaveLength(1);
-        const again = await store.transaction((tx) => tx.insertMovements([m]));
-        expect(again.inserted).toHaveLength(0);
-        expect(again.duplicates.map((d) => d.id)).toEqual([
-          first.inserted[0]!.id,
-        ]);
-        expect(await store.listMovements({ tenantId: T })).toHaveLength(1);
-      });
+      it('stores and reads liquidity pool share assets at seven decimals', async () => {
+        const shares = poolAsset('a'.repeat(64))
+        const saved = await record({ amount: Money.parse('4.2500001', shares) })
+        const read = await store.getMovement(T, saved.id)
+        expect(read?.amount.asset).toBe(shares)
+        expect(read?.amount.decimals).toBe(7)
+        expect(read?.amount.toString()).toBe('4.2500001')
+      })
 
-      it("reports a conflicting re-delivery and never overwrites the recorded facts", async () => {
-        const m = movement();
-        const { inserted } = await store.transaction((tx) =>
-          tx.insertMovements([m]),
-        );
-        const corrected = { ...m, amount: usdc("11") };
-        const result = await store.transaction((tx) =>
-          tx.insertMovements([corrected]),
-        );
-        expect(result.inserted).toHaveLength(0);
-        expect(result.conflicts).toHaveLength(1);
-        expect(result.conflicts[0]!.existing.id).toBe(inserted[0]!.id);
-        const stored = await store.getMovement(T, inserted[0]!.id);
-        expect(stored!.amount.toString()).toBe("10.0000000");
-      });
+      it('deduplicates a re-delivery within a batch and across transactions', async () => {
+        const m = movement()
+        const first = await store.transaction((tx) => tx.insertMovements([m, m]))
+        expect(first.inserted).toHaveLength(1)
+        expect(first.duplicates).toHaveLength(1)
+        const again = await store.transaction((tx) => tx.insertMovements([m]))
+        expect(again.inserted).toHaveLength(0)
+        expect(again.duplicates.map((d) => d.id)).toEqual([first.inserted[0]!.id])
+        expect(await store.listMovements({ tenantId: T })).toHaveLength(1)
+      })
 
-      it("scopes the dedupe key by tenant", async () => {
-        const m = movement();
-        await store.transaction((tx) => tx.insertMovements([m]));
-        const other = await store.transaction((tx) =>
-          tx.insertMovements([{ ...m, tenantId: T2 }]),
-        );
-        expect(other.inserted).toHaveLength(1);
-        expect(await store.listMovements({ tenantId: T })).toHaveLength(1);
-        expect(await store.listMovements({ tenantId: T2 })).toHaveLength(1);
-      });
+      it('reports a conflicting re-delivery and never overwrites the recorded facts', async () => {
+        const m = movement()
+        const { inserted } = await store.transaction((tx) => tx.insertMovements([m]))
+        const corrected = { ...m, amount: usdc('11') }
+        const result = await store.transaction((tx) => tx.insertMovements([corrected]))
+        expect(result.inserted).toHaveLength(0)
+        expect(result.conflicts).toHaveLength(1)
+        expect(result.conflicts[0]!.existing.id).toBe(inserted[0]!.id)
+        const stored = await store.getMovement(T, inserted[0]!.id)
+        expect(stored!.amount.toString()).toBe('10.0000000')
+      })
 
-      it("rejects structurally impossible movements and records none of the batch", async () => {
+      it('scopes the dedupe key by tenant', async () => {
+        const m = movement()
+        await store.transaction((tx) => tx.insertMovements([m]))
+        const other = await store.transaction((tx) => tx.insertMovements([{ ...m, tenantId: T2 }]))
+        expect(other.inserted).toHaveLength(1)
+        expect(await store.listMovements({ tenantId: T })).toHaveLength(1)
+        expect(await store.listMovements({ tenantId: T2 })).toHaveLength(1)
+      })
+
+      it('rejects structurally impossible movements and records none of the batch', async () => {
         const bad: Partial<NewMovement>[] = [
-          { amount: usdc("0") },
-          { amount: usdc("-1") },
-          { txHash: "not-a-hash" },
+          { amount: usdc('0') },
+          { amount: usdc('-1') },
+          { txHash: 'not-a-hash' },
           { muxedId: 2n ** 64n },
           { ledger: 0 },
-          { account: "GSHORT" },
-          { memo: { type: "hash", value: "XYZ" } },
-        ];
+          { account: 'GSHORT' },
+          { memo: { type: 'hash', value: 'XYZ' } },
+        ]
         for (const over of bad) {
           await expect(
-            store.transaction((tx) =>
-              tx.insertMovements([movement(), movement(over)]),
-            ),
-          ).rejects.toBeInstanceOf(ValidationError);
+            store.transaction((tx) => tx.insertMovements([movement(), movement(over)])),
+          ).rejects.toBeInstanceOf(ValidationError)
         }
-        expect(await store.listMovements({ tenantId: T })).toHaveLength(0);
-      });
+        expect(await store.listMovements({ tenantId: T })).toHaveLength(0)
+      })
 
-      it("accepts unusual but possible data rather than dropping it", async () => {
+      it('accepts unusual but possible data rather than dropping it', async () => {
         // Sources replace invalid UTF-8 with U+FFFD (3 bytes each), so a decoded
         // text memo can exceed the 28-byte on-ledger limit. That is the
         // matcher's problem to flag, never a reason to lose the movement.
         const m = await record({
-          memo: { type: "text", value: "�".repeat(12) },
-          counterparty: `M${"A".repeat(68)}`,
-          enrichment: "missing",
-        });
-        expect(m.memo).toEqual({ type: "text", value: "�".repeat(12) });
+          memo: { type: 'text', value: '�'.repeat(12) },
+          counterparty: `M${'A'.repeat(68)}`,
+          enrichment: 'missing',
+        })
+        expect(m.memo).toEqual({ type: 'text', value: '�'.repeat(12) })
         await record({
-          counterparty: `C${"A".repeat(55)}`,
-          kind: "fee",
-          direction: "debit",
-        });
+          counterparty: `C${'A'.repeat(55)}`,
+          kind: 'fee',
+          direction: 'debit',
+        })
         await record({
           counterparty: null,
           memo: null,
           operationId: null,
           txHash: null,
-        });
+        })
         // A text memo is 28 arbitrary bytes, so it can contain NUL.
         const nul = await record({
-          memo: { type: "text", value: "INV\u00001" },
-        });
+          memo: { type: 'text', value: 'INV\u00001' },
+        })
         expect((await store.getMovement(T, nul.id))!.memo).toEqual({
-          type: "text",
-          value: "INV\u00001",
-        });
-        expect(await store.listMovements({ tenantId: T })).toHaveLength(4);
-      });
+          type: 'text',
+          value: 'INV\u00001',
+        })
+        expect(await store.listMovements({ tenantId: T })).toHaveLength(4)
+      })
 
-      it("serves the pending queue by disposition, account and seq", async () => {
-        const a = await record();
-        const b = await record({ account: OTHER_ACCOUNT });
-        const c = await record();
-        await store.transaction((tx) =>
-          tx.setDisposition(T, a.id, "ignored", "test sweep"),
-        );
+      it('serves the pending queue by disposition, account and seq', async () => {
+        const a = await record()
+        const b = await record({ account: OTHER_ACCOUNT })
+        const c = await record()
+        await store.transaction((tx) => tx.setDisposition(T, a.id, 'ignored', 'test sweep'))
         const pending = await store.listMovements({
           tenantId: T,
-          disposition: "pending",
-        });
-        expect(pending.map((m) => m.id)).toEqual([b.id, c.id]);
+          disposition: 'pending',
+        })
+        expect(pending.map((m) => m.id)).toEqual([b.id, c.id])
         const forAccount = await store.listMovements({
           tenantId: T,
           account: OTHER_ACCOUNT,
-        });
-        expect(forAccount.map((m) => m.id)).toEqual([b.id]);
+        })
+        expect(forAccount.map((m) => m.id)).toEqual([b.id])
         const page = await store.listMovements({
           tenantId: T,
           afterSeq: a.seq,
           limit: 1,
-        });
-        expect(page.map((m) => m.id)).toEqual([b.id]);
-      });
+        })
+        expect(page.map((m) => m.id)).toEqual([b.id])
+      })
 
-      it("filters movements by txHash, ledger range, occurredAt range, counterparty and kind with paging", async () => {
-        const m1 = await record({
-          txHash: "a".repeat(64),
-          ledger: 100,
-          occurredAt: new Date("2026-10-01T10:00:00Z"),
-          counterparty: PAYER,
-          kind: "transfer",
-        });
-        const m2 = await record({
-          txHash: "b".repeat(64),
-          ledger: 200,
-          occurredAt: new Date("2026-10-01T11:00:00Z"),
-          counterparty: PAYER,
-          kind: "transfer",
-        });
-        const m3 = await record({
-          txHash: "c".repeat(64),
-          ledger: 300,
-          occurredAt: new Date("2026-10-01T12:00:00Z"),
-          counterparty: OTHER_ACCOUNT,
-          kind: "fee",
-        });
-        const m4 = await record({
-          txHash: "d".repeat(64),
-          ledger: 400,
-          occurredAt: new Date("2026-10-01T13:00:00Z"),
-          counterparty: PAYER,
-          kind: "transfer",
-        });
+      it('filters movements by txHash, ledger range, occurredAt range, counterparty and kind with paging', async () => {
+        const m1 = await record({ txHash: 'a'.repeat(64), ledger: 100, occurredAt: new Date('2026-10-01T10:00:00Z'), counterparty: PAYER, kind: 'transfer' })
+        const m2 = await record({ txHash: 'b'.repeat(64), ledger: 200, occurredAt: new Date('2026-10-01T11:00:00Z'), counterparty: PAYER, kind: 'transfer' })
+        const m3 = await record({ txHash: 'c'.repeat(64), ledger: 300, occurredAt: new Date('2026-10-01T12:00:00Z'), counterparty: OTHER_ACCOUNT, kind: 'fee' })
+        const m4 = await record({ txHash: 'd'.repeat(64), ledger: 400, occurredAt: new Date('2026-10-01T13:00:00Z'), counterparty: PAYER, kind: 'transfer' })
 
         // txHash filter & tenant isolation
-        expect(
-          (
-            await store.listMovements({ tenantId: T, txHash: "b".repeat(64) })
-          ).map((m) => m.id),
-        ).toEqual([m2.id]);
-        expect(
-          await store.listMovements({ tenantId: T2, txHash: "b".repeat(64) }),
-        ).toEqual([]);
+        expect((await store.listMovements({ tenantId: T, txHash: 'b'.repeat(64) })).map((m) => m.id)).toEqual([m2.id])
+        expect(await store.listMovements({ tenantId: T2, txHash: 'b'.repeat(64) })).toEqual([])
 
         // ledger range: half-open [200, 400)
         const ledgers = await store.listMovements({
           tenantId: T,
           fromLedger: 200,
           toLedger: 400,
-        });
-        expect(ledgers.map((m) => m.id)).toEqual([m2.id, m3.id]);
+        })
+        expect(ledgers.map((m) => m.id)).toEqual([m2.id, m3.id])
         const ledgerPage1 = await store.listMovements({
           tenantId: T,
           fromLedger: 200,
           toLedger: 400,
           limit: 1,
-        });
-        expect(ledgerPage1.map((m) => m.id)).toEqual([m2.id]);
-        const ledgerPage2 = await store.listMovements({
-          tenantId: T,
-          fromLedger: 200,
-          toLedger: 400,
-          afterSeq: m2.seq,
-          limit: 1,
-        });
-        expect(ledgerPage2.map((m) => m.id)).toEqual([m3.id]);
+        })
+        expect(ledgerPage1.map((m) => m.id)).toEqual([m2.id])
+        const ledgerPage2 = await store.listMovements({ tenantId: T, fromLedger: 200, toLedger: 400, afterSeq: m2.seq, limit: 1 })
+        expect(ledgerPage2.map((m) => m.id)).toEqual([m3.id])
 
         // occurredAt range: half-open [11:00, 13:00)
         const times = await store.listMovements({
           tenantId: T,
-          occurredFrom: new Date("2026-10-01T11:00:00Z"),
-          occurredBefore: new Date("2026-10-01T13:00:00Z"),
-        });
-        expect(times.map((m) => m.id)).toEqual([m2.id, m3.id]);
+          occurredFrom: new Date('2026-10-01T11:00:00Z'),
+          occurredBefore: new Date('2026-10-01T13:00:00Z'),
+        })
+        expect(times.map((m) => m.id)).toEqual([m2.id, m3.id])
 
         // counterparty and kind
         expect(
@@ -357,879 +401,796 @@ export function describeStoreConformance(
               counterparty: OTHER_ACCOUNT,
             })
           ).map((m) => m.id),
-        ).toEqual([m3.id]);
-        expect(
-          (await store.listMovements({ tenantId: T, kind: "fee" })).map(
-            (m) => m.id,
-          ),
-        ).toEqual([m3.id]);
+        ).toEqual([m3.id])
+        expect((await store.listMovements({ tenantId: T, kind: 'fee' })).map((m) => m.id)).toEqual([m3.id])
 
         // Combined filters with paging: payers and transfers in [100, 500)
         const combined1 = await store.listMovements({
           tenantId: T,
           counterparty: PAYER,
-          kind: "transfer",
+          kind: 'transfer',
           fromLedger: 100,
           toLedger: 500,
           limit: 2,
-        });
-        expect(combined1.map((m) => m.id)).toEqual([m1.id, m2.id]);
+        })
+        expect(combined1.map((m) => m.id)).toEqual([m1.id, m2.id])
         const combined2 = await store.listMovements({
           tenantId: T,
           counterparty: PAYER,
-          kind: "transfer",
+          kind: 'transfer',
           fromLedger: 100,
           toLedger: 500,
           afterSeq: combined1[1]!.seq,
           limit: 2,
-        });
-        expect(combined2.map((m) => m.id)).toEqual([m4.id]);
-      });
-    });
+        })
+        expect(combined2.map((m) => m.id)).toEqual([m4.id])
+      })
 
-    describe("entities (conformance)", () => {
+      it('orders newest first by ledger then seq, even when movements were recorded out of ledger order', async () => {
+        // Recorded (seq) order: 500, 300, 700, 300, 100. A backfill writes old ledgers last.
+        const m500 = await record({ ledger: 500 })
+        const m300a = await record({ ledger: 300 })
+        const m700 = await record({ ledger: 700 })
+        const m300b = await record({ ledger: 300 })
+        const m100 = await record({ ledger: 100 })
+        const newest = await store.listMovements({ tenantId: T, order: 'newest' })
+        expect(newest.map((m) => m.id)).toEqual([m700.id, m500.id, m300b.id, m300a.id, m100.id])
+        expect((await store.listMovements({ tenantId: T, order: 'newest', limit: 2 })).map((m) => m.id)).toEqual([m700.id, m500.id])
+        expect((await store.listMovements({ tenantId: T, order: 'newest', fromLedger: 200, toLedger: 600 })).map((m) => m.id)).toEqual([
+          m500.id,
+          m300b.id,
+          m300a.id,
+        ])
+        // seq is a synonym for asc, which is recording order.
+        expect((await store.listMovements({ tenantId: T, order: 'seq' })).map((m) => m.id)).toEqual([m500.id, m300a.id, m700.id, m300b.id, m100.id])
+        expect(await store.listMovements({ tenantId: T2, order: 'newest' })).toEqual([])
+        // newest cannot page by seq.
+        await expect(store.listMovements({ tenantId: T, order: 'newest', afterSeq: m300a.seq })).rejects.toThrow(/newest/)
+      })
+
+      it('finds movements by exact memo value, of any memo type, within the tenant', async () => {
+        const text = await record({ memo: { type: 'text', value: 'INV 2042' } })
+        const id = await record({ memo: { type: 'id', value: 2042n } })
+        const textDigits = await record({ memo: { type: 'text', value: '2042' } })
+        const hash = await record({ memo: { type: 'hash', value: 'ab'.repeat(32) } })
+        await record({ memo: null })
+        await record({ memo: { type: 'text', value: 'inv 2042' } })
+        expect((await store.listMovements({ tenantId: T, memo: 'INV 2042' })).map((m) => m.id)).toEqual([text.id])
+        // An id memo and a text memo of the same digits both match.
+        expect((await store.listMovements({ tenantId: T, memo: '2042' })).map((m) => m.id)).toEqual([id.id, textDigits.id])
+        expect((await store.listMovements({ tenantId: T, memo: 'ab'.repeat(32) })).map((m) => m.id)).toEqual([hash.id])
+        expect(await store.listMovements({ tenantId: T, memo: 'INV' })).toEqual([])
+        expect(await store.listMovements({ tenantId: T2, memo: 'INV 2042' })).toEqual([])
+        expect((await store.listMovements({ tenantId: T, memo: '2042', order: 'newest' })).map((m) => m.id)).toEqual([textDigits.id, id.id])
+        expect((await store.listMovements({ tenantId: T, memo: '2042', afterSeq: id.seq })).map((m) => m.id)).toEqual([textDigits.id])
+      })
+
+      it('preserves event order, intra-batch duplicates, and multi-tenant batches in insertMovements and insertExpectations', async () => {
+        const mA1 = movement({ tenantId: T, externalId: 'batch-1' })
+        const mB1 = movement({ tenantId: T2, externalId: 'batch-b1' })
+        const mA2 = movement({ tenantId: T, externalId: 'batch-2' })
+        if (options.singleTenantWrites === true) {
+          // A batch spanning tenants is refused whole; each tenant's batch keeps its order and duplicates.
+          await expect(store.transaction((tx) => tx.insertMovements([mA1, mB1, mA1, mA2]))).rejects.toThrow(/exactly one tenant/)
+          expect(await store.listMovements({ tenantId: T })).toEqual([])
+          expect(await store.listMovements({ tenantId: T2 })).toEqual([])
+          const res = await store.transaction((tx) => tx.insertMovements([mA1, mA1, mA2]))
+          expect(res.inserted.map((m) => m.externalId)).toEqual(['batch-1', 'batch-2'])
+          expect(res.duplicates.map((m) => m.externalId)).toEqual(['batch-1'])
+          expect((await store.listEvents({ tenantId: T })).map((e) => e.subjectId)).toEqual(res.inserted.map((m) => m.id))
+        } else {
+          // Duplicate of mA1 inside the same batch + second tenant + second movement for T
+          const res = await store.transaction((tx) => tx.insertMovements([mA1, mB1, mA1, mA2]))
+          expect(res.inserted.map((m) => m.externalId)).toEqual(['batch-1', 'batch-b1', 'batch-2'])
+          expect(res.duplicates.map((m) => m.externalId)).toEqual(['batch-1'])
+          expect(res.conflicts).toEqual([])
+
+          const eventsT = await store.listEvents({ tenantId: T })
+          const eventsT2 = await store.listEvents({ tenantId: T2 })
+          expect(eventsT.map((e) => e.subjectId)).toEqual([res.inserted[0]!.id, res.inserted[2]!.id])
+          expect(eventsT2.map((e) => e.subjectId)).toEqual([res.inserted[1]!.id])
+        }
+
+        // insertExpectations: batch insert + validation error naming the failing index
+        const exps = await store.transaction((tx) =>
+          tx.insertExpectations([
+            { tenantId: T, reference: 'BATCH-1', account: ACCOUNT, amount: usdc('10') },
+            { tenantId: T, reference: 'BATCH-2', account: ACCOUNT, amount: usdc('20') },
+          ]),
+        )
+        expect(exps.map((e) => e.reference)).toEqual(['BATCH-1', 'BATCH-2'])
+        await expect(
+          store.transaction((tx) =>
+            tx.insertExpectations([
+              { tenantId: T, reference: 'BATCH-OK', account: ACCOUNT, amount: usdc('10') },
+              { tenantId: T, reference: '', account: ACCOUNT, amount: usdc('10') },
+            ]),
+          ),
+        ).rejects.toThrow(/index 1/)
+        expect(await store.getExpectationByReference(T, 'BATCH-OK')).toBeNull()
+      })
+    })
+
+    describe('entities (conformance)', () => {
       const addEntity = (tenantId: string, id: string, name: string) =>
-        store.transaction((tx) => tx.insertEntity({ tenantId, id, name }));
+        store.transaction((tx) => tx.insertEntity({ tenantId, id, name }))
 
       const assign = (tenantId: string, account: string, entityId: string) =>
         store.transaction((tx) =>
           tx.assignAccountEntity({
             tenantId,
-            network: "testnet",
+            network: 'testnet',
             account,
             entityId,
           }),
-        );
+        )
 
-      it("scopes entities and account ownership by tenant", async () => {
-        await addEntity(T, "alpha", "Alpha");
-        expect(
-          (await store.listEntities({ tenantId: T })).map((e) => e.id),
-        ).toEqual(["alpha"]);
-        expect(await store.listEntities({ tenantId: T2 })).toEqual([]);
-        expect(await store.getEntity(T2, "alpha")).toBeNull();
+      it('scopes entities and account ownership by tenant', async () => {
+        await addEntity(T, 'alpha', 'Alpha')
+        expect((await store.listEntities({ tenantId: T })).map((e) => e.id)).toEqual(['alpha'])
+        expect(await store.listEntities({ tenantId: T2 })).toEqual([])
+        expect(await store.getEntity(T2, 'alpha')).toBeNull()
 
-        await assign(T, ACCOUNT, "alpha");
-        expect(await store.getAccountEntity(T2, "testnet", ACCOUNT)).toBeNull();
-        expect(
-          (
-            await store.listAccountEntities({ tenantId: T, entityId: "alpha" })
-          ).map((a) => a.account),
-        ).toEqual([ACCOUNT]);
-        await expect(assign(T, ACCOUNT, "missing")).rejects.toMatchObject(
-          constraint("entity_unknown"),
-        );
-      });
+        await assign(T, ACCOUNT, 'alpha')
+        expect(await store.getAccountEntity(T2, 'testnet', ACCOUNT)).toBeNull()
+        expect((await store.listAccountEntities({ tenantId: T, entityId: 'alpha' })).map((a) => a.account)).toEqual([ACCOUNT])
+        await expect(assign(T, ACCOUNT, 'missing')).rejects.toMatchObject(constraint('entity_unknown'))
+      })
 
-      it("stamps movements and journal lines, and moves change future stamps only", async () => {
-        await addEntity(T, "alpha", "Alpha");
-        await addEntity(T, "beta", "Beta");
-        await assign(T, ACCOUNT, "alpha");
-        const before = await record();
-        await assign(T, ACCOUNT, "beta");
-        const after = await record();
+      it('stamps movements and journal lines, and moves change future stamps only', async () => {
+        await addEntity(T, 'alpha', 'Alpha')
+        await addEntity(T, 'beta', 'Beta')
+        await assign(T, ACCOUNT, 'alpha')
+        const before = await record()
+        await assign(T, ACCOUNT, 'beta')
+        const after = await record()
 
-        expect((await store.getMovement(T, before.id))!.entityId).toBe("alpha");
-        expect((await store.getMovement(T, after.id))!.entityId).toBe("beta");
-        expect(
-          (await store.listMovements({ tenantId: T, entityId: "alpha" })).map(
-            (m) => m.id,
-          ),
-        ).toEqual([before.id]);
-        expect(
-          (await store.listMovements({ tenantId: T, entityId: "beta" })).map(
-            (m) => m.id,
-          ),
-        ).toEqual([after.id]);
+        expect((await store.getMovement(T, before.id))!.entityId).toBe('alpha')
+        expect((await store.getMovement(T, after.id))!.entityId).toBe('beta')
+        expect((await store.listMovements({ tenantId: T, entityId: 'alpha' })).map((m) => m.id)).toEqual([before.id])
+        expect((await store.listMovements({ tenantId: T, entityId: 'beta' })).map((m) => m.id)).toEqual([after.id])
 
-        await reconcile({ store, tenantId: T, limit: 1000 });
-        expect((await postJournal({ store, tenantId: T })).errors).toEqual([]);
+        await reconcile({ store, tenantId: T, limit: 1000 })
+        expect((await postJournal({ store, tenantId: T })).errors).toEqual([])
         const lineFor = async (movementId: string) =>
-          (await store.listJournalEntries({ tenantId: T, movementId })).flatMap(
-            (e) => e.lines,
-          )[0];
-        expect((await lineFor(before.id))?.entityId).toBe("alpha");
-        expect((await lineFor(after.id))?.entityId).toBe("beta");
-        expect(
-          (await store.listJournalEntries({ tenantId: T, entityId: "alpha" }))
-            .flatMap((e) => e.lines)
-            .every((l) => l.entityId === "alpha"),
-        ).toBe(true);
-      });
-    });
+          (await store.listJournalEntries({ tenantId: T, movementId })).flatMap((e) => e.lines)[0]
+        expect((await lineFor(before.id))?.entityId).toBe('alpha')
+        expect((await lineFor(after.id))?.entityId).toBe('beta')
+        expect((await store.listJournalEntries({ tenantId: T, entityId: 'alpha' })).flatMap((e) => e.lines).every((l) => l.entityId === 'alpha')).toBe(true)
+      })
+    })
 
-    describe("API keys", () => {
-      const digestOf = (n: number) => n.toString(16).padStart(64, "0");
+    describe('API keys', () => {
+      const digestOf = (n: number) => n.toString(16).padStart(64, '0')
       const newKey = (
         id: string,
         over: {
-          tenantId?: string;
-          digest?: string;
-          scopes?: string[];
-          createdAt?: Date;
+          tenantId?: string
+          digest?: string
+          scopes?: string[]
+          createdAt?: Date
         } = {},
       ) => ({
         id,
         tenantId: over.tenantId ?? T,
         label: `label ${id}`,
         digest: over.digest ?? digestOf(id.length + id.charCodeAt(0)),
-        scopes: over.scopes ?? ["read"],
-        createdAt: over.createdAt ?? new Date("2026-01-01T00:00:00Z"),
-      });
+        scopes: over.scopes ?? ['read'],
+        createdAt: over.createdAt ?? new Date('2026-01-01T00:00:00Z'),
+      })
 
-      it("stores a key by its digest, with no revocation or use yet", async () => {
-        const row = await store.transaction((tx) =>
-          tx.insertApiKey(
-            newKey("k1", { digest: digestOf(1), scopes: ["read", "events"] }),
-          ),
-        );
-        expect(row).toMatchObject({
-          id: "k1",
-          tenantId: T,
-          label: "label k1",
-          scopes: ["read", "events"],
-          revokedAt: null,
-          lastUsedAt: null,
-        });
-        expect((await store.findApiKeyByDigest(digestOf(1)))?.id).toBe("k1");
-        expect(await store.findApiKeyByDigest(digestOf(2))).toBeNull();
-      });
+      it('stores a key by its digest, with no revocation or use yet', async () => {
+        const row = await store.transaction((tx) => tx.insertApiKey(newKey('k1', { digest: digestOf(1), scopes: ['read', 'events'] })))
+        expect(row).toMatchObject({ id: 'k1', tenantId: T, label: 'label k1', scopes: ['read', 'events'], revokedAt: null, lastUsedAt: null })
+        expect((await store.findApiKeyByDigest(digestOf(1)))?.id).toBe('k1')
+        expect(await store.findApiKeyByDigest(digestOf(2))).toBeNull()
+      })
 
-      it("refuses a second key with the same digest", async () => {
-        await store.transaction((tx) =>
-          tx.insertApiKey(newKey("k1", { digest: digestOf(3) })),
-        );
-        await expect(
-          store.transaction((tx) =>
-            tx.insertApiKey(newKey("k2", { digest: digestOf(3) })),
-          ),
-        ).rejects.toMatchObject(constraint("api_key_digest_unique"));
-      });
+      it('refuses a second key with the same digest', async () => {
+        await store.transaction((tx) => tx.insertApiKey(newKey('k1', { digest: digestOf(3) })))
+        await expect(store.transaction((tx) => tx.insertApiKey(newKey('k2', { digest: digestOf(3) })))).rejects.toMatchObject(
+          constraint('api_key_digest_unique'),
+        )
+      })
 
-      it("lists keys oldest first, optionally for one tenant, and never a plain key", async () => {
+      it('lists keys oldest first, optionally for one tenant, and never a plain key', async () => {
         await store.transaction(async (tx) => {
-          await tx.insertApiKey(
-            newKey("late", { createdAt: new Date("2026-02-01T00:00:00Z") }),
-          );
-          await tx.insertApiKey(
-            newKey("early", { createdAt: new Date("2026-01-01T00:00:00Z") }),
-          );
-        });
+          await tx.insertApiKey(newKey('late', { createdAt: new Date('2026-02-01T00:00:00Z') }))
+          await tx.insertApiKey(newKey('early', { createdAt: new Date('2026-01-01T00:00:00Z') }))
+        })
         // A store may pin a transaction to one tenant, so the other tenant's key is written on its own.
         await store.transaction((tx) =>
           tx.insertApiKey(
-            newKey("other", {
+            newKey('other', {
               tenantId: T2,
-              createdAt: new Date("2026-01-15T00:00:00Z"),
+              createdAt: new Date('2026-01-15T00:00:00Z'),
             }),
           ),
-        );
-        expect((await store.listApiKeys()).map((k) => k.id)).toEqual([
-          "early",
-          "other",
-          "late",
-        ]);
-        expect((await store.listApiKeys(T)).map((k) => k.id)).toEqual([
-          "early",
-          "late",
-        ]);
-      });
+        )
+        expect((await store.listApiKeys()).map((k) => k.id)).toEqual(['early', 'other', 'late'])
+        expect((await store.listApiKeys(T)).map((k) => k.id)).toEqual(['early', 'late'])
+      })
 
-      it("revokes a key once, keeping the first revocation time, and refuses an unknown id", async () => {
-        await store.transaction((tx) =>
-          tx.insertApiKey(newKey("k1", { digest: digestOf(4) })),
-        );
-        const first = new Date("2026-03-01T00:00:00Z");
-        const revoked = await store.transaction((tx) =>
-          tx.revokeApiKey("k1", first),
-        );
-        expect(revoked.revokedAt?.getTime()).toBe(first.getTime());
-        const again = await store.transaction((tx) =>
-          tx.revokeApiKey("k1", new Date("2026-04-01T00:00:00Z")),
-        );
-        expect(again.revokedAt?.getTime()).toBe(first.getTime());
-        await expect(
-          store.transaction((tx) => tx.revokeApiKey("nope", first)),
-        ).rejects.toMatchObject({ code: "NOT_FOUND" });
-      });
+      it('revokes a key once, keeping the first revocation time, and refuses an unknown id', async () => {
+        await store.transaction((tx) => tx.insertApiKey(newKey('k1', { digest: digestOf(4) })))
+        const first = new Date('2026-03-01T00:00:00Z')
+        const revoked = await store.transaction((tx) => tx.revokeApiKey('k1', first))
+        expect(revoked.revokedAt?.getTime()).toBe(first.getTime())
+        const again = await store.transaction((tx) => tx.revokeApiKey('k1', new Date('2026-04-01T00:00:00Z')))
+        expect(again.revokedAt?.getTime()).toBe(first.getTime())
+        await expect(store.transaction((tx) => tx.revokeApiKey('nope', first))).rejects.toMatchObject({ code: 'NOT_FOUND' })
+      })
 
-      it("keeps the latest use per key, and ignores ids it does not hold", async () => {
-        await store.transaction((tx) =>
-          tx.insertApiKey(newKey("k1", { digest: digestOf(5) })),
-        );
+      it('keeps the latest use per key, and ignores ids it does not hold', async () => {
+        await store.transaction((tx) => tx.insertApiKey(newKey('k1', { digest: digestOf(5) })))
         await store.transaction((tx) =>
           tx.recordApiKeyUse([
-            { id: "k1", at: new Date("2026-05-02T00:00:00Z") },
-            { id: "k1", at: new Date("2026-05-01T00:00:00Z") },
-            { id: "ghost", at: new Date("2026-05-03T00:00:00Z") },
+            { id: 'k1', at: new Date('2026-05-02T00:00:00Z') },
+            { id: 'k1', at: new Date('2026-05-01T00:00:00Z') },
+            { id: 'ghost', at: new Date('2026-05-03T00:00:00Z') },
           ]),
-        );
-        expect(
-          (
-            await store.findApiKeyByDigest(digestOf(5))
-          )?.lastUsedAt?.toISOString(),
-        ).toBe("2026-05-02T00:00:00.000Z");
-      });
-    });
+        )
+        expect((await store.findApiKeyByDigest(digestOf(5)))?.lastUsedAt?.toISOString()).toBe('2026-05-02T00:00:00.000Z')
+      })
 
-    describe("watched accounts and sync state", () => {
-      it("adds an account once, keeps its first row, and removes it", async () => {
-        const first = new Date("2026-01-01T00:00:00Z");
+      it('gives a key no expiry, default rate and no replacement unless asked', async () => {
+        const row = await store.transaction((tx) => tx.insertApiKey(newKey('k1', { digest: digestOf(6) })))
+        expect(row).toMatchObject({ expiresAt: null, ratePerMinute: null, replacedBy: null })
+        expect(await store.findApiKeyByDigest(digestOf(6))).toMatchObject({ expiresAt: null, ratePerMinute: null, replacedBy: null })
+      })
+
+      it('stores an expiry and a rate', async () => {
+        const expiresAt = new Date('2026-06-01T12:30:00.123Z')
+        await store.transaction((tx) => tx.insertApiKey({ ...newKey('k1', { digest: digestOf(7) }), expiresAt, ratePerMinute: 120 }))
+        const row = await store.findApiKeyByDigest(digestOf(7))
+        expect(row?.expiresAt?.toISOString()).toBe(expiresAt.toISOString())
+        expect(row?.ratePerMinute).toBe(120)
+        expect((await store.listApiKeys(T))[0]).toMatchObject({ id: 'k1', ratePerMinute: 120 })
+      })
+
+      it('records a replacement and its overlap, keeping an earlier expiry, and refuses an unknown id', async () => {
+        const own = new Date('2026-07-01T00:00:00Z')
+        await store.transaction(async (tx) => {
+          await tx.insertApiKey(newKey('old', { digest: digestOf(8) }))
+          await tx.insertApiKey({ ...newKey('short', { digest: digestOf(9) }), expiresAt: own })
+          await tx.insertApiKey(newKey('new', { digest: digestOf(10) }))
+        })
+        const overlap = new Date('2026-08-01T00:00:00Z')
+        const replaced = await store.transaction((tx) => tx.replaceApiKey('old', 'new', overlap))
+        expect(replaced).toMatchObject({ id: 'old', replacedBy: 'new', revokedAt: null })
+        expect(replaced.expiresAt?.toISOString()).toBe(overlap.toISOString())
+        const kept = await store.transaction((tx) => tx.replaceApiKey('short', 'new', overlap))
+        expect(kept.expiresAt?.toISOString()).toBe(own.toISOString())
+        expect((await store.findApiKeyByDigest(digestOf(8)))?.replacedBy).toBe('new')
+        await expect(store.transaction((tx) => tx.replaceApiKey('nope', 'new', overlap))).rejects.toMatchObject({ code: 'NOT_FOUND' })
+      })
+    })
+
+    describe('watched accounts and sync state', () => {
+      it('adds an account once, keeps its first row, and removes it', async () => {
+        const first = new Date('2026-01-01T00:00:00Z')
         await store.transaction((tx) =>
           tx.addWatchedAccount({
             tenantId: T,
             account: ACCOUNT,
-            source: "api",
+            source: 'api',
             addedAt: first,
           }),
-        );
+        )
         const again = await store.transaction((tx) =>
-          tx.addWatchedAccount({
-            tenantId: T,
-            account: ACCOUNT,
-            source: "config",
-            addedAt: new Date("2026-06-01T00:00:00Z"),
-          }),
-        );
-        expect(again).toMatchObject({ source: "api", addedAt: first });
-        expect(await store.listWatchedAccounts(T)).toEqual([
-          { tenantId: T, account: ACCOUNT, source: "api", addedAt: first },
-        ]);
-        expect(await store.listWatchedAccounts(T2)).toEqual([]);
-        expect(
-          await store.transaction((tx) => tx.removeWatchedAccount(T, ACCOUNT)),
-        ).toBe(true);
-        expect(
-          await store.transaction((tx) => tx.removeWatchedAccount(T, ACCOUNT)),
-        ).toBe(false);
-        expect(await store.listWatchedAccounts(T)).toEqual([]);
-      });
+          tx.addWatchedAccount({ tenantId: T, account: ACCOUNT, source: 'config', addedAt: new Date('2026-06-01T00:00:00Z') }),
+        )
+        expect(again).toMatchObject({ source: 'api', addedAt: first })
+        expect(await store.listWatchedAccounts(T)).toEqual([{ tenantId: T, account: ACCOUNT, source: 'api', addedAt: first }])
+        expect(await store.listWatchedAccounts(T2)).toEqual([])
+        expect(await store.transaction((tx) => tx.removeWatchedAccount(T, ACCOUNT))).toBe(true)
+        expect(await store.transaction((tx) => tx.removeWatchedAccount(T, ACCOUNT))).toBe(false)
+        expect(await store.listWatchedAccounts(T)).toEqual([])
+      })
 
-      it("replaces sync state per (tenant, network, source, account), and lists one tenant's", async () => {
-        const at = new Date("2026-01-01T00:00:00Z");
-        const base = {
-          tenantId: T,
-          network: "testnet",
-          source: "horizon",
-          account: ACCOUNT,
-          cursor: "10-1",
-          lastAttemptAt: at,
-          lastSuccessAt: at,
-          caughtUp: true,
-          lastError: null,
-          lastErrorAt: null,
-        };
-        await store.transaction((tx) => tx.recordSyncState(base));
+      it('replaces sync state per (tenant, network, source, account), and lists one tenant\'s', async () => {
+        const at = new Date('2026-01-01T00:00:00Z')
+        const base = { tenantId: T, network: 'testnet', source: 'horizon', account: ACCOUNT, cursor: '10-1', lastAttemptAt: at, lastSuccessAt: at, caughtUp: true, lastError: null, lastErrorAt: null }
+        await store.transaction((tx) => tx.recordSyncState(base))
         await store.transaction((tx) =>
           tx.recordSyncState({
             ...base,
-            cursor: "11-1",
+            cursor: '11-1',
             caughtUp: false,
-            lastError: "boom",
+            lastError: 'boom',
             lastErrorAt: at,
           }),
-        );
-        await store.transaction((tx) =>
-          tx.recordSyncState({ ...base, tenantId: T2, cursor: null }),
-        );
-        const mine = await store.listSyncState(T);
-        expect(mine).toHaveLength(1);
+        )
+        await store.transaction((tx) => tx.recordSyncState({ ...base, tenantId: T2, cursor: null }))
+        const mine = await store.listSyncState(T)
+        expect(mine).toHaveLength(1)
         expect(mine[0]).toMatchObject({
-          cursor: "11-1",
+          cursor: '11-1',
           caughtUp: false,
-          lastError: "boom",
-        });
-        expect(await store.listSyncState(T2)).toHaveLength(1);
-      });
-    });
+          lastError: 'boom',
+        })
+        expect(await store.listSyncState(T2)).toHaveLength(1)
+      })
+    })
 
-    describe("transactions and cursors", () => {
-      it("advances the cursor atomically with the movements it covers", async () => {
+    describe('transactions and cursors', () => {
+      it('advances the cursor atomically with the movements it covers', async () => {
         await expect(
           store.transaction(async (tx) => {
-            await tx.insertMovements([movement()]);
-            await tx.setCursor(CURSOR, "1234-1");
-            throw new Error("crash between write and commit");
+            await tx.insertMovements([movement()])
+            await tx.setCursor(CURSOR, '1234-1')
+            throw new Error('crash between write and commit')
           }),
-        ).rejects.toThrow("crash between write and commit");
-        expect(await store.listMovements({ tenantId: T })).toHaveLength(0);
-        expect(await store.getCursor(CURSOR)).toBeNull();
+        ).rejects.toThrow('crash between write and commit')
+        expect(await store.listMovements({ tenantId: T })).toHaveLength(0)
+        expect(await store.getCursor(CURSOR)).toBeNull()
 
         await store.transaction(async (tx) => {
-          await tx.insertMovements([movement()]);
-          await tx.setCursor(CURSOR, "1234-1");
-        });
-        expect(await store.listMovements({ tenantId: T })).toHaveLength(1);
-        expect(await store.getCursor(CURSOR)).toBe("1234-1");
-      });
+          await tx.insertMovements([movement()])
+          await tx.setCursor(CURSOR, '1234-1')
+        })
+        expect(await store.listMovements({ tenantId: T })).toHaveLength(1)
+        expect(await store.getCursor(CURSOR)).toBe('1234-1')
+      })
 
-      it("keeps cursors separate per tenant, network, source and account", async () => {
-        await store.transaction((tx) => tx.setCursor(CURSOR, "a"));
-        expect(await store.getCursor({ ...CURSOR, tenantId: T2 })).toBeNull();
-        expect(
-          await store.getCursor({ ...CURSOR, network: "public" }),
-        ).toBeNull();
-        expect(
-          await store.getCursor({ ...CURSOR, account: OTHER_ACCOUNT }),
-        ).toBeNull();
-      });
+      it('keeps cursors separate per tenant, network, source and account', async () => {
+        await store.transaction((tx) => tx.setCursor(CURSOR, 'a'))
+        expect(await store.getCursor({ ...CURSOR, tenantId: T2 })).toBeNull()
+        expect(await store.getCursor({ ...CURSOR, network: 'public' })).toBeNull()
+        expect(await store.getCursor({ ...CURSOR, account: OTHER_ACCOUNT })).toBeNull()
+      })
 
-      it("holds a cursor read inside a transaction until that transaction ends", async () => {
+      it('holds a cursor read inside a transaction until that transaction ends', async () => {
         // Two workers each read the cursor, then advance it. Whichever runs
         // second must see the first one's write; otherwise both believe they
         // own the stream and the compare-and-set in sync() is meaningless.
         const worker = (value: string) =>
           store.transaction(async (tx) => {
-            const seen = await tx.getCursor(CURSOR);
-            await new Promise((r) => setTimeout(r, 20));
-            await tx.setCursor(CURSOR, value);
-            return seen;
-          });
+            const seen = await tx.getCursor(CURSOR)
+            await new Promise((r) => setTimeout(r, 20))
+            await tx.setCursor(CURSOR, value)
+            return seen
+          })
         // First while the cursor has never been set, then once it exists,
         // which is the case on every sync after the first.
-        const first = await Promise.all([worker("a"), worker("b")]);
-        expect(first.filter((s) => s === null)).toHaveLength(1);
-        expect(["a", "b"]).toContain(first.find((s) => s !== null));
+        const first = await Promise.all([worker('a'), worker('b')])
+        expect(first.filter((s) => s === null)).toHaveLength(1)
+        expect(['a', 'b']).toContain(first.find((s) => s !== null))
 
-        const before = await store.getCursor(CURSOR);
-        const second = await Promise.all([worker("c"), worker("d")]);
-        expect(second.filter((s) => s === before)).toHaveLength(1);
-        expect(["c", "d"]).toContain(second.find((s) => s !== before));
-      });
+        const before = await store.getCursor(CURSOR)
+        const second = await Promise.all([worker('c'), worker('d')])
+        expect(second.filter((s) => s === before)).toHaveLength(1)
+        expect(['c', 'd']).toContain(second.find((s) => s !== before))
+      })
 
-      it("holds a movement read inside a transaction until that transaction ends", async () => {
+      it('holds a movement read inside a transaction until that transaction ends', async () => {
         // Two reconcilers pick up the same pending movement; whichever runs
         // second must see what the first did to it.
-        const m = await record();
+        const m = await record()
         const worker = (reason: string) =>
           store.transaction(async (tx) => {
-            const seen = await tx.getMovement(T, m.id);
-            await new Promise((r) => setTimeout(r, 20));
-            if (seen!.disposition !== "pending") return "skipped";
-            await tx.setDisposition(T, m.id, "ignored", reason);
-            return "handled";
-          });
-        expect(
-          (await Promise.all([worker("first"), worker("second")])).sort(),
-        ).toEqual(["handled", "skipped"]);
-      });
+            const seen = await tx.getMovement(T, m.id)
+            await new Promise((r) => setTimeout(r, 20))
+            if (seen!.disposition !== 'pending') return 'skipped'
+            await tx.setDisposition(T, m.id, 'ignored', reason)
+            return 'handled'
+          })
+        expect((await Promise.all([worker('first'), worker('second')])).sort()).toEqual(['handled', 'skipped'])
+      })
 
-      it("shows uncommitted writes only inside their own transaction", async () => {
+      it('shows uncommitted writes only inside their own transaction', async () => {
         await store.transaction(async (tx) => {
-          await tx.insertMovements([movement()]);
-          expect(await tx.listMovements({ tenantId: T })).toHaveLength(1);
-          expect(await store.listMovements({ tenantId: T })).toHaveLength(0);
-        });
-        expect(await store.listMovements({ tenantId: T })).toHaveLength(1);
-      });
+          await tx.insertMovements([movement()])
+          expect(await tx.listMovements({ tenantId: T })).toHaveLength(1)
+          expect(await store.listMovements({ tenantId: T })).toHaveLength(0)
+        })
+        expect(await store.listMovements({ tenantId: T })).toHaveLength(1)
+      })
 
-      it("refuses a transaction handle used after it settles", async () => {
-        let leaked: StoreTx | undefined;
+      it('refuses a transaction handle used after it settles', async () => {
+        let leaked: StoreTx | undefined
         await store.transaction(async (tx) => {
-          leaked = tx;
-        });
-        await expect(leaked!.getCursor(CURSOR)).rejects.toBeInstanceOf(
+          leaked = tx
+        })
+        await expect(leaked!.getCursor(CURSOR)).rejects.toBeInstanceOf(TransactionClosedError)
+        await expect(leaked!.insertMovements([movement()])).rejects.toBeInstanceOf(
           TransactionClosedError,
-        );
-        await expect(
-          leaked!.insertMovements([movement()]),
-        ).rejects.toBeInstanceOf(TransactionClosedError);
-      });
-    });
+        )
+      })
+    })
 
-    describe("expectations", () => {
-      it("enforces reference uniqueness per tenant", async () => {
-        const e = await expect10("INV-001");
+    describe('expectations', () => {
+      it('enforces reference uniqueness per tenant', async () => {
+        const e = await expect10('INV-001')
         expect(e).toMatchObject({
-          status: "open",
-          direction: "credit",
+          status: 'open',
+          direction: 'credit',
           muxedId: null,
           payers: [],
-        });
-        await expect(expect10("INV-001")).rejects.toMatchObject(
-          constraint("expectation_reference_unique"),
-        );
+        })
+        await expect(expect10('INV-001')).rejects.toMatchObject(constraint('expectation_reference_unique'))
         const other = await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T2,
-            reference: "INV-001",
+            reference: 'INV-001',
             account: ACCOUNT,
-            amount: usdc("10"),
+            amount: usdc('10'),
           }),
-        );
-        expect(other.id).not.toBe(e.id);
-        expect((await store.getExpectationByReference(T, "INV-001"))!.id).toBe(
-          e.id,
-        );
-        expect((await store.getExpectationByReference(T2, "INV-001"))!.id).toBe(
-          other.id,
-        );
-        expect(await store.getExpectationByReference(T, "INV-404")).toBeNull();
-      });
+        )
+        expect(other.id).not.toBe(e.id)
+        expect((await store.getExpectationByReference(T, 'INV-001'))!.id).toBe(e.id)
+        expect((await store.getExpectationByReference(T2, 'INV-001'))!.id).toBe(other.id)
+        expect(await store.getExpectationByReference(T, 'INV-404')).toBeNull()
+      })
 
-      it("finds expectations by normalised reference or requested memo, even once settled", async () => {
+      it('finds expectations by normalised reference or requested memo, even once settled', async () => {
         const e = await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "INV-7",
+            reference: 'INV-7',
             account: ACCOUNT,
-            amount: usdc("10"),
-            memo: { type: "text", value: "REF-8" },
+            amount: usdc('10'),
+            memo: { type: 'text', value: 'REF-8' },
           }),
-        );
+        )
         const ids = async (key: string, tenantId = T) =>
-          (await store.getExpectationsByNormalizedReference(tenantId, key)).map(
-            (x) => x.id,
-          );
+          (await store.getExpectationsByNormalizedReference(tenantId, key)).map((x) => x.id)
 
-        expect(await ids(normalizeReference("inv 7"))).toEqual([e.id]);
-        expect(await ids(normalizeReference("ref #8"))).toEqual([e.id]);
-        expect(await ids(normalizeReference("INV-404"))).toEqual([]);
-        expect(await ids("")).toEqual([]);
-        expect(await ids(normalizeReference("inv 7"), T2)).toEqual([]);
+        expect(await ids(normalizeReference('inv 7'))).toEqual([e.id])
+        expect(await ids(normalizeReference('ref #8'))).toEqual([e.id])
+        expect(await ids(normalizeReference('INV-404'))).toEqual([])
+        expect(await ids('')).toEqual([])
+        expect(await ids(normalizeReference('inv 7'), T2)).toEqual([])
 
-        const payment = await record({ amount: usdc("10") });
+        const payment = await record({ amount: usdc('10') })
         await store.transaction((tx) =>
           tx.allocate({
             tenantId: T,
             movementId: payment.id,
             expectationId: e.id,
-            amount: usdc("10"),
-            strategy: "manual",
+            amount: usdc('10'),
+            strategy: 'manual',
           }),
-        );
-        expect((await store.getExpectation(T, e.id))!.status).toBe("settled");
-        expect(await ids(normalizeReference("inv #7"))).toEqual([e.id]);
+        )
+        expect((await store.getExpectation(T, e.id))!.status).toBe('settled')
+        expect(await ids(normalizeReference('inv #7'))).toEqual([e.id])
 
         // Normalised keys collide: the lookup offers every expectation, not one.
-        const collision = await expect10("7");
-        expect(await ids(normalizeReference("INV-7"))).toEqual([
-          e.id,
-          collision.id,
-        ]);
-      });
+        const collision = await expect10('7')
+        expect(await ids(normalizeReference('INV-7'))).toEqual([e.id, collision.id])
+      })
 
-      it("finds match candidates by account, asset, direction, status and muxed id", async () => {
-        const plain = await expect10();
+      it('finds match candidates by account, asset, direction, status and muxed id', async () => {
+        const plain = await expect10()
         const muxed = await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "MUX-1",
+            reference: 'MUX-1',
             account: ACCOUNT,
-            amount: usdc("10"),
+            amount: usdc('10'),
             muxedId: 42n,
             payers: [PAYER],
           }),
-        );
+        )
         const fake = await expect10(undefined, {
-          amount: Money.parse("10", FAKE_USDC),
-        });
-        const payout = await expect10(undefined, { direction: "debit" });
-        const ids = async (
-          q: Omit<Parameters<Store["listExpectations"]>[0], "tenantId">,
-        ) =>
-          (await store.listExpectations({ tenantId: T, ...q })).map(
-            (e) => e.id,
-          );
+          amount: Money.parse('10', FAKE_USDC),
+        })
+        const payout = await expect10(undefined, { direction: 'debit' })
+        const ids = async (q: Omit<Parameters<Store['listExpectations']>[0], 'tenantId'>) =>
+          (await store.listExpectations({ tenantId: T, ...q })).map((e) => e.id)
 
-        expect(await ids({ asset: USDC, direction: "credit" })).toEqual([
-          plain.id,
-          muxed.id,
-        ]);
-        expect(await ids({ asset: FAKE_USDC })).toEqual([fake.id]);
-        expect(await ids({ direction: "debit" })).toEqual([payout.id]);
-        expect(await ids({ muxedId: 42n })).toEqual([muxed.id]);
-        expect(await ids({ account: OTHER_ACCOUNT })).toEqual([]);
-        await store.transaction((tx) =>
-          tx.cancelExpectation(T, plain.id, "customer withdrew"),
-        );
-        expect(
-          await ids({ asset: USDC, status: ["open", "partially_paid"] }),
-        ).toEqual([muxed.id, payout.id]);
-      });
+        expect(await ids({ asset: USDC, direction: 'credit' })).toEqual([plain.id, muxed.id])
+        expect(await ids({ asset: FAKE_USDC })).toEqual([fake.id])
+        expect(await ids({ direction: 'debit' })).toEqual([payout.id])
+        expect(await ids({ muxedId: 42n })).toEqual([muxed.id])
+        expect(await ids({ account: OTHER_ACCOUNT })).toEqual([])
+        await store.transaction((tx) => tx.cancelExpectation(T, plain.id, 'customer withdrew'))
+        expect(await ids({ asset: USDC, status: ['open', 'partially_paid'] })).toEqual([muxed.id, payout.id])
+      })
 
-      it("pages expectations in creation order, which a status change does not move", async () => {
-        const made = [await expect10(), await expect10(), await expect10()];
-        expect(made[0]!.seq).toBeLessThan(made[1]!.seq);
-        expect(made[1]!.seq).toBeLessThan(made[2]!.seq);
-        await store.transaction((tx) =>
-          tx.cancelExpectation(T, made[0]!.id, "customer withdrew"),
-        );
-        expect((await store.getExpectation(T, made[0]!.id))!.seq).toBe(
-          made[0]!.seq,
-        );
+      it('pages expectations in creation order, which a status change does not move', async () => {
+        const made = [await expect10(), await expect10(), await expect10()]
+        expect(made[0]!.seq).toBeLessThan(made[1]!.seq)
+        expect(made[1]!.seq).toBeLessThan(made[2]!.seq)
+        await store.transaction((tx) => tx.cancelExpectation(T, made[0]!.id, 'customer withdrew'))
+        expect((await store.getExpectation(T, made[0]!.id))!.seq).toBe(made[0]!.seq)
         const page = async (afterSeq?: number) =>
           store.listExpectations({
             tenantId: T,
             limit: 2,
             ...(afterSeq === undefined ? {} : { afterSeq }),
-          });
-        const first = await page();
-        expect(first.map((e) => e.id)).toEqual([made[0]!.id, made[1]!.id]);
-        expect((await page(first[1]!.seq)).map((e) => e.id)).toEqual([
-          made[2]!.id,
-        ]);
-        expect(await page(made[2]!.seq)).toEqual([]);
-      });
+          })
+        const first = await page()
+        expect(first.map((e) => e.id)).toEqual([made[0]!.id, made[1]!.id])
+        expect((await page(first[1]!.seq)).map((e) => e.id)).toEqual([made[2]!.id])
+        expect(await page(made[2]!.seq)).toEqual([])
+      })
 
-      it("cancels only an expectation with nothing allocated to it", async () => {
-        const e = await expect10();
-        const cancelled = await store.transaction((tx) =>
-          tx.cancelExpectation(T, e.id, "duplicate invoice"),
-        );
+      it('cancels only an expectation with nothing allocated to it', async () => {
+        const e = await expect10()
+        const cancelled = await store.transaction((tx) => tx.cancelExpectation(T, e.id, 'duplicate invoice'))
         expect(cancelled).toMatchObject({
-          status: "cancelled",
-          cancelReason: "duplicate invoice",
-        });
-        await expect(
-          store.transaction((tx) => tx.cancelExpectation(T, e.id, "again")),
-        ).rejects.toMatchObject(constraint("expectation_not_open"));
+          status: 'cancelled',
+          cancelReason: 'duplicate invoice',
+        })
+        await expect(store.transaction((tx) => tx.cancelExpectation(T, e.id, 'again'))).rejects.toMatchObject(
+          constraint('expectation_not_open'),
+        )
 
-        const paid = await expect10();
-        const m = await record({ amount: usdc("4") });
+        const paid = await expect10()
+        const m = await record({ amount: usdc('4') })
         await store.transaction((tx) =>
           tx.allocate({
             tenantId: T,
             movementId: m.id,
             expectationId: paid.id,
-            amount: usdc("4"),
-            strategy: "manual",
+            amount: usdc('4'),
+            strategy: 'manual',
           }),
-        );
+        )
         await expect(
-          store.transaction((tx) =>
-            tx.cancelExpectation(T, paid.id, "too late"),
-          ),
-        ).rejects.toMatchObject(constraint("expectation_has_allocations"));
-      });
-    });
+          store.transaction((tx) => tx.cancelExpectation(T, paid.id, 'too late')),
+        ).rejects.toMatchObject(constraint('expectation_has_allocations'))
+      })
+    })
 
-    describe("allocations", () => {
-      const alloc = (
-        movementId: string,
-        expectationId: string,
-        amount: Money,
-        tenantId = T,
-      ) =>
+    describe('allocations', () => {
+      const alloc = (movementId: string, expectationId: string, amount: Money, tenantId = T) =>
         store.transaction((tx) =>
           tx.allocate({
             tenantId,
             movementId,
             expectationId,
             amount,
-            strategy: "memo_text",
+            strategy: 'memo_text',
             score: 0.85,
           }),
-        );
+        )
 
-      it("settles an expectation through partial payments from several movements", async () => {
-        const e = await expect10();
-        const first = await record({ amount: usdc("4") });
-        const second = await record({ amount: usdc("6") });
-        const a = await alloc(first.id, e.id, usdc("4"));
-        expect(a).toMatchObject({ strategy: "memo_text", score: 0.85 });
-        expect((await store.getExpectation(T, e.id))!.status).toBe(
-          "partially_paid",
-        );
-        await alloc(second.id, e.id, usdc("6"));
-        expect((await store.getExpectation(T, e.id))!.status).toBe("settled");
+      it('settles an expectation through partial payments from several movements', async () => {
+        const e = await expect10()
+        const first = await record({ amount: usdc('4') })
+        const second = await record({ amount: usdc('6') })
+        const a = await alloc(first.id, e.id, usdc('4'))
+        expect(a).toMatchObject({ strategy: 'memo_text', score: 0.85 })
+        expect((await store.getExpectation(T, e.id))!.status).toBe('partially_paid')
+        await alloc(second.id, e.id, usdc('6'))
+        expect((await store.getExpectation(T, e.id))!.status).toBe('settled')
         const allocations = await store.listAllocations({
           tenantId: T,
           expectationId: e.id,
-        });
-        expect(allocations.map((x) => x.amount.toString())).toEqual([
-          "4.0000000",
-          "6.0000000",
-        ]);
-      });
+        })
+        expect(allocations.map((x) => x.amount.toString())).toEqual(['4.0000000', '6.0000000'])
+      })
 
-      it("splits one payment across several expectations", async () => {
-        const wire = await record({ amount: usdc("30") });
-        const invoices = [await expect10(), await expect10(), await expect10()];
-        for (const inv of invoices) await alloc(wire.id, inv.id, usdc("10"));
-        const statuses = await Promise.all(
-          invoices.map((i) => store.getExpectation(T, i.id)),
-        );
-        expect(statuses.map((s) => s!.status)).toEqual([
-          "settled",
-          "settled",
-          "settled",
-        ]);
-        expect(
-          await store.listAllocations({ tenantId: T, movementId: wire.id }),
-        ).toHaveLength(3);
-      });
+      it('splits one payment across several expectations', async () => {
+        const wire = await record({ amount: usdc('30') })
+        const invoices = [await expect10(), await expect10(), await expect10()]
+        for (const inv of invoices) await alloc(wire.id, inv.id, usdc('10'))
+        const statuses = await Promise.all(invoices.map((i) => store.getExpectation(T, i.id)))
+        expect(statuses.map((s) => s!.status)).toEqual(['settled', 'settled', 'settled'])
+        expect(await store.listAllocations({ tenantId: T, movementId: wire.id })).toHaveLength(3)
+      })
 
-      it("refuses to over-allocate a movement", async () => {
-        const m = await record({ amount: usdc("10") });
-        const [x, y] = [await expect10(), await expect10()];
-        await alloc(m.id, x.id, usdc("8"));
-        await expect(alloc(m.id, y.id, usdc("8"))).rejects.toMatchObject(
-          constraint("allocation_over_movement"),
-        );
-        await alloc(m.id, y.id, usdc("2"));
-      });
+      it('sums allocated raw amounts per expectation via sumAllocations', async () => {
+        const e1 = await expect10()
+        const e2 = await expect10()
+        const e3 = await expect10()
+        // m1 pays 3 to e1 and 2 to e2, so it is a 5 movement; m2 pays 4 more to e1.
+        const m1 = await record({ amount: usdc('5') })
+        const m2 = await record({ amount: usdc('4') })
+        await alloc(m1.id, e1.id, usdc('3'))
+        await alloc(m2.id, e1.id, usdc('4'))
+        await alloc(m1.id, e2.id, usdc('2'))
 
-      it("refuses to over-allocate an expectation, leaving the residual for an exception", async () => {
-        const e = await expect10();
-        const m = await record({ amount: usdc("15") });
-        await expect(alloc(m.id, e.id, usdc("15"))).rejects.toMatchObject(
-          constraint("allocation_over_expectation"),
-        );
-        await alloc(m.id, e.id, usdc("10"));
-        expect((await store.getExpectation(T, e.id))!.status).toBe("settled");
-      });
+        const sums = await store.sumAllocations({ tenantId: T, expectationIds: [e1.id, e2.id, e3.id] })
+        expect(sums.get(e1.id)).toBe(usdc('7').raw)
+        expect(sums.get(e2.id)).toBe(usdc('2').raw)
+        expect(sums.has(e3.id)).toBe(false)
+        expect(await store.sumAllocations({ tenantId: T2, expectationIds: [e1.id] })).toEqual(new Map())
+        expect(await store.sumAllocations({ tenantId: T, expectationIds: [] })).toEqual(new Map())
+      })
 
-      it("refuses a lookalike asset that shares the code but not the issuer", async () => {
-        const e = await expect10();
-        const m = await record({ amount: Money.parse("10", FAKE_USDC) });
-        const attempt = alloc(m.id, e.id, Money.parse("10", FAKE_USDC));
-        await expect(attempt).rejects.toMatchObject(
-          constraint("allocation_asset"),
-        );
-        await expect(attempt).rejects.toThrow(/lookalike/);
-        expect((await store.getExpectation(T, e.id))!.status).toBe("open");
-      });
+      it('refuses to over-allocate a movement', async () => {
+        const m = await record({ amount: usdc('10') })
+        const [x, y] = [await expect10(), await expect10()]
+        await alloc(m.id, x.id, usdc('8'))
+        await expect(alloc(m.id, y.id, usdc('8'))).rejects.toMatchObject(constraint('allocation_over_movement'))
+        await alloc(m.id, y.id, usdc('2'))
+      })
 
-      it("refuses to settle an incoming expectation with an outgoing movement", async () => {
-        const e = await expect10();
-        const m = await record({ direction: "debit" });
-        await expect(alloc(m.id, e.id, usdc("10"))).rejects.toMatchObject(
-          constraint("allocation_direction"),
-        );
-      });
+      it('refuses to over-allocate an expectation, leaving the residual for an exception', async () => {
+        const e = await expect10()
+        const m = await record({ amount: usdc('15') })
+        await expect(alloc(m.id, e.id, usdc('15'))).rejects.toMatchObject(
+          constraint('allocation_over_expectation'),
+        )
+        await alloc(m.id, e.id, usdc('10'))
+        expect((await store.getExpectation(T, e.id))!.status).toBe('settled')
+      })
+
+      it('refuses a lookalike asset that shares the code but not the issuer', async () => {
+        const e = await expect10()
+        const m = await record({ amount: Money.parse('10', FAKE_USDC) })
+        const attempt = alloc(m.id, e.id, Money.parse('10', FAKE_USDC))
+        await expect(attempt).rejects.toMatchObject(constraint('allocation_asset'))
+        await expect(attempt).rejects.toThrow(/lookalike/)
+        expect((await store.getExpectation(T, e.id))!.status).toBe('open')
+      })
+
+      it('refuses to settle an incoming expectation with an outgoing movement', async () => {
+        const e = await expect10()
+        const m = await record({ direction: 'debit' })
+        await expect(alloc(m.id, e.id, usdc('10'))).rejects.toMatchObject(constraint('allocation_direction'))
+      })
 
       it("refuses money that moved on another account: it never reached this invoice's wallet", async () => {
-        const e = await expect10();
-        const m = await record({ account: OTHER_ACCOUNT });
-        await expect(alloc(m.id, e.id, usdc("10"))).rejects.toMatchObject(
-          constraint("allocation_account"),
-        );
-      });
+        const e = await expect10()
+        const m = await record({ account: OTHER_ACCOUNT })
+        await expect(alloc(m.id, e.id, usdc('10'))).rejects.toMatchObject(constraint('allocation_account'))
+      })
 
-      it("refuses a second allocation for the same pair", async () => {
-        const e = await expect10();
-        const m = await record();
-        await alloc(m.id, e.id, usdc("3"));
-        await expect(alloc(m.id, e.id, usdc("3"))).rejects.toMatchObject(
-          constraint("allocation_unique"),
-        );
-      });
+      it('refuses a second allocation for the same pair', async () => {
+        const e = await expect10()
+        const m = await record()
+        await alloc(m.id, e.id, usdc('3'))
+        await expect(alloc(m.id, e.id, usdc('3'))).rejects.toMatchObject(constraint('allocation_unique'))
+      })
 
-      it("refuses to allocate to a cancelled expectation", async () => {
-        const e = await expect10();
-        const m = await record();
-        await store.transaction((tx) =>
-          tx.cancelExpectation(T, e.id, "voided"),
-        );
-        await expect(alloc(m.id, e.id, usdc("10"))).rejects.toMatchObject(
-          constraint("allocation_expectation_cancelled"),
-        );
-      });
+      it('refuses to allocate to a cancelled expectation', async () => {
+        const e = await expect10()
+        const m = await record()
+        await store.transaction((tx) => tx.cancelExpectation(T, e.id, 'voided'))
+        await expect(alloc(m.id, e.id, usdc('10'))).rejects.toMatchObject(
+          constraint('allocation_expectation_cancelled'),
+        )
+      })
 
-      it("never lets two concurrent transactions over-allocate one expectation", async () => {
-        const e = await expect10();
-        const [m1, m2] = [await record(), await record()];
+      it('never lets two concurrent transactions over-allocate one expectation', async () => {
+        const e = await expect10()
+        const [m1, m2] = [await record(), await record()]
         const race = (m: { id: string }) =>
           store.transaction(async (tx) => {
-            const before = await tx.getExpectation(T, e.id);
+            const before = await tx.getExpectation(T, e.id)
             // Yield so the other transaction gets every chance to interleave.
-            await new Promise((r) => setTimeout(r, 5));
-            if (before!.status !== "open") throw new Error("already paid");
-            return tx.allocate({
-              tenantId: T,
-              movementId: m.id,
-              expectationId: e.id,
-              amount: usdc("10"),
-              strategy: "manual",
-            });
-          });
-        const results = await Promise.allSettled([race(m1), race(m2)]);
-        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-        expect(
-          await store.listAllocations({ tenantId: T, expectationId: e.id }),
-        ).toHaveLength(1);
-      });
+            await new Promise((r) => setTimeout(r, 5))
+            if (before!.status !== 'open') throw new Error('already paid')
+            return tx.allocate({ tenantId: T, movementId: m.id, expectationId: e.id, amount: usdc('10'), strategy: 'manual' })
+          })
+        const results = await Promise.allSettled([race(m1), race(m2)])
+        expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+        expect(await store.listAllocations({ tenantId: T, expectationId: e.id })).toHaveLength(1)
+      })
 
-      it("rolls back allocations and expectation status when the transaction throws", async () => {
-        const e = await expect10();
-        const m = await record();
+      it('rolls back allocations and expectation status when the transaction throws', async () => {
+        const e = await expect10()
+        const m = await record()
         await expect(
           store.transaction(async (tx) => {
-            await tx.allocate({
-              tenantId: T,
-              movementId: m.id,
-              expectationId: e.id,
-              amount: usdc("10"),
-              strategy: "manual",
-            });
-            throw new Error("abort");
+            await tx.allocate({ tenantId: T, movementId: m.id, expectationId: e.id, amount: usdc('10'), strategy: 'manual' })
+            throw new Error('abort')
           }),
-        ).rejects.toThrow("abort");
-        expect((await store.getExpectation(T, e.id))!.status).toBe("open");
-        expect(
-          await store.listAllocations({ tenantId: T, movementId: m.id }),
-        ).toHaveLength(0);
-      });
+        ).rejects.toThrow('abort')
+        expect((await store.getExpectation(T, e.id))!.status).toBe('open')
+        expect(await store.listAllocations({ tenantId: T, movementId: m.id })).toHaveLength(0)
+      })
 
-      it("treats records from another tenant as absent", async () => {
-        const e = await expect10();
-        const m = await record();
-        expect(await store.getMovement(T2, m.id)).toBeNull();
-        expect(await store.getExpectation(T2, e.id)).toBeNull();
-        await expect(alloc(m.id, e.id, usdc("10"), T2)).rejects.toBeInstanceOf(
-          NotFoundError,
-        );
-      });
-    });
+      it('treats records from another tenant as absent', async () => {
+        const e = await expect10()
+        const m = await record()
+        expect(await store.getMovement(T2, m.id)).toBeNull()
+        expect(await store.getExpectation(T2, e.id)).toBeNull()
+        await expect(alloc(m.id, e.id, usdc('10'), T2)).rejects.toBeInstanceOf(NotFoundError)
+      })
+    })
 
-    describe("dispositions", () => {
+    describe('dispositions', () => {
       const set = (id: string, d: Disposition, reason?: string) =>
-        store.transaction((tx) => tx.setDisposition(T, id, d, reason));
+        store.transaction((tx) => tx.setDisposition(T, id, d, reason))
 
-      it("marks a movement allocated only once it is fully allocated", async () => {
-        const m = await record();
-        const e = await expect10();
-        await expect(set(m.id, "allocated")).rejects.toMatchObject(
-          constraint("disposition_unsupported"),
-        );
+      it('marks a movement allocated only once it is fully allocated', async () => {
+        const m = await record()
+        const e = await expect10()
+        await expect(set(m.id, 'allocated')).rejects.toMatchObject(constraint('disposition_unsupported'))
         await store.transaction((tx) =>
           tx.allocate({
             tenantId: T,
             movementId: m.id,
             expectationId: e.id,
-            amount: usdc("10"),
-            strategy: "manual",
+            amount: usdc('10'),
+            strategy: 'manual',
           }),
-        );
-        expect((await set(m.id, "allocated")).disposition).toBe("allocated");
-        await expect(set(m.id, "pending")).rejects.toMatchObject(
-          constraint("disposition_unsupported"),
-        );
-      });
+        )
+        expect((await set(m.id, 'allocated')).disposition).toBe('allocated')
+        await expect(set(m.id, 'pending')).rejects.toMatchObject(constraint('disposition_unsupported'))
+      })
 
-      it("marks a movement partial only when an open exception covers the residual", async () => {
-        const m = await record({ amount: usdc("15") });
-        const e = await expect10();
+      it('marks a movement partial only when an open exception covers the residual', async () => {
+        const m = await record({ amount: usdc('15') })
+        const e = await expect10()
         await store.transaction((tx) =>
           tx.allocate({
             tenantId: T,
             movementId: m.id,
             expectationId: e.id,
-            amount: usdc("10"),
-            strategy: "manual",
+            amount: usdc('10'),
+            strategy: 'manual',
           }),
-        );
-        await expect(set(m.id, "partial")).rejects.toMatchObject(
-          constraint("disposition_unsupported"),
-        );
+        )
+        await expect(set(m.id, 'partial')).rejects.toMatchObject(constraint('disposition_unsupported'))
         await store.transaction((tx) =>
-          tx.openException({
-            tenantId: T,
-            code: "OVERPAYMENT",
-            movementId: m.id,
-            amount: usdc("5"),
-            detail: "5 USDC over",
-          }),
-        );
-        expect((await set(m.id, "partial")).disposition).toBe("partial");
-      });
+          tx.openException({ tenantId: T, code: 'OVERPAYMENT', movementId: m.id, amount: usdc('5'), detail: '5 USDC over' }),
+        )
+        expect((await set(m.id, 'partial')).disposition).toBe('partial')
+      })
 
-      it("marks a movement exception only when it has one", async () => {
-        const m = await record();
-        await expect(set(m.id, "exception")).rejects.toMatchObject(
-          constraint("disposition_unsupported"),
-        );
+      it('marks a movement exception only when it has one', async () => {
+        const m = await record()
+        await expect(set(m.id, 'exception')).rejects.toMatchObject(constraint('disposition_unsupported'))
         await store.transaction((tx) =>
-          tx.openException({
-            tenantId: T,
-            code: "UNMATCHED_NO_CANDIDATE",
-            movementId: m.id,
-            detail: "no open invoice",
-          }),
-        );
-        expect((await set(m.id, "exception")).disposition).toBe("exception");
-      });
+          tx.openException({ tenantId: T, code: 'UNMATCHED_NO_CANDIDATE', movementId: m.id, detail: 'no open invoice' }),
+        )
+        expect((await set(m.id, 'exception')).disposition).toBe('exception')
+      })
 
-      it("marks a movement ignored only with a reason", async () => {
-        const m = await record({ kind: "fee", direction: "debit" });
-        await expect(set(m.id, "ignored")).rejects.toMatchObject(
-          constraint("disposition_unsupported"),
-        );
-        await expect(set(m.id, "ignored", "  ")).rejects.toMatchObject(
-          constraint("disposition_unsupported"),
-        );
-        const ignored = await set(
-          m.id,
-          "ignored",
-          "network fee; posted to expense",
-        );
+      it('marks a movement ignored only with a reason', async () => {
+        const m = await record({ kind: 'fee', direction: 'debit' })
+        await expect(set(m.id, 'ignored')).rejects.toMatchObject(constraint('disposition_unsupported'))
+        await expect(set(m.id, 'ignored', '  ')).rejects.toMatchObject(constraint('disposition_unsupported'))
+        const ignored = await set(m.id, 'ignored', 'network fee; posted to expense')
         expect(ignored).toMatchObject({
-          disposition: "ignored",
-          ignoredReason: "network fee; posted to expense",
-        });
-      });
-    });
+          disposition: 'ignored',
+          ignoredReason: 'network fee; posted to expense',
+        })
+      })
+    })
 
-    describe("exceptions", () => {
-      it("opens, filters and resolves an exception exactly once", async () => {
-        const m = await record();
+    describe('exceptions', () => {
+      it('opens, filters and resolves an exception exactly once', async () => {
+        const m = await record()
         const opened = await store.transaction((tx) =>
           tx.openException({
             tenantId: T,
-            code: "AMBIGUOUS_MATCH",
+            code: 'AMBIGUOUS_MATCH',
             movementId: m.id,
-            detail: "two open invoices for 10 USDC",
-            evidence: {
-              candidates: [
-                { reference: "INV-1", score: 0.6 },
-                { reference: "INV-2", score: 0.6 },
-              ],
-            },
+            detail: 'two open invoices for 10 USDC',
+            evidence: { candidates: [{ reference: 'INV-1', score: 0.6 }, { reference: 'INV-2', score: 0.6 }] },
           }),
-        );
+        )
         expect(opened).toMatchObject({
-          status: "open",
+          status: 'open',
           resolvedAt: null,
           expectationId: null,
-        });
-        expect(
-          await store.listExceptions({ tenantId: T, code: "AMBIGUOUS_MATCH" }),
-        ).toHaveLength(1);
-        expect(
-          await store.listExceptions({ tenantId: T, code: "WRONG_ASSET" }),
-        ).toHaveLength(0);
-        expect(await store.listExceptions({ tenantId: T2 })).toHaveLength(0);
+        })
+        expect(await store.listExceptions({ tenantId: T, code: 'AMBIGUOUS_MATCH' })).toHaveLength(1)
+        expect(await store.listExceptions({ tenantId: T, code: 'WRONG_ASSET' })).toHaveLength(0)
+        expect(await store.listExceptions({ tenantId: T2 })).toHaveLength(0)
 
         await expect(
-          store.transaction((tx) =>
-            tx.resolveException(T, opened.id, { status: "resolved", note: "" }),
-          ),
-        ).rejects.toBeInstanceOf(ValidationError);
+          store.transaction((tx) => tx.resolveException(T, opened.id, { status: 'resolved', note: '' })),
+        ).rejects.toBeInstanceOf(ValidationError)
         const resolved = await store.transaction((tx) =>
           tx.resolveException(T, opened.id, {
-            status: "resolved",
-            note: "customer confirmed INV-2",
+            status: 'resolved',
+            note: 'customer confirmed INV-2',
           }),
-        );
-        expect(resolved.status).toBe("resolved");
-        expect(resolved.resolvedAt).toBeInstanceOf(Date);
-        expect(
-          await store.listExceptions({ tenantId: T, status: "open" }),
-        ).toHaveLength(0);
+        )
+        expect(resolved.status).toBe('resolved')
+        expect(resolved.resolvedAt).toBeInstanceOf(Date)
+        expect(await store.listExceptions({ tenantId: T, status: 'open' })).toHaveLength(0)
         await expect(
           store.transaction((tx) =>
             tx.resolveException(T, opened.id, {
-              status: "dismissed",
-              note: "again",
+              status: 'dismissed',
+              note: 'again',
             }),
           ),
-        ).rejects.toMatchObject(constraint("exception_not_open"));
-      });
+        ).rejects.toMatchObject(constraint('exception_not_open'))
+      })
 
-      it("pages exceptions in opening order, which resolving one does not move", async () => {
-        const m = await record();
-        const open = (code: "AMBIGUOUS_MATCH" | "WRONG_ASSET") =>
+      it('pages exceptions in opening order, which resolving one does not move', async () => {
+        const m = await record()
+        const open = (code: 'AMBIGUOUS_MATCH' | 'WRONG_ASSET') =>
           store.transaction((tx) =>
             tx.openException({
               tenantId: T,
@@ -1237,313 +1198,242 @@ export function describeStoreConformance(
               movementId: m.id,
               detail: code,
             }),
-          );
-        const made = [
-          await open("AMBIGUOUS_MATCH"),
-          await open("WRONG_ASSET"),
-          await open("AMBIGUOUS_MATCH"),
-        ];
-        expect(made[0]!.seq).toBeLessThan(made[1]!.seq);
-        expect(made[1]!.seq).toBeLessThan(made[2]!.seq);
+          )
+        const made = [await open('AMBIGUOUS_MATCH'), await open('WRONG_ASSET'), await open('AMBIGUOUS_MATCH')]
+        expect(made[0]!.seq).toBeLessThan(made[1]!.seq)
+        expect(made[1]!.seq).toBeLessThan(made[2]!.seq)
         const resolved = await store.transaction((tx) =>
           tx.resolveException(T, made[0]!.id, {
-            status: "dismissed",
-            note: "seen",
+            status: 'dismissed',
+            note: 'seen',
           }),
-        );
-        expect(resolved.seq).toBe(made[0]!.seq);
-        const page = (afterSeq: number) =>
-          store.listExceptions({ tenantId: T, afterSeq, limit: 1 });
-        expect((await page(made[0]!.seq)).map((x) => x.id)).toEqual([
-          made[1]!.id,
-        ]);
-        expect((await page(made[1]!.seq)).map((x) => x.id)).toEqual([
-          made[2]!.id,
-        ]);
+        )
+        expect(resolved.seq).toBe(made[0]!.seq)
+        const page = (afterSeq: number) => store.listExceptions({ tenantId: T, afterSeq, limit: 1 })
+        expect((await page(made[0]!.seq)).map((x) => x.id)).toEqual([made[1]!.id])
+        expect((await page(made[1]!.seq)).map((x) => x.id)).toEqual([made[2]!.id])
         expect(
           (
             await store.listExceptions({
               tenantId: T,
-              code: "AMBIGUOUS_MATCH",
+              code: 'AMBIGUOUS_MATCH',
               afterSeq: made[0]!.seq,
             })
           ).map((x) => x.id),
-        ).toEqual([made[2]!.id]);
-      });
+        ).toEqual([made[2]!.id])
+      })
 
-      it("requires a subject, a known code and an existing referent", async () => {
-        const open = (n: NewException) =>
-          store.transaction((tx) => tx.openException(n));
-        await expect(
-          open({ tenantId: T, code: "WRONG_ASSET", detail: "x" }),
-        ).rejects.toBeInstanceOf(ValidationError);
+      it('requires a subject, a known code and an existing referent', async () => {
+        const open = (n: NewException) => store.transaction((tx) => tx.openException(n))
+        await expect(open({ tenantId: T, code: 'WRONG_ASSET', detail: 'x' })).rejects.toBeInstanceOf(ValidationError)
         await expect(
           open({
             tenantId: T,
-            code: "NOT_A_CODE" as "WRONG_ASSET",
+            code: 'NOT_A_CODE' as 'WRONG_ASSET',
             account: ACCOUNT,
-            detail: "x",
+            detail: 'x',
           }),
-        ).rejects.toBeInstanceOf(ValidationError);
+        ).rejects.toBeInstanceOf(ValidationError)
         await expect(
           open({
             tenantId: T,
-            code: "WRONG_ASSET",
-            movementId: "missing",
-            detail: "x",
+            code: 'WRONG_ASSET',
+            movementId: 'missing',
+            detail: 'x',
           }),
-        ).rejects.toBeInstanceOf(NotFoundError);
+        ).rejects.toBeInstanceOf(NotFoundError)
         const gap = await open({
           tenantId: T,
-          code: "SOURCE_GAP_DETECTED",
+          code: 'SOURCE_GAP_DETECTED',
           account: ACCOUNT,
-          detail: "ledgers 58762517..59501299 re-read with differences",
-        });
-        expect(gap.account).toBe(ACCOUNT);
-      });
+          detail: 'ledgers 58762517..59501299 re-read with differences',
+        })
+        expect(gap.account).toBe(ACCOUNT)
+      })
 
-      it("filters exceptions by movementId and expectationId with paging", async () => {
-        const m1 = await record();
-        const m2 = await record();
-        const exp = await expect10();
+      it('filters exceptions by movementId and expectationId with paging', async () => {
+        const m1 = await record()
+        const m2 = await record()
+        const exp = await expect10()
         const ex1 = await store.transaction((tx) =>
           tx.openException({
             tenantId: T,
-            code: "AMBIGUOUS_MATCH",
+            code: 'AMBIGUOUS_MATCH',
             movementId: m1.id,
-            detail: "m1-ex",
+            detail: 'm1-ex',
           }),
-        );
+        )
         const ex2 = await store.transaction((tx) =>
-          tx.openException({
-            tenantId: T,
-            code: "WRONG_ASSET",
-            movementId: m2.id,
-            expectationId: exp.id,
-            detail: "m2-exp-ex",
-          }),
-        );
+          tx.openException({ tenantId: T, code: 'WRONG_ASSET', movementId: m2.id, expectationId: exp.id, detail: 'm2-exp-ex' }),
+        )
         const ex3 = await store.transaction((tx) =>
           tx.openException({
             tenantId: T,
-            code: "OVERPAYMENT",
+            code: 'OVERPAYMENT',
             movementId: m1.id,
-            detail: "m1-ex2",
+            detail: 'm1-ex2',
           }),
-        );
+        )
 
         // Filter by movementId
         const byM1 = await store.listExceptions({
           tenantId: T,
           movementId: m1.id,
-        });
-        expect(byM1.map((e) => e.id)).toEqual([ex1.id, ex3.id]);
+        })
+        expect(byM1.map((e) => e.id)).toEqual([ex1.id, ex3.id])
 
         // Paging with movementId
         const page1 = await store.listExceptions({
           tenantId: T,
           movementId: m1.id,
           limit: 1,
-        });
-        expect(page1.map((e) => e.id)).toEqual([ex1.id]);
+        })
+        expect(page1.map((e) => e.id)).toEqual([ex1.id])
         const page2 = await store.listExceptions({
           tenantId: T,
           movementId: m1.id,
           afterSeq: ex1.seq,
           limit: 1,
-        });
-        expect(page2.map((e) => e.id)).toEqual([ex3.id]);
+        })
+        expect(page2.map((e) => e.id)).toEqual([ex3.id])
 
         // Filter by expectationId
         const byExp = await store.listExceptions({
           tenantId: T,
           expectationId: exp.id,
-        });
-        expect(byExp.map((e) => e.id)).toEqual([ex2.id]);
+        })
+        expect(byExp.map((e) => e.id)).toEqual([ex2.id])
 
         // Tenant isolation
-        expect(
-          await store.listExceptions({ tenantId: T2, movementId: m1.id }),
-        ).toEqual([]);
-        expect(
-          await store.listExceptions({ tenantId: T2, expectationId: exp.id }),
-        ).toEqual([]);
-      });
-    });
+        expect(await store.listExceptions({ tenantId: T2, movementId: m1.id })).toEqual([])
+        expect(await store.listExceptions({ tenantId: T2, expectationId: exp.id })).toEqual([])
+      })
+    })
 
-    describe("the event log", () => {
-      const events = async (tenantId = T) => store.listEvents({ tenantId });
-      type Data = Record<
-        string,
-        Record<string, unknown> | null | string | unknown[]
-      >;
+    describe('the event log', () => {
+      const events = async (tenantId = T) => store.listEvents({ tenantId })
+      type Data = Record<string, Record<string, unknown> | null | string | unknown[]>
 
-      it("writes one event per decision, in order, with the record as it was", async () => {
-        const e = await expect10();
-        const m1 = await record({ amount: usdc("4") });
-        const m2 = await record({ amount: usdc("6") });
+      it('writes one event per decision, in order, with the record as it was', async () => {
+        const e = await expect10()
+        const m1 = await record({ amount: usdc('4') })
+        const m2 = await record({ amount: usdc('6') })
         await store.transaction(async (tx) => {
-          await tx.allocate({
-            tenantId: T,
-            movementId: m1.id,
-            expectationId: e.id,
-            amount: usdc("4"),
-            strategy: "memo_text",
-            score: 0.85,
-          });
-          await tx.setDisposition(T, m1.id, "allocated");
-        });
+          await tx.allocate({ tenantId: T, movementId: m1.id, expectationId: e.id, amount: usdc('4'), strategy: 'memo_text', score: 0.85 })
+          await tx.setDisposition(T, m1.id, 'allocated')
+        })
         await store.transaction(async (tx) => {
-          await tx.allocate({
-            tenantId: T,
-            movementId: m2.id,
-            expectationId: e.id,
-            amount: usdc("6"),
-            strategy: "memo_text",
-          });
-          await tx.setDisposition(T, m2.id, "allocated");
-        });
-        const listed = await events();
+          await tx.allocate({ tenantId: T, movementId: m2.id, expectationId: e.id, amount: usdc('6'), strategy: 'memo_text' })
+          await tx.setDisposition(T, m2.id, 'allocated')
+        })
+        const listed = await events()
         expect(listed.map((x) => [x.type, x.subjectId])).toEqual([
-          ["expectation.created", e.id],
-          ["movement.recorded", m1.id],
-          ["movement.recorded", m2.id],
-          ["expectation.partially_paid", e.id],
-          ["movement.decided", m1.id],
-          ["expectation.settled", e.id],
-          ["movement.decided", m2.id],
-        ]);
-        expect(listed.map((x) => x.seq)).toEqual(
-          [...listed.map((x) => x.seq)].sort((a, b) => a - b),
-        );
-        expect(new Set(listed.map((x) => x.id)).size).toBe(7);
-        expect(
-          listed.every((x) => x.tenantId === T && x.createdAt instanceof Date),
-        ).toBe(true);
+          ['expectation.created', e.id],
+          ['movement.recorded', m1.id],
+          ['movement.recorded', m2.id],
+          ['expectation.partially_paid', e.id],
+          ['movement.decided', m1.id],
+          ['expectation.settled', e.id],
+          ['movement.decided', m2.id],
+        ])
+        expect(listed.map((x) => x.seq)).toEqual([...listed.map((x) => x.seq)].sort((a, b) => a - b))
+        expect(new Set(listed.map((x) => x.id)).size).toBe(7)
+        expect(listed.every((x) => x.tenantId === T && x.createdAt instanceof Date)).toBe(true)
 
-        const expCreated = listed[0]!.payload as Data;
+        const expCreated = listed[0]!.payload as Data
         expect(expCreated.expectation).toMatchObject({
           id: e.id,
-          status: "open",
-          amount: "10.0000000",
+          status: 'open',
+          amount: '10.0000000',
           asset: USDC,
-        });
-        const movRecorded1 = listed[1]!.payload as Data;
+        })
+        const movRecorded1 = listed[1]!.payload as Data
         expect(movRecorded1.movement).toMatchObject({
           id: m1.id,
-          disposition: "pending",
-          amount: "4.0000000",
-        });
-        const paid = listed[3]!.payload as Data;
-        expect(paid.expectation).toMatchObject({
-          id: e.id,
-          status: "partially_paid",
-          amount: "10.0000000",
-          asset: USDC,
-        });
-        expect(paid.allocation).toMatchObject({
-          movementId: m1.id,
-          amount: "4.0000000",
-          strategy: "memo_text",
-          score: 0.85,
-        });
-        const decided = listed[4]!.payload as Data;
-        expect(decided.previous).toBe("pending");
+          disposition: 'pending',
+          amount: '4.0000000',
+        })
+        const paid = listed[3]!.payload as Data
+        expect(paid.expectation).toMatchObject({ id: e.id, status: 'partially_paid', amount: '10.0000000', asset: USDC })
+        expect(paid.allocation).toMatchObject({ movementId: m1.id, amount: '4.0000000', strategy: 'memo_text', score: 0.85 })
+        const decided = listed[4]!.payload as Data
+        expect(decided.previous).toBe('pending')
         expect(decided.movement).toMatchObject({
           id: m1.id,
-          disposition: "allocated",
-          amount: "4.0000000",
-        });
-        expect(decided.allocations).toEqual([
-          expect.objectContaining({ expectationId: e.id, amount: "4.0000000" }),
-        ]);
-      });
+          disposition: 'allocated',
+          amount: '4.0000000',
+        })
+        expect(decided.allocations).toEqual([expect.objectContaining({ expectationId: e.id, amount: '4.0000000' })])
+      })
 
-      it("writes nothing for a decision that rolled back, or that changed nothing", async () => {
-        const m = await record();
+      it('writes nothing for a decision that rolled back, or that changed nothing', async () => {
+        const m = await record()
         await expect(
           store.transaction(async (tx) => {
             await tx.openException({
               tenantId: T,
-              code: "MEMO_MISSING",
+              code: 'MEMO_MISSING',
               movementId: m.id,
-              detail: "x",
-            });
-            await tx.setDisposition(T, m.id, "exception");
-            throw new Error("changed my mind");
+              detail: 'x',
+            })
+            await tx.setDisposition(T, m.id, 'exception')
+            throw new Error('changed my mind')
           }),
-        ).rejects.toThrow("changed my mind");
+        ).rejects.toThrow('changed my mind')
         expect(await events()).toEqual([
           expect.objectContaining({
-            type: "movement.recorded",
+            type: 'movement.recorded',
             subjectId: m.id,
           }),
-        ]);
+        ])
 
-        await store.transaction((tx) =>
-          tx.setDisposition(T, m.id, "ignored", "test payment"),
-        );
-        await store.transaction((tx) =>
-          tx.setDisposition(T, m.id, "ignored", "still a test payment"),
-        );
-        expect((await events()).map((x) => x.type)).toEqual([
-          "movement.recorded",
-          "movement.decided",
-        ]);
-      });
+        await store.transaction((tx) => tx.setDisposition(T, m.id, 'ignored', 'test payment'))
+        await store.transaction((tx) => tx.setDisposition(T, m.id, 'ignored', 'still a test payment'))
+        expect((await events()).map((x) => x.type)).toEqual(['movement.recorded', 'movement.decided'])
+      })
 
-      it("records exceptions opening and closing, and cancellations", async () => {
-        const m = await record();
+      it('records exceptions opening and closing, and cancellations', async () => {
+        const m = await record()
         const a = await store.transaction((tx) =>
           tx.openException({
             tenantId: T,
-            code: "AMBIGUOUS_MATCH",
+            code: 'AMBIGUOUS_MATCH',
             movementId: m.id,
-            detail: "two",
+            detail: 'two',
           }),
-        );
+        )
         const b = await store.transaction((tx) =>
           tx.openException({
             tenantId: T,
-            code: "MEMO_MISSING",
+            code: 'MEMO_MISSING',
             movementId: m.id,
-            detail: "none",
+            detail: 'none',
           }),
-        );
-        await store.transaction((tx) =>
-          tx.resolveException(T, a.id, { status: "resolved", note: "INV-2" }),
-        );
-        await store.transaction((tx) =>
-          tx.resolveException(T, b.id, { status: "dismissed", note: "noise" }),
-        );
-        const e = await expect10();
-        await store.transaction((tx) =>
-          tx.cancelExpectation(T, e.id, "customer withdrew"),
-        );
-        const listed = await events();
+        )
+        await store.transaction((tx) => tx.resolveException(T, a.id, { status: 'resolved', note: 'INV-2' }))
+        await store.transaction((tx) => tx.resolveException(T, b.id, { status: 'dismissed', note: 'noise' }))
+        const e = await expect10()
+        await store.transaction((tx) => tx.cancelExpectation(T, e.id, 'customer withdrew'))
+        const listed = await events()
         expect(listed.map((x) => [x.type, x.subjectId])).toEqual([
-          ["movement.recorded", m.id],
-          ["exception.opened", a.id],
-          ["exception.opened", b.id],
-          ["exception.resolved", a.id],
-          ["exception.dismissed", b.id],
-          ["expectation.created", e.id],
-          ["expectation.cancelled", e.id],
-        ]);
+          ['movement.recorded', m.id],
+          ['exception.opened', a.id],
+          ['exception.opened', b.id],
+          ['exception.resolved', a.id],
+          ['exception.dismissed', b.id],
+          ['expectation.created', e.id],
+          ['expectation.cancelled', e.id],
+        ])
         expect((listed[3]!.payload as Data).exception).toMatchObject({
-          status: "resolved",
-          resolutionNote: "INV-2",
-        });
-        expect((listed[6]!.payload as Data).allocation).toBeNull();
-      });
+          status: 'resolved',
+          resolutionNote: 'INV-2',
+        })
+        expect((listed[6]!.payload as Data).allocation).toBeNull()
+      })
 
-      it("pages within a tenant", async () => {
-        const m = await record();
-        for (const code of [
-          "MEMO_MISSING",
-          "MEMO_MALFORMED",
-          "WRONG_ASSET",
-        ] as const) {
+      it('pages within a tenant', async () => {
+        const m = await record()
+        for (const code of ['MEMO_MISSING', 'MEMO_MALFORMED', 'WRONG_ASSET'] as const) {
           await store.transaction((tx) =>
             tx.openException({
               tenantId: T,
@@ -1551,19 +1441,19 @@ export function describeStoreConformance(
               movementId: m.id,
               detail: code,
             }),
-          );
+          )
         }
         await store.transaction((tx) =>
           tx.openException({
             tenantId: T2,
-            code: "MEMO_MISSING",
+            code: 'MEMO_MISSING',
             account: ACCOUNT,
-            detail: "other",
+            detail: 'other',
           }),
-        );
-        const all = await events();
-        expect(all).toHaveLength(4);
-        expect(await events(T2)).toHaveLength(1);
+        )
+        const all = await events()
+        expect(all).toHaveLength(4)
+        expect(await events(T2)).toHaveLength(1)
         expect(
           (
             await store.listEvents({
@@ -1572,1474 +1462,1222 @@ export function describeStoreConformance(
               limit: 1,
             })
           ).map((x) => x.id),
-        ).toEqual([all[1]!.id]);
-        expect(
-          await store.listEvents({ tenantId: T, afterSeq: all[3]!.seq }),
-        ).toEqual([]);
-      });
+        ).toEqual([all[1]!.id])
+        expect(await store.listEvents({ tenantId: T, afterSeq: all[3]!.seq })).toEqual([])
+      })
 
-      it("writes events for new expectations, movements, and journal entries, and leaves none on rollback", async () => {
+      it('writes events for new expectations, movements, and journal entries, and leaves none on rollback', async () => {
         // Rollback leaves no events
         await expect(
           store.transaction(async (tx) => {
             await tx.insertExpectation({
               tenantId: T,
-              reference: "INV-RB",
+              reference: 'INV-RB',
               account: ACCOUNT,
-              amount: usdc("10"),
-            });
-            const { inserted } = await tx.insertMovements([
-              movement({ externalId: "ext-rb", amount: usdc("10") }),
-            ]);
+              amount: usdc('10'),
+            })
+            const { inserted } = await tx.insertMovements([movement({ externalId: 'ext-rb', amount: usdc('10') })])
             await tx.postJournalEntry({
               tenantId: T,
               movementId: inserted[0]!.id,
               postingNo: 1,
-              kind: "initial",
-              description: "Rollback test",
+              kind: 'initial',
+              description: 'Rollback test',
               lines: [
                 {
-                  account: "cash",
-                  role: "cash",
-                  side: "debit",
-                  amount: usdc("10"),
+                  account: 'cash',
+                  role: 'cash',
+                  side: 'debit',
+                  amount: usdc('10'),
                 },
                 {
-                  account: "unapplied",
-                  role: "unapplied",
-                  side: "credit",
-                  amount: usdc("10"),
+                  account: 'unapplied',
+                  role: 'unapplied',
+                  side: 'credit',
+                  amount: usdc('10'),
                 },
               ],
-            });
-            throw new Error("abort write");
+            })
+            throw new Error('abort write')
           }),
-        ).rejects.toThrow("abort write");
-        expect(await events()).toEqual([]);
+        ).rejects.toThrow('abort write')
+        expect(await events()).toEqual([])
 
         // Successful commit writes events with payloads
         const exp = await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "INV-OK",
+            reference: 'INV-OK',
             account: ACCOUNT,
-            amount: usdc("10"),
+            amount: usdc('10'),
           }),
-        );
+        )
         const { inserted } = await store.transaction((tx) =>
-          tx.insertMovements([
-            movement({ externalId: "ext-ok", amount: usdc("10") }),
-          ]),
-        );
-        const mov = inserted[0]!;
+          tx.insertMovements([movement({ externalId: 'ext-ok', amount: usdc('10') })]),
+        )
+        const mov = inserted[0]!
         const jEntry = await store.transaction((tx) =>
           tx.postJournalEntry({
             tenantId: T,
             movementId: mov.id,
             postingNo: 1,
-            kind: "initial",
-            description: "Post journal test",
+            kind: 'initial',
+            description: 'Post journal test',
             lines: [
               {
-                account: "cash",
-                role: "cash",
-                side: "debit",
-                amount: usdc("10"),
+                account: 'cash',
+                role: 'cash',
+                side: 'debit',
+                amount: usdc('10'),
               },
               {
-                account: "unapplied",
-                role: "unapplied",
-                side: "credit",
-                amount: usdc("10"),
+                account: 'unapplied',
+                role: 'unapplied',
+                side: 'credit',
+                amount: usdc('10'),
               },
             ],
           }),
-        );
+        )
 
-        const all = await events();
+        const all = await events()
         expect(all.map((x) => [x.type, x.subjectId])).toEqual([
-          ["expectation.created", exp.id],
-          ["movement.recorded", mov.id],
-          ["journal.posted", jEntry.id],
-        ]);
-        const p0 = all[0]!.payload as Data;
+          ['expectation.created', exp.id],
+          ['movement.recorded', mov.id],
+          ['journal.posted', jEntry.id],
+        ])
+        const p0 = all[0]!.payload as Data
         expect(p0.expectation).toMatchObject({
           id: exp.id,
-          reference: "INV-OK",
-        });
-        const p1 = all[1]!.payload as Data;
-        expect(p1.movement).toMatchObject({ id: mov.id, externalId: "ext-ok" });
-        const p2 = all[2]!.payload as Data;
+          reference: 'INV-OK',
+        })
+        const p1 = all[1]!.payload as Data
+        expect(p1.movement).toMatchObject({ id: mov.id, externalId: 'ext-ok' })
+        const p2 = all[2]!.payload as Data
         expect(p2.entry).toMatchObject({
           id: jEntry.id,
-          description: "Post journal test",
-        });
-      });
-    });
+          description: 'Post journal test',
+        })
+      })
+    })
 
     it.each([
-      ["a NUL", "a\0b"],
-      ["a lone surrogate", "a\ud800b"],
-    ])(
-      "refuses %s in any text it stores, whatever the database could hold",
-      async (_, nul) => {
-        const e = await expect10();
-        const m = await record();
-        const refused = (fn: (tx: StoreTx) => Promise<unknown>) =>
-          expect(store.transaction(fn)).rejects.toBeInstanceOf(ValidationError);
-        const base = {
+      ['a NUL', 'a\0b'],
+      ['a lone surrogate', 'a\ud800b'],
+    ])('refuses %s in any text it stores, whatever the database could hold', async (_, nul) => {
+      const e = await expect10()
+      const m = await record()
+      const refused = (fn: (tx: StoreTx) => Promise<unknown>) =>
+        expect(store.transaction(fn)).rejects.toBeInstanceOf(ValidationError)
+      const base = {
+        tenantId: T,
+        reference: 'R',
+        account: ACCOUNT,
+        amount: usdc('1'),
+      }
+      await refused((tx) => tx.insertExpectation({ ...base, reference: nul }))
+      await refused((tx) => tx.insertExpectation({ ...base, metadata: { note: nul } }))
+      await refused((tx) => tx.insertExpectation({ ...base, metadata: { [nul]: 'x' } }))
+      await refused((tx) => tx.cancelExpectation(T, e.id, nul))
+      await refused((tx) => tx.setDisposition(T, m.id, 'ignored', nul))
+      await refused((tx) =>
+        tx.openException({
           tenantId: T,
-          reference: "R",
-          account: ACCOUNT,
-          amount: usdc("1"),
-        };
-        await refused((tx) =>
-          tx.insertExpectation({ ...base, reference: nul }),
-        );
-        await refused((tx) =>
-          tx.insertExpectation({ ...base, metadata: { note: nul } }),
-        );
-        await refused((tx) =>
-          tx.insertExpectation({ ...base, metadata: { [nul]: "x" } }),
-        );
-        await refused((tx) => tx.cancelExpectation(T, e.id, nul));
-        await refused((tx) => tx.setDisposition(T, m.id, "ignored", nul));
-        await refused((tx) =>
-          tx.openException({
-            tenantId: T,
-            code: "MEMO_MISSING",
-            movementId: m.id,
-            detail: nul,
-          }),
-        );
-        await refused((tx) => tx.setCursor(CURSOR, nul));
-        const x = await store.transaction((tx) =>
-          tx.openException({
-            tenantId: T,
-            code: "MEMO_MISSING",
-            movementId: m.id,
-            detail: "x",
-          }),
-        );
-        await refused((tx) =>
-          tx.resolveException(T, x.id, { status: "resolved", note: nul }),
-        );
+          code: 'MEMO_MISSING',
+          movementId: m.id,
+          detail: nul,
+        }),
+      )
+      await refused((tx) => tx.setCursor(CURSOR, nul))
+      const x = await store.transaction((tx) =>
+        tx.openException({
+          tenantId: T,
+          code: 'MEMO_MISSING',
+          movementId: m.id,
+          detail: 'x',
+        }),
+      )
+      await refused((tx) => tx.resolveException(T, x.id, { status: 'resolved', note: nul }))
 
-        // A memo is a fact from the chain, and is kept exactly: NUL included.
-        const kept = await record({ memo: { type: "text", value: "a\0b" } });
-        expect((await store.getMovement(T, kept.id))!.memo).toEqual({
-          type: "text",
-          value: "a\0b",
-        });
-      },
-    );
+      // A memo is a fact from the chain, and is kept exactly: NUL included.
+      const kept = await record({ memo: { type: 'text', value: 'a\0b' } })
+      expect((await store.getMovement(T, kept.id))!.memo).toEqual({
+        type: 'text',
+        value: 'a\0b',
+      })
+    })
 
-    it("keeps half a character in a memo as U+FFFD, and a re-delivery of it is no conflict", async () => {
-      const m = movement({ memo: { type: "text", value: "a\ud800b" } });
-      const first = await store.transaction((tx) => tx.insertMovements([m]));
+    it('keeps half a character in a memo as U+FFFD, and a re-delivery of it is no conflict', async () => {
+      const m = movement({ memo: { type: 'text', value: 'a\ud800b' } })
+      const first = await store.transaction((tx) => tx.insertMovements([m]))
       expect(first.inserted[0]!.memo).toEqual({
-        type: "text",
-        value: "a\ufffdb",
-      });
-      expect((await store.getMovement(T, first.inserted[0]!.id))!.memo).toEqual(
-        { type: "text", value: "a\ufffdb" },
-      );
-      const again = await store.transaction((tx) => tx.insertMovements([m]));
-      expect(again.conflicts).toEqual([]);
-      expect(again.duplicates).toHaveLength(1);
-    });
+        type: 'text',
+        value: 'a\ufffdb',
+      })
+      expect((await store.getMovement(T, first.inserted[0]!.id))!.memo).toEqual({ type: 'text', value: 'a\ufffdb' })
+      const again = await store.transaction((tx) => tx.insertMovements([m]))
+      expect(again.conflicts).toEqual([])
+      expect(again.duplicates).toHaveLength(1)
+    })
 
-    it("validates write arguments that are not records", async () => {
-      const e = await expect10();
-      const m = await record();
-      const tx = <R>(fn: (t: StoreTx) => Promise<R>) => store.transaction(fn);
-      await expect(tx((t) => t.setCursor(CURSOR, ""))).rejects.toBeInstanceOf(
+    it('validates write arguments that are not records', async () => {
+      const e = await expect10()
+      const m = await record()
+      const tx = <R,>(fn: (t: StoreTx) => Promise<R>) => store.transaction(fn)
+      await expect(tx((t) => t.setCursor(CURSOR, ''))).rejects.toBeInstanceOf(ValidationError)
+      await expect(tx((t) => t.cancelExpectation(T, e.id, ' '))).rejects.toBeInstanceOf(ValidationError)
+      await expect(tx((t) => t.cancelExpectation(T, 'missing', 'x'))).rejects.toBeInstanceOf(NotFoundError)
+      await expect(tx((t) => t.setDisposition(T, m.id, 'done' as Disposition))).rejects.toBeInstanceOf(
         ValidationError,
-      );
+      )
+      await expect(tx((t) => t.setDisposition(T, 'missing', 'ignored', 'x'))).rejects.toBeInstanceOf(
+        NotFoundError,
+      )
       await expect(
-        tx((t) => t.cancelExpectation(T, e.id, " ")),
-      ).rejects.toBeInstanceOf(ValidationError);
-      await expect(
-        tx((t) => t.cancelExpectation(T, "missing", "x")),
-      ).rejects.toBeInstanceOf(NotFoundError);
-      await expect(
-        tx((t) => t.setDisposition(T, m.id, "done" as Disposition)),
-      ).rejects.toBeInstanceOf(ValidationError);
-      await expect(
-        tx((t) => t.setDisposition(T, "missing", "ignored", "x")),
-      ).rejects.toBeInstanceOf(NotFoundError);
-      await expect(
-        tx((t) =>
-          t.resolveException(T, "missing", { status: "resolved", note: "x" }),
-        ),
-      ).rejects.toBeInstanceOf(NotFoundError);
+        tx((t) => t.resolveException(T, 'missing', { status: 'resolved', note: 'x' })),
+      ).rejects.toBeInstanceOf(NotFoundError)
       const ex = await tx((t) =>
         t.openException({
           tenantId: T,
-          code: "MEMO_MISSING",
+          code: 'MEMO_MISSING',
           movementId: m.id,
-          detail: "x",
+          detail: 'x',
         }),
-      );
+      )
       await expect(
         tx((t) =>
           t.resolveException(T, ex.id, {
-            status: "open" as "resolved",
-            note: "x",
+            status: 'open' as 'resolved',
+            note: 'x',
           }),
         ),
-      ).rejects.toBeInstanceOf(ValidationError);
+      ).rejects.toBeInstanceOf(ValidationError)
       expect(await store.getException(T, ex.id)).toMatchObject({
-        status: "open",
-      });
-      expect(await store.getException(T2, ex.id)).toBeNull();
-    });
+        status: 'open',
+      })
+      expect(await store.getException(T2, ex.id)).toBeNull()
+    })
 
-    it("lets two reconcilers run at once without handling any movement twice", async () => {
+    it('lets two reconcilers run at once without handling any movement twice', async () => {
       const invoice = await store.transaction((tx) =>
         tx.insertExpectation({
           tenantId: T,
-          reference: "MUX-7",
+          reference: 'MUX-7',
           account: ACCOUNT,
-          amount: usdc("10"),
+          amount: usdc('10'),
           muxedId: 7n,
         }),
-      );
-      for (let i = 0; i < 6; i++)
-        await record({ muxedId: 7n, amount: usdc("2") });
-      const [a, b] = await Promise.all([
-        reconcile({ store, tenantId: T }),
-        reconcile({ store, tenantId: T }),
-      ]);
-      expect(a.errors).toEqual([]);
-      expect(b.errors).toEqual([]);
-      expect(a.processed + b.processed).toBe(6);
-      expect(a.skipped + b.skipped).toBe(6);
+      )
+      for (let i = 0; i < 6; i++) await record({ muxedId: 7n, amount: usdc('2') })
+      const [a, b] = await Promise.all([reconcile({ store, tenantId: T }), reconcile({ store, tenantId: T })])
+      expect(a.errors).toEqual([])
+      expect(b.errors).toEqual([])
+      expect(a.processed + b.processed).toBe(6)
+      expect(a.skipped + b.skipped).toBe(6)
       // Five payments of 2 settle the 10 owed; the sixth is a duplicate.
-      expect(
-        await store.listAllocations({ tenantId: T, expectationId: invoice.id }),
-      ).toHaveLength(5);
-      expect((await store.getExpectation(T, invoice.id))!.status).toBe(
-        "settled",
-      );
-      expect(
-        await store.listExceptions({ tenantId: T, code: "DUPLICATE_PAYMENT" }),
-      ).toHaveLength(1);
-      expect(
-        await store.listMovements({ tenantId: T, disposition: "pending" }),
-      ).toEqual([]);
+      expect(await store.listAllocations({ tenantId: T, expectationId: invoice.id })).toHaveLength(5)
+      expect((await store.getExpectation(T, invoice.id))!.status).toBe('settled')
+      expect(await store.listExceptions({ tenantId: T, code: 'DUPLICATE_PAYMENT' })).toHaveLength(1)
+      expect(await store.listMovements({ tenantId: T, disposition: 'pending' })).toEqual([])
       // Exactly one journal entry per payment, and the books balance.
-      expect(a.journalEntries + b.journalEntries).toBe(6);
-      const entries = await store.listJournalEntries({ tenantId: T });
-      expect(entries.map((e) => e.postingNo)).toEqual([1, 1, 1, 1, 1, 1]);
-      expect(new Set(entries.map((e) => e.movementId)).size).toBe(6);
+      expect(a.journalEntries + b.journalEntries).toBe(6)
+      const entries = await store.listJournalEntries({ tenantId: T })
+      expect(entries.map((e) => e.postingNo)).toEqual([1, 1, 1, 1, 1, 1])
+      expect(new Set(entries.map((e) => e.movementId)).size).toBe(6)
       const net = entries
         .flatMap((e) => e.lines)
-        .reduce(
-          (sum, l) => sum + (l.side === "debit" ? l.amount.raw : -l.amount.raw),
-          0n,
-        );
-      expect(net).toBe(0n);
+        .reduce((sum, l) => sum + (l.side === 'debit' ? l.amount.raw : -l.amount.raw), 0n)
+      expect(net).toBe(0n)
       // And exactly one event per decision: six movements, one partial payment, one settlement, one duplicate.
-      const events = await store.listEvents({ tenantId: T });
-      const decided = events
-        .filter((e) => e.type === "movement.decided")
-        .map((e) => e.subjectId);
-      expect(decided).toHaveLength(6);
-      expect(new Set(decided).size).toBe(6);
-      expect(
-        events.filter((e) => e.type === "expectation.partially_paid"),
-      ).toHaveLength(1);
-      expect(
-        events.filter((e) => e.type === "expectation.settled"),
-      ).toHaveLength(1);
-      expect(events.filter((e) => e.type === "exception.opened")).toHaveLength(
-        1,
-      );
-    });
+      const events = await store.listEvents({ tenantId: T })
+      const decided = events.filter((e) => e.type === 'movement.decided').map((e) => e.subjectId)
+      expect(decided).toHaveLength(6)
+      expect(new Set(decided).size).toBe(6)
+      expect(events.filter((e) => e.type === 'expectation.partially_paid')).toHaveLength(1)
+      expect(events.filter((e) => e.type === 'expectation.settled')).toHaveLength(1)
+      expect(events.filter((e) => e.type === 'exception.opened')).toHaveLength(1)
+    })
 
-    it("runs doctor() alongside reconcilers, and agrees with them once they finish", async () => {
+    it('runs doctor() alongside reconcilers, and agrees with them once they finish', async () => {
       await store.transaction((tx) =>
         tx.insertExpectation({
           tenantId: T,
-          reference: "MUX-8",
+          reference: 'MUX-8',
           account: ACCOUNT,
-          amount: usdc("10"),
+          amount: usdc('10'),
           muxedId: 8n,
         }),
-      );
-      for (let i = 0; i < 6; i++)
-        await record({ muxedId: 8n, amount: usdc("2") });
+      )
+      for (let i = 0; i < 6; i++) await record({ muxedId: 8n, amount: usdc('2') })
       const [during] = await Promise.all([
         doctor({ store, tenantId: T }),
         reconcile({ store, tenantId: T }),
         reconcile({ store, tenantId: T }),
-      ]);
-      expect(during.findings).toEqual([]);
-      const after = await doctor({ store, tenantId: T });
-      expect(after.findings).toEqual([]);
+      ])
+      expect(during.findings).toEqual([])
+      const after = await doctor({ store, tenantId: T })
+      expect(after.findings).toEqual([])
       expect(after.movements.byDisposition).toMatchObject({
         allocated: 5,
         exception: 1,
         pending: 0,
-      });
-      expect(
-        after.journal.totals.map((t) => t.debits.equals(t.credits)),
-      ).toEqual([true]);
-    });
+      })
+      expect(after.journal.totals.map((t) => t.debits.equals(t.credits))).toEqual([true])
+    })
 
-    describe("expectation amendments (conformance)", () => {
-      it("amends mutable fields on open and part-paid expectations and preserves identity", async () => {
+    describe('expectation amendments (conformance)', () => {
+      it('amends mutable fields on open and part-paid expectations and preserves identity', async () => {
         const open = await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "AMEND-OPEN",
+            reference: 'AMEND-OPEN',
             account: ACCOUNT,
-            amount: usdc("10"),
-            metadata: { tier: "old" },
+            amount: usdc('10'),
+            metadata: { tier: 'old' },
           }),
-        );
+        )
         const changed = await store.transaction((tx) =>
           tx.amendExpectation(
             T,
             open.id,
             {
-              amount: usdc("12"),
+              amount: usdc('12'),
               muxedId: 42n,
-              memo: { type: "text", value: "AMEND-OPEN" },
+              memo: { type: 'text', value: 'AMEND-OPEN' },
               payers: [PAYER],
-              dueAt: new Date("2026-10-20T00:00:00Z"),
-              expiresAt: new Date("2026-11-20T00:00:00Z"),
-              metadata: { tier: "gold" },
+              dueAt: new Date('2026-10-20T00:00:00Z'),
+              expiresAt: new Date('2026-11-20T00:00:00Z'),
+              metadata: { tier: 'gold' },
             },
-            "open change",
+            'open change',
           ),
-        );
+        )
         expect(changed).toMatchObject({
           id: open.id,
-          reference: "AMEND-OPEN",
+          reference: 'AMEND-OPEN',
           account: ACCOUNT,
-          direction: "credit",
-          status: "open",
+          direction: 'credit',
+          status: 'open',
           muxedId: 42n,
-          memo: { type: "text", value: "AMEND-OPEN" },
+          memo: { type: 'text', value: 'AMEND-OPEN' },
           payers: [PAYER],
-          metadata: { tier: "gold" },
-        });
-        expect(changed.amount.toString()).toBe("12.0000000");
-        expect(changed.amount.asset).toBe(open.amount.asset);
-        expect(changed.amount.decimals).toBe(open.amount.decimals);
-        expect(changed.dueAt).toEqual(new Date("2026-10-20T00:00:00Z"));
-        expect(changed.expiresAt).toEqual(new Date("2026-11-20T00:00:00Z"));
-        expect(open.muxedId).toBeNull();
+          metadata: { tier: 'gold' },
+        })
+        expect(changed.amount.toString()).toBe('12.0000000')
+        expect(changed.amount.asset).toBe(open.amount.asset)
+        expect(changed.amount.decimals).toBe(open.amount.decimals)
+        expect(changed.dueAt).toEqual(new Date('2026-10-20T00:00:00Z'))
+        expect(changed.expiresAt).toEqual(new Date('2026-11-20T00:00:00Z'))
+        expect(open.muxedId).toBeNull()
 
-        const part = await expect10("AMEND-PART");
-        const m = await record({ amount: usdc("4") });
+        const part = await expect10('AMEND-PART')
+        const m = await record({ amount: usdc('4') })
         await store.transaction((tx) =>
           tx.allocate({
             tenantId: T,
             movementId: m.id,
             expectationId: part.id,
-            amount: usdc("4"),
-            strategy: "manual",
+            amount: usdc('4'),
+            strategy: 'manual',
           }),
-        );
-        expect((await store.getExpectation(T, part.id))!.status).toBe(
-          "partially_paid",
-        );
+        )
+        expect((await store.getExpectation(T, part.id))!.status).toBe('partially_paid')
         const partChanged = await store.transaction((tx) =>
           tx.amendExpectation(
             T,
             part.id,
             {
-              amount: usdc("8"),
+              amount: usdc('8'),
               muxedId: 7n,
-              memo: { type: "id", value: 7n },
+              memo: { type: 'id', value: 7n },
               payers: [PAYER],
-              metadata: { k: "v" },
+              metadata: { k: 'v' },
             },
-            "part change",
+            'part change',
           ),
-        );
+        )
         expect(partChanged).toMatchObject({
-          reference: "AMEND-PART",
+          reference: 'AMEND-PART',
           account: ACCOUNT,
-          direction: "credit",
-          status: "partially_paid",
+          direction: 'credit',
+          status: 'partially_paid',
           muxedId: 7n,
-          memo: { type: "id", value: 7n },
+          memo: { type: 'id', value: 7n },
           payers: [PAYER],
-          metadata: { k: "v" },
-        });
-        expect(partChanged.amount.toString()).toBe("8.0000000");
-        expect(partChanged.amount.asset).toBe(part.amount.asset);
-        expect(partChanged.amount.decimals).toBe(part.amount.decimals);
-      });
+          metadata: { k: 'v' },
+        })
+        expect(partChanged.amount.toString()).toBe('8.0000000')
+        expect(partChanged.amount.asset).toBe(part.amount.asset)
+        expect(partChanged.amount.decimals).toBe(part.amount.decimals)
+      })
 
-      it("enforces amendment constraints and records expectation.amended", async () => {
-        const e = await expect10("AMEND-C");
-        const m = await record({ amount: usdc("4") });
+      it('enforces amendment constraints and records expectation.amended', async () => {
+        const e = await expect10('AMEND-C')
+        const m = await record({ amount: usdc('4') })
         await store.transaction((tx) =>
           tx.allocate({
             tenantId: T,
             movementId: m.id,
             expectationId: e.id,
-            amount: usdc("4"),
-            strategy: "manual",
+            amount: usdc('4'),
+            strategy: 'manual',
           }),
-        );
+        )
         await expect(
-          store.transaction((tx) =>
-            tx.amendExpectation(T, e.id, { amount: usdc("3") }, "too low"),
-          ),
+          store.transaction((tx) => tx.amendExpectation(T, e.id, { amount: usdc('3') }, 'too low')),
         ).rejects.toMatchObject({
-          name: "ConstraintError",
-          constraint: "amendment_below_allocated",
-        });
-        const settled = await store.transaction((tx) =>
-          tx.amendExpectation(T, e.id, { amount: usdc("4") }, "settle"),
-        );
-        expect(settled.status).toBe("settled");
-        expect(settled.amount.toString()).toBe("4.0000000");
+          name: 'ConstraintError',
+          constraint: 'amendment_below_allocated',
+        })
+        const settled = await store.transaction((tx) => tx.amendExpectation(T, e.id, { amount: usdc('4') }, 'settle'))
+        expect(settled.status).toBe('settled')
+        expect(settled.amount.toString()).toBe('4.0000000')
 
         await expect(
-          store.transaction((tx) =>
-            tx.amendExpectation(T, e.id, { metadata: { x: "y" } }, "late"),
-          ),
+          store.transaction((tx) => tx.amendExpectation(T, e.id, { metadata: { x: 'y' } }, 'late')),
         ).rejects.toMatchObject({
-          name: "ConstraintError",
-          constraint: "expectation_not_amendable",
-        });
+          name: 'ConstraintError',
+          constraint: 'expectation_not_amendable',
+        })
 
-        const c = await expect10("AMEND-X");
-        await store.transaction((tx) => tx.cancelExpectation(T, c.id, "void"));
+        const c = await expect10('AMEND-X')
+        await store.transaction((tx) => tx.cancelExpectation(T, c.id, 'void'))
         await expect(
-          store.transaction((tx) =>
-            tx.amendExpectation(T, c.id, { metadata: { x: "y" } }, "late"),
-          ),
+          store.transaction((tx) => tx.amendExpectation(T, c.id, { metadata: { x: 'y' } }, 'late')),
         ).rejects.toMatchObject({
-          name: "ConstraintError",
-          constraint: "expectation_not_amendable",
-        });
+          name: 'ConstraintError',
+          constraint: 'expectation_not_amendable',
+        })
 
-        const v = await expect10("AMEND-V");
+        const v = await expect10('AMEND-V')
+        await expect(store.transaction((tx) => tx.amendExpectation(T, v.id, {}, 'reason'))).rejects.toBeInstanceOf(
+          ValidationError,
+        )
         await expect(
-          store.transaction((tx) => tx.amendExpectation(T, v.id, {}, "reason")),
-        ).rejects.toBeInstanceOf(ValidationError);
+          store.transaction((tx) => tx.amendExpectation(T, v.id, { metadata: { a: 'b' } }, '')),
+        ).rejects.toBeInstanceOf(ValidationError)
         await expect(
-          store.transaction((tx) =>
-            tx.amendExpectation(T, v.id, { metadata: { a: "b" } }, ""),
-          ),
-        ).rejects.toBeInstanceOf(ValidationError);
-        await expect(
-          store.transaction((tx) =>
-            tx.amendExpectation(T, v.id, { metadata: { a: "b" } }, "   "),
-          ),
-        ).rejects.toBeInstanceOf(ValidationError);
+          store.transaction((tx) => tx.amendExpectation(T, v.id, { metadata: { a: 'b' } }, '   ')),
+        ).rejects.toBeInstanceOf(ValidationError)
 
-        const ev = await expect10("AMEND-E");
-        const before = await store.getExpectation(T, ev.id);
-        await store.transaction((tx) =>
-          tx.amendExpectation(
-            T,
-            ev.id,
-            { amount: usdc("11"), metadata: { n: "1" } },
-            "because",
-          ),
-        );
-        const events = await store.listEvents({ tenantId: T });
-        const amended = events.filter(
-          (x) => x.type === "expectation.amended" && x.subjectId === ev.id,
-        );
-        expect(amended).toHaveLength(1);
+        const ev = await expect10('AMEND-E')
+        const before = await store.getExpectation(T, ev.id)
+        await store.transaction((tx) => tx.amendExpectation(T, ev.id, { amount: usdc('11'), metadata: { n: '1' } }, 'because'))
+        const events = await store.listEvents({ tenantId: T })
+        const amended = events.filter((x) => x.type === 'expectation.amended' && x.subjectId === ev.id)
+        expect(amended).toHaveLength(1)
         const payload = amended[0]!.payload as {
-          expectation?: unknown;
-          previous?: unknown;
-          reason?: unknown;
-        };
-        expect(payload.reason).toBe("because");
+          expectation?: unknown
+          previous?: unknown
+          reason?: unknown
+        }
+        expect(payload.reason).toBe('because')
         expect(payload.expectation).toMatchObject({
           id: ev.id,
-          reference: "AMEND-E",
-          amount: "11.0000000",
-        });
+          reference: 'AMEND-E',
+          amount: '11.0000000',
+        })
         expect(payload.previous).toMatchObject({
           id: ev.id,
-          reference: "AMEND-E",
+          reference: 'AMEND-E',
           amount: before!.amount.toString(),
-        });
-      });
-    });
+        })
+      })
+    })
 
-    describe("muxed ids (conformance)", () => {
-      it("enforces uniqueness per tenant and account and scopes issue sequentially", async () => {
+    describe('muxed ids (conformance)', () => {
+      it('enforces uniqueness per tenant and account and scopes issue sequentially', async () => {
         await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "MX-1",
+            reference: 'MX-1',
             account: ACCOUNT,
-            amount: usdc("1"),
+            amount: usdc('1'),
             muxedId: 9n,
           }),
-        );
+        )
         await expect(
           store.transaction((tx) =>
-            tx.insertExpectation({
-              tenantId: T,
-              reference: "MX-DUP",
-              account: ACCOUNT,
-              amount: usdc("1"),
-              muxedId: 9n,
-            }),
+            tx.insertExpectation({ tenantId: T, reference: 'MX-DUP', account: ACCOUNT, amount: usdc('1'), muxedId: 9n }),
           ),
         ).rejects.toMatchObject({
-          name: "ConstraintError",
-          constraint: "expectation_muxed_id_unique",
-        });
+          name: 'ConstraintError',
+          constraint: 'expectation_muxed_id_unique',
+        })
         await expect(
           store.transaction((tx) =>
-            tx.insertExpectation({
-              tenantId: T,
-              reference: "MX-OTHER",
-              account: OTHER_ACCOUNT,
-              amount: usdc("1"),
-              muxedId: 9n,
-            }),
+            tx.insertExpectation({ tenantId: T, reference: 'MX-OTHER', account: OTHER_ACCOUNT, amount: usdc('1'), muxedId: 9n }),
           ),
-        ).resolves.toMatchObject({ muxedId: 9n });
+        ).resolves.toMatchObject({ muxedId: 9n })
         await expect(
           store.transaction((tx) =>
-            tx.insertExpectation({
-              tenantId: T2,
-              reference: "MX-T2",
-              account: ACCOUNT,
-              amount: usdc("1"),
-              muxedId: 9n,
-            }),
+            tx.insertExpectation({ tenantId: T2, reference: 'MX-T2', account: ACCOUNT, amount: usdc('1'), muxedId: 9n }),
           ),
-        ).resolves.toMatchObject({ muxedId: 9n });
+        ).resolves.toMatchObject({ muxedId: 9n })
 
         const i1 = await store.transaction((tx) =>
-          tx.insertExpectation({
-            tenantId: T,
-            reference: "MX-I1",
-            account: ACCOUNT,
-            amount: usdc("1"),
-            muxedId: "issue",
-          }),
-        );
+          tx.insertExpectation({ tenantId: T, reference: 'MX-I1', account: ACCOUNT, amount: usdc('1'), muxedId: 'issue' }),
+        )
         await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "MX-7",
+            reference: 'MX-7',
             account: ACCOUNT,
-            amount: usdc("1"),
+            amount: usdc('1'),
             muxedId: 7n,
           }),
-        );
+        )
         const i2 = await store.transaction((tx) =>
-          tx.insertExpectation({
-            tenantId: T,
-            reference: "MX-I2",
-            account: ACCOUNT,
-            amount: usdc("1"),
-            muxedId: "issue",
-          }),
-        );
+          tx.insertExpectation({ tenantId: T, reference: 'MX-I2', account: ACCOUNT, amount: usdc('1'), muxedId: 'issue' }),
+        )
         const iOther = await store.transaction((tx) =>
-          tx.insertExpectation({
-            tenantId: T,
-            reference: "MX-OA",
-            account: OTHER_ACCOUNT,
-            amount: usdc("1"),
-            muxedId: "issue",
-          }),
-        );
+          tx.insertExpectation({ tenantId: T, reference: 'MX-OA', account: OTHER_ACCOUNT, amount: usdc('1'), muxedId: 'issue' }),
+        )
         const iTenant = await store.transaction((tx) =>
-          tx.insertExpectation({
-            tenantId: T2,
-            reference: "MX-OT",
-            account: ACCOUNT,
-            amount: usdc("1"),
-            muxedId: "issue",
-          }),
-        );
-        expect(i1.muxedId).toBe(10n);
-        expect(i2.muxedId).toBe(11n);
-        expect(iOther.muxedId).toBe(10n);
-        expect(iTenant.muxedId).toBe(10n);
-      });
+          tx.insertExpectation({ tenantId: T2, reference: 'MX-OT', account: ACCOUNT, amount: usdc('1'), muxedId: 'issue' }),
+        )
+        expect(i1.muxedId).toBe(10n)
+        expect(i2.muxedId).toBe(11n)
+        expect(iOther.muxedId).toBe(10n)
+        expect(iTenant.muxedId).toBe(10n)
+      })
 
-      it("rejects issuing past uint64 max and concurrent issue gives distinct ids", async () => {
+      it('rejects issuing past uint64 max and concurrent issue gives distinct ids', async () => {
         await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "MX-MAX",
+            reference: 'MX-MAX',
             account: ACCOUNT,
-            amount: usdc("1"),
+            amount: usdc('1'),
             muxedId: 2n ** 64n - 1n,
           }),
-        );
+        )
         const overflow = store.transaction((tx) =>
-          tx.insertExpectation({
-            tenantId: T,
-            reference: "MX-OVER",
-            account: ACCOUNT,
-            amount: usdc("1"),
-            muxedId: "issue",
-          }),
-        );
+          tx.insertExpectation({ tenantId: T, reference: 'MX-OVER', account: ACCOUNT, amount: usdc('1'), muxedId: 'issue' }),
+        )
         await expect(overflow).rejects.toSatisfy(
-          (e: unknown) =>
-            e instanceof ValidationError || e instanceof ConstraintError,
-        );
+          (e: unknown) => e instanceof ValidationError || e instanceof ConstraintError,
+        )
 
         const [a, b] = await Promise.all([
           store.transaction((tx) =>
-            tx.insertExpectation({
-              tenantId: T,
-              reference: "MX-C1",
-              account: OTHER_ACCOUNT,
-              amount: usdc("1"),
-              muxedId: "issue",
-            }),
+            tx.insertExpectation({ tenantId: T, reference: 'MX-C1', account: OTHER_ACCOUNT, amount: usdc('1'), muxedId: 'issue' }),
           ),
           store.transaction((tx) =>
-            tx.insertExpectation({
-              tenantId: T,
-              reference: "MX-C2",
-              account: OTHER_ACCOUNT,
-              amount: usdc("1"),
-              muxedId: "issue",
-            }),
+            tx.insertExpectation({ tenantId: T, reference: 'MX-C2', account: OTHER_ACCOUNT, amount: usdc('1'), muxedId: 'issue' }),
           ),
-        ]);
-        expect(a.muxedId).not.toBeNull();
-        expect(b.muxedId).not.toBeNull();
-        expect(a.muxedId).not.toBe(b.muxedId);
-      });
-    });
+        ])
+        expect(a.muxedId).not.toBeNull()
+        expect(b.muxedId).not.toBeNull()
+        expect(a.muxedId).not.toBe(b.muxedId)
+      })
+    })
 
-    describe("amendment racing allocation", () => {
-      it("keeps expectation amount, status, allocations and events consistent", async () => {
-        const e = await expect10("RACE-1");
-        const m = await record({ amount: usdc("10") });
+    describe('amendment racing allocation', () => {
+      it('keeps expectation amount, status, allocations and events consistent', async () => {
+        const e = await expect10('RACE-1')
+        const m = await record({ amount: usdc('10') })
         const results = await Promise.allSettled([
-          store.transaction((tx) =>
-            tx.amendExpectation(T, e.id, { amount: usdc("5") }, "down"),
-          ),
+          store.transaction((tx) => tx.amendExpectation(T, e.id, { amount: usdc('5') }, 'down')),
           store.transaction((tx) =>
             tx.allocate({
               tenantId: T,
               movementId: m.id,
               expectationId: e.id,
-              amount: usdc("10"),
-              strategy: "manual",
+              amount: usdc('10'),
+              strategy: 'manual',
             }),
           ),
-        ]);
-        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-        expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
-        const final = await store.getExpectation(T, e.id);
+        ])
+        expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+        expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1)
+        const final = await store.getExpectation(T, e.id)
         const allocations = await store.listAllocations({
           tenantId: T,
           expectationId: e.id,
-        });
-        const total = allocations.reduce((sum, a) => sum + a.amount.raw, 0n);
-        expect(total <= final!.amount.raw).toBe(true);
+        })
+        const total = allocations.reduce((sum, a) => sum + a.amount.raw, 0n)
+        expect(total <= final!.amount.raw).toBe(true)
         if (total === 0n) {
-          expect(final!.amount.toString()).toBe("5.0000000");
-          expect(final!.status).toBe("open");
+          expect(final!.amount.toString()).toBe('5.0000000')
+          expect(final!.status).toBe('open')
         } else {
-          expect(total).toBe(final!.amount.raw);
-          expect(final!.amount.toString()).toBe("10.0000000");
-          expect(final!.status).toBe("settled");
+          expect(total).toBe(final!.amount.raw)
+          expect(final!.amount.toString()).toBe('10.0000000')
+          expect(final!.status).toBe('settled')
         }
-        const events = (await store.listEvents({ tenantId: T })).filter(
-          (x) => x.subjectId === e.id,
-        );
-        const amended = events.filter(
-          (x) => x.type === "expectation.amended",
-        ).length;
-        const paid = events.filter(
-          (x) =>
-            x.type === "expectation.partially_paid" ||
-            x.type === "expectation.settled",
-        ).length;
-        expect(amended <= 1).toBe(true);
-        expect(paid <= 1).toBe(true);
+        const events = (await store.listEvents({ tenantId: T })).filter((x) => x.subjectId === e.id)
+        const amended = events.filter((x) => x.type === 'expectation.amended').length
+        const paid = events.filter((x) => x.type === 'expectation.partially_paid' || x.type === 'expectation.settled').length
+        expect(amended <= 1).toBe(true)
+        expect(paid <= 1).toBe(true)
         if (allocations.length === 0) {
-          expect(amended).toBe(1);
-          expect(paid).toBe(0);
+          expect(amended).toBe(1)
+          expect(paid).toBe(0)
         } else {
-          expect(amended).toBe(0);
-          expect(paid).toBe(1);
+          expect(amended).toBe(0)
+          expect(paid).toBe(1)
         }
-      });
-    });
+      })
+    })
 
-    describe("sweeping expired expectations", () => {
-      it("raises EXPECTATION_EXPIRED once for unpaid expired expectations only", async () => {
-        const asOf = new Date("2026-12-01T00:00:00Z");
-        const past = new Date("2026-11-01T00:00:00Z");
+    describe('sweeping expired expectations', () => {
+      it('raises EXPECTATION_EXPIRED once for unpaid expired expectations only', async () => {
+        const asOf = new Date('2026-12-01T00:00:00Z')
+        const past = new Date('2026-11-01T00:00:00Z')
         const open = await store.transaction((tx) =>
-          tx.insertExpectation({
-            tenantId: T,
-            reference: "EXP-OPEN",
-            account: ACCOUNT,
-            amount: usdc("10"),
-            expiresAt: past,
-          }),
-        );
+          tx.insertExpectation({ tenantId: T, reference: 'EXP-OPEN', account: ACCOUNT, amount: usdc('10'), expiresAt: past }),
+        )
         const part = await store.transaction((tx) =>
-          tx.insertExpectation({
-            tenantId: T,
-            reference: "EXP-PART",
-            account: ACCOUNT,
-            amount: usdc("10"),
-            expiresAt: past,
-          }),
-        );
+          tx.insertExpectation({ tenantId: T, reference: 'EXP-PART', account: ACCOUNT, amount: usdc('10'), expiresAt: past }),
+        )
         const settled = await store.transaction((tx) =>
-          tx.insertExpectation({
-            tenantId: T,
-            reference: "EXP-SET",
-            account: ACCOUNT,
-            amount: usdc("10"),
-            expiresAt: past,
-          }),
-        );
-        const m1 = await record({ amount: usdc("4") });
+          tx.insertExpectation({ tenantId: T, reference: 'EXP-SET', account: ACCOUNT, amount: usdc('10'), expiresAt: past }),
+        )
+        const m1 = await record({ amount: usdc('4') })
         await store.transaction((tx) =>
-          tx.allocate({
-            tenantId: T,
-            movementId: m1.id,
-            expectationId: part.id,
-            amount: usdc("4"),
-            strategy: "manual",
-          }),
-        );
-        const m2 = await record({ amount: usdc("10") });
+          tx.allocate({ tenantId: T, movementId: m1.id, expectationId: part.id, amount: usdc('4'), strategy: 'manual' }),
+        )
+        const m2 = await record({ amount: usdc('10') })
         await store.transaction((tx) =>
-          tx.allocate({
-            tenantId: T,
-            movementId: m2.id,
-            expectationId: settled.id,
-            amount: usdc("10"),
-            strategy: "manual",
-          }),
-        );
-        const first = await sweepExpectations({ store, tenantId: T, asOf });
-        expect(first.scanned).toBe(2);
-        expect(first.expired).toBe(2);
-        const raised = await store.listExceptions({
-          tenantId: T,
-          code: "EXPECTATION_EXPIRED",
-        });
-        expect(raised.map((x) => x.expectationId).sort()).toEqual(
-          [open.id, part.id].sort(),
-        );
-        const second = await sweepExpectations({ store, tenantId: T, asOf });
-        expect(second.expired).toBe(0);
+          tx.allocate({ tenantId: T, movementId: m2.id, expectationId: settled.id, amount: usdc('10'), strategy: 'manual' }),
+        )
+        const first = await sweepExpectations({ store, tenantId: T, asOf })
+        expect(first.scanned).toBe(2)
+        expect(first.expired).toBe(2)
+        const raised = await store.listExceptions({ tenantId: T, code: 'EXPECTATION_EXPIRED' })
+        expect(raised.find((x) => x.expectationId === part.id)?.amount).toEqual(usdc('6'))
+        expect(raised.map((x) => x.expectationId).sort()).toEqual([open.id, part.id].sort())
+        const second = await sweepExpectations({ store, tenantId: T, asOf })
+        expect(second.expired).toBe(0)
         expect(
           await store.listExceptions({
             tenantId: T,
-            code: "EXPECTATION_EXPIRED",
+            code: 'EXPECTATION_EXPIRED',
           }),
-        ).toHaveLength(2);
-      });
+        ).toHaveLength(2)
+      })
 
-      it("raises only one expiry when two sweeps race", async () => {
-        const asOf = new Date("2026-12-01T00:00:00Z");
+      for (const action of ['settle', 'cancel', 'extend', 'clear'] as const) {
+        it('resolves an expiry on ' + action, async () => {
+          const e = await store.transaction(tx => tx.insertExpectation({
+            tenantId: T, reference: 'EXP', account: ACCOUNT, amount: usdc('10'), expiresAt: new Date('2026-01-01'),
+          }))
+          const sweep = () => sweepExpectations({ store, tenantId: T, asOf: new Date('2026-03-01') })
+          expect((await sweep()).expired).toBe(1)
+          if (action === 'settle') {
+            const m = await record({ amount: e.amount })
+            await store.transaction(tx => tx.allocate({
+              tenantId: T, movementId: m.id, expectationId: e.id, amount: e.amount, strategy: 'manual',
+            }))
+          } else if (action === 'cancel') {
+            await store.transaction(tx => tx.cancelExpectation(T, e.id, 'void'))
+          } else {
+            const expiresAt = action === 'clear' ? null : new Date('2026-02-01')
+            await store.transaction(tx => tx.amendExpectation(T, e.id, { expiresAt }, 'change expiry'))
+          }
+          const [old] = await store.listExceptions({ tenantId: T, expectationId: e.id })
+          expect(old?.status).toBe('resolved')
+          expect(await store.listEvents({ tenantId: T })).toContainEqual(
+            expect.objectContaining({ type: 'exception.resolved', subjectId: old!.id }),
+          )
+          expect((await sweep()).expired).toBe(action === 'extend' ? 1 : 0)
+          if (action === 'extend') {
+            const [fresh] = await store.listExceptions({ tenantId: T, expectationId: e.id, status: 'open' })
+            await store.transaction(tx => tx.resolveException(T, fresh!.id, { status: 'dismissed', note: 'accepted' }))
+            expect((await sweep()).expired).toBe(0)
+          }
+        })
+      }
+
+      it('leaves no open expiry when payment races the sweep', async () => {
+        const e = await store.transaction(tx => tx.insertExpectation({
+          tenantId: T, reference: 'EXP', account: ACCOUNT, amount: usdc('10'), expiresAt: new Date('2026-01-01'),
+        }))
+        const m = await record({ amount: e.amount })
+        const [result] = await Promise.all([
+          sweepExpectations({ store, tenantId: T, asOf: new Date('2026-03-01') }),
+          store.transaction(tx => tx.allocate({
+            tenantId: T, movementId: m.id, expectationId: e.id, amount: e.amount, strategy: 'manual',
+          })),
+        ])
+        expect(result.errors).toEqual([])
+        expect(await store.listExceptions({ tenantId: T, expectationId: e.id, status: 'open' })).toEqual([])
+      })
+
+      it('raises only one expiry when two sweeps race', async () => {
+        const asOf = new Date('2026-12-01T00:00:00Z')
         const e = await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "EXP-RACE",
+            reference: 'EXP-RACE',
             account: ACCOUNT,
-            amount: usdc("10"),
-            expiresAt: new Date("2026-11-01T00:00:00Z"),
+            amount: usdc('10'),
+            expiresAt: new Date('2026-11-01T00:00:00Z'),
           }),
-        );
+        )
         const [first, second] = await Promise.all([
           sweepExpectations({ store, tenantId: T, asOf }),
           sweepExpectations({ store, tenantId: T, asOf }),
-        ]);
-        expect(first.expired + second.expired).toBe(1);
+        ])
+        expect(first.expired + second.expired).toBe(1)
         expect(
           await store.listExceptions({
             tenantId: T,
             expectationId: e.id,
-            code: "EXPECTATION_EXPIRED",
+            code: 'EXPECTATION_EXPIRED',
           }),
-        ).toHaveLength(1);
-      });
-    });
+        ).toHaveLength(1)
+      })
+    })
 
-    describe("webhook delivery status and replay", () => {
-      const AT = new Date("2026-11-01T12:00:00Z");
+    describe('webhook delivery status and replay', () => {
+      const AT = new Date('2026-11-01T12:00:00Z')
       const makeEvent = () =>
         store.transaction((tx) =>
           tx.openException({
             tenantId: T,
-            code: "MEMO_MISSING",
+            code: 'MEMO_MISSING',
             account: ACCOUNT,
             detail: `delivery-${++counter}`,
           }),
-        );
+        )
       const attempt = (over: Partial<NewDeliveryAttempt> = {}) =>
         store.transaction((tx) =>
           tx.recordDeliveryAttempt({
             tenantId: T,
-            consumer: "webhook",
-            eventId: "event-1",
+            consumer: 'webhook',
+            eventId: 'event-1',
             eventSeq: 1,
             at: AT,
             httpStatus: 200,
             error: null,
             durationMs: 12,
-            outcome: "success",
+            outcome: 'success',
             ...over,
           }),
-        );
+        )
 
-      it("keeps a bounded per-consumer attempt log, newest first, isolated by tenant", async () => {
-        const ok = await attempt();
-        const httpFailure = await attempt({
-          eventId: "event-2",
-          eventSeq: 2,
-          httpStatus: 503,
-          error: "HTTP 503",
-          outcome: "failure",
-        });
-        const transportFailure = await attempt({
-          eventId: "event-2",
-          eventSeq: 2,
-          httpStatus: null,
-          error: "fetch failed",
-          outcome: "failure",
-        });
-        await attempt({ tenantId: T2 });
-        await attempt({ consumer: "backup" });
+      it('keeps a bounded per-consumer attempt log, newest first, isolated by tenant', async () => {
+        const ok = await attempt()
+        const httpFailure = await attempt({ eventId: 'event-2', eventSeq: 2, httpStatus: 503, error: 'HTTP 503', outcome: 'failure' })
+        const transportFailure = await attempt({ eventId: 'event-2', eventSeq: 2, httpStatus: null, error: 'fetch failed', outcome: 'failure' })
+        await attempt({ tenantId: T2 })
+        await attempt({ consumer: 'backup' })
 
         const all = await store.listDeliveryAttempts({
           tenantId: T,
-          consumer: "webhook",
-        });
-        expect(all.map((a) => a.id)).toEqual([
-          transportFailure.id,
-          httpFailure.id,
-          ok.id,
-        ]);
-        expect(
-          all.map((a) => [
-            a.eventId,
-            a.httpStatus,
-            a.error,
-            a.durationMs,
-            a.outcome,
-          ]),
-        ).toEqual([
-          ["event-2", null, "fetch failed", 12, "failure"],
-          ["event-2", 503, "HTTP 503", 12, "failure"],
-          ["event-1", 200, null, 12, "success"],
-        ]);
-        expect(all[0]!.at.toISOString()).toBe(AT.toISOString());
+          consumer: 'webhook',
+        })
+        expect(all.map((a) => a.id)).toEqual([transportFailure.id, httpFailure.id, ok.id])
+        expect(all.map((a) => [a.eventId, a.httpStatus, a.error, a.durationMs, a.outcome])).toEqual([
+          ['event-2', null, 'fetch failed', 12, 'failure'],
+          ['event-2', 503, 'HTTP 503', 12, 'failure'],
+          ['event-1', 200, null, 12, 'success'],
+        ])
+        expect(all[0]!.at.toISOString()).toBe(AT.toISOString())
         expect(
           (
             await store.listDeliveryAttempts({
               tenantId: T,
-              consumer: "webhook",
+              consumer: 'webhook',
               limit: 1,
             })
           ).map((a) => a.id),
-        ).toEqual([transportFailure.id]);
+        ).toEqual([transportFailure.id])
         expect(
           (
             await store.listDeliveryAttempts({
               tenantId: T,
-              consumer: "webhook",
-              outcome: "success",
+              consumer: 'webhook',
+              outcome: 'success',
             })
           ).map((a) => a.id),
-        ).toEqual([ok.id]);
+        ).toEqual([ok.id])
         expect(
           (
             await store.listDeliveryAttempts({
               tenantId: T,
-              consumer: "webhook",
+              consumer: 'webhook',
               beforeSeq: transportFailure.seq,
             })
           ).map((a) => a.id),
-        ).toEqual([httpFailure.id, ok.id]);
+        ).toEqual([httpFailure.id, ok.id])
         expect(
           (
             await store.listDeliveryAttempts({
               tenantId: T,
-              consumer: "webhook",
+              consumer: 'webhook',
               beforeSeq: ok.seq,
             })
           ).map((a) => a.id),
-        ).toEqual([]);
+        ).toEqual([])
         expect(
           await store.listDeliveryAttempts({
             tenantId: T2,
-            consumer: "webhook",
+            consumer: 'webhook',
           }),
-        ).toHaveLength(1);
-        expect(await store.listDeliveryConsumers(T)).toEqual([
-          "backup",
-          "webhook",
-        ]);
-        expect(await store.listDeliveryConsumers(T2)).toEqual(["webhook"]);
-      });
+        ).toHaveLength(1)
+        expect(await store.listDeliveryConsumers(T)).toEqual(['backup', 'webhook'])
+        expect(await store.listDeliveryConsumers(T2)).toEqual(['webhook'])
+      })
 
-      it("derives status from the cursor, the event tail and the attempt log", async () => {
-        await makeEvent();
-        await makeEvent();
-        const events = await store.listEvents({ tenantId: T });
-        await store.transaction((tx) =>
-          tx.setCursor(eventCursorKey(T, "webhook"), String(events[0]!.seq)),
-        );
+      it('derives status from the cursor, the event tail and the attempt log', async () => {
+        await makeEvent()
+        await makeEvent()
+        const events = await store.listEvents({ tenantId: T })
+        await store.transaction((tx) => tx.setCursor(eventCursorKey(T, 'webhook'), String(events[0]!.seq)))
         const ok = await attempt({
           eventId: events[0]!.id,
           eventSeq: events[0]!.seq,
-        });
+        })
         const failed = await attempt({
           eventId: events[1]!.id,
           eventSeq: events[1]!.seq,
           httpStatus: 503,
           error: null,
-          outcome: "failure",
-        });
+          outcome: 'failure',
+        })
 
-        const status = await getConsumerStatus(store, T, "webhook");
-        expect([status.position, status.latestSeq, status.lag]).toEqual([
-          events[0]!.seq,
-          events[1]!.seq,
-          1,
-        ]);
-        expect(status.lastAttempt?.id).toBe(failed.id);
-        expect(status.lastSuccess?.id).toBe(ok.id);
-        expect(status.lastFailure?.id).toBe(failed.id);
-        expect(failureReason(status.lastFailure)).toBe("HTTP 503");
-      });
+        const status = await getConsumerStatus(store, T, 'webhook')
+        expect([status.position, status.latestSeq, status.lag]).toEqual([events[0]!.seq, events[1]!.seq, 1])
+        expect(status.lastAttempt?.id).toBe(failed.id)
+        expect(status.lastSuccess?.id).toBe(ok.id)
+        expect(status.lastFailure?.id).toBe(failed.id)
+        expect(failureReason(status.lastFailure)).toBe('HTTP 503')
+      })
 
-      it("rewinds with compare-and-set and records who did it and when", async () => {
-        await makeEvent();
-        await makeEvent();
-        const events = await store.listEvents({ tenantId: T });
-        const from = events[1]!.seq;
-        await store.transaction((tx) =>
-          tx.setCursor(eventCursorKey(T, "webhook"), String(from)),
-        );
+      it('rewinds with compare-and-set and records who did it and when', async () => {
+        await makeEvent()
+        await makeEvent()
+        const events = await store.listEvents({ tenantId: T })
+        const from = events[1]!.seq
+        await store.transaction((tx) => tx.setCursor(eventCursorKey(T, 'webhook'), String(from)))
 
         const rewind = await rewindConsumer(store, {
           tenantId: T,
-          consumer: "webhook",
+          consumer: 'webhook',
           expectedSeq: from,
           toSeq: events[0]!.seq,
-          actor: "operator@example.com",
+          actor: 'operator@example.com',
           at: AT,
-        });
-        expect([
-          rewind.fromSeq,
-          rewind.toSeq,
-          rewind.actor,
-          rewind.at.toISOString(),
-        ]).toEqual([
-          from,
-          events[0]!.seq,
-          "operator@example.com",
-          AT.toISOString(),
-        ]);
-        expect(await store.getCursor(eventCursorKey(T, "webhook"))).toBe(
-          String(events[0]!.seq),
-        );
-        expect(
-          (await store.listRewinds({ tenantId: T, consumer: "webhook" })).map(
-            (r) => r.id,
-          ),
-        ).toEqual([rewind.id]);
+        })
+        expect([rewind.fromSeq, rewind.toSeq, rewind.actor, rewind.at.toISOString()]).toEqual([from, events[0]!.seq, 'operator@example.com', AT.toISOString()])
+        expect(await store.getCursor(eventCursorKey(T, 'webhook'))).toBe(String(events[0]!.seq))
+        expect((await store.listRewinds({ tenantId: T, consumer: 'webhook' })).map((r) => r.id)).toEqual([rewind.id])
 
         await expect(
-          rewindConsumer(store, {
-            tenantId: T,
-            consumer: "webhook",
-            expectedSeq: from,
-            toSeq: 0,
-            actor: "late",
-            at: AT,
-          }),
-        ).rejects.toBeInstanceOf(ConsumerPositionConflict);
+          rewindConsumer(store, { tenantId: T, consumer: 'webhook', expectedSeq: from, toSeq: 0, actor: 'late', at: AT }),
+        ).rejects.toBeInstanceOf(ConsumerPositionConflict)
         await expect(
-          rewindConsumer(store, {
-            tenantId: T,
-            consumer: "webhook",
-            expectedSeq: events[0]!.seq,
-            toSeq: events[0]!.seq,
-            actor: "x",
-            at: AT,
-          }),
-        ).rejects.toBeInstanceOf(InvalidRewindError);
-        expect(await store.getCursor(eventCursorKey(T, "webhook"))).toBe(
-          String(events[0]!.seq),
-        );
-      });
+          rewindConsumer(store, { tenantId: T, consumer: 'webhook', expectedSeq: events[0]!.seq, toSeq: events[0]!.seq, actor: 'x', at: AT }),
+        ).rejects.toBeInstanceOf(InvalidRewindError)
+        expect(await store.getCursor(eventCursorKey(T, 'webhook'))).toBe(String(events[0]!.seq))
+      })
 
-      it("refuses to rewind into pruned history", async () => {
-        await makeEvent();
-        const events = await store.listEvents({ tenantId: T });
-        await store.transaction((tx) =>
-          tx.setCursor(eventCursorKey(T, "webhook"), String(events[0]!.seq)),
-        );
-        await store.transaction((tx) =>
-          tx.pruneEventsBefore(T, new Date(Date.now() + 60_000)),
-        );
+      it('refuses to rewind into pruned history', async () => {
+        await makeEvent()
+        const events = await store.listEvents({ tenantId: T })
+        await store.transaction((tx) => tx.setCursor(eventCursorKey(T, 'webhook'), String(events[0]!.seq)))
+        await store.transaction((tx) => tx.pruneEventsBefore(T, new Date(Date.now() + 60_000)))
         await expect(
-          rewindConsumer(store, {
-            tenantId: T,
-            consumer: "webhook",
-            expectedSeq: events[0]!.seq,
-            toSeq: 0,
-            actor: "x",
-            at: AT,
-          }),
-        ).rejects.toBeInstanceOf(EventHistoryPrunedError);
-      });
-    });
+          rewindConsumer(store, { tenantId: T, consumer: 'webhook', expectedSeq: events[0]!.seq, toSeq: 0, actor: 'x', at: AT }),
+        ).rejects.toBeInstanceOf(EventHistoryPrunedError)
+      })
+    })
 
-    describe("schedules", () => {
+    describe('allocation reversals', () => {
+      for (const mode of ['automatic', 'manual', 'partial'] as const) {
+        it('reverses a ' + mode + ' payment and permits reassignment', async () => {
+          const wrong = await expect10('WRONG')
+          const m = await record({
+            amount: usdc('10'), ...(mode === 'automatic' ? { memo: { type: 'text' as const, value: wrong.reference } } : {}),
+          })
+          await reconcile({ store, tenantId: T })
+          const apply = (expectationId: string) => applyMovement({
+            store, tenantId: T, movementId: m.id, allocations: [{ expectationId }], note: 'correct invoice',
+          })
+          if (mode !== 'automatic') {
+            await applyMovement({ store, tenantId: T, movementId: m.id, note: 'initial',
+              allocations: [{ expectationId: wrong.id, amount: usdc(mode === 'partial' ? '4' : '10') }] })
+          }
+          const query = { tenantId: T, movementId: m.id }
+          const [a] = await store.listAllocations(query)
+          const reverse = () => reverseAllocation({ store, tenantId: T, allocationId: a!.id, reason: 'wrong invoice' })
+          await reverse()
+          await expect(reverse()).rejects.toBeInstanceOf(ConstraintError)
+          expect(await store.listAllocations(query)).toEqual([])
+          expect(await store.listAllocations({ ...query, includeReversed: true })).toMatchObject([{ reversalReason: 'wrong invoice' }])
+          expect((await store.getExpectation(T, wrong.id))?.status).toBe('open')
+          expect(await store.listExceptions({ ...query, status: 'open' })).toMatchObject([
+            { code: 'PARTIAL_UNRESOLVED', amount: m.amount },
+          ])
+          expect((await reconcile({ store, tenantId: T })).processed).toBe(0)
+          expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+          const target = mode === 'manual' ? wrong : await expect10('RIGHT')
+          await apply(target.id)
+          expect(await store.listAllocations(query)).toMatchObject([{ expectationId: target.id }])
+          expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+        })
+      }
+
+      it('serializes reversal against an allocation to the same invoice', async () => {
+        const e = await expect10('RACE')
+        const m = await record({ memo: { type: 'text', value: 'RACE' }, amount: usdc('10') })
+        await reconcile({ store, tenantId: T })
+        const [a] = await store.listAllocations({ tenantId: T, movementId: m.id })
+        const other = await record({ amount: usdc('10') })
+        const [reverse] = await Promise.allSettled([
+          reverseAllocation({ store, tenantId: T, allocationId: a!.id, reason: 'wrong payer' }),
+          applyMovement({ store, tenantId: T, movementId: other.id, allocations: [{ expectationId: e.id }], note: 'right payer' }),
+        ])
+        expect(reverse.status).toBe('fulfilled')
+        const live = await store.listAllocations({ tenantId: T, expectationId: e.id })
+        expect(live.length).toBeLessThanOrEqual(1)
+        expect((await store.getExpectation(T, e.id))?.status).toBe(live.length ? 'settled' : 'open')
+      })
+    })
+
+    describe('late invoices', () => {
+      const retry = () => rematch({ store, tenantId: T, limit: 1 })
+      const memo = { type: 'text' as const, value: 'INV-1042' }
+      for (const mode of ['reference', 'muxed', 'memoId', 'amend'] as const) {
+        it('settles a waiting payment via ' + mode + ' once', async () => {
+          const m = await record({ amount: usdc('10'), ...(mode === 'muxed' ? { muxedId: 42n } :
+            { memo: mode === 'memoId' ? { type: 'id' as const, value: 42n } : memo }) })
+          await reconcile({ store, tenantId: T })
+          expect((await retry()).allocated).toBe(0)
+          const e = await store.transaction(tx => tx.insertExpectation({
+            tenantId: T, reference: mode === 'reference' ? memo.value : 'OTHER', account: ACCOUNT,
+            amount: m.amount, ...(mode === 'muxed' ? { muxedId: 42n } : {}),
+            ...(mode === 'memoId' ? { memo: { type: 'id' as const, value: 42n } } : {}),
+          }))
+          if (mode === 'amend') await store.transaction(tx => tx.amendExpectation(T, e.id, { memo }, 'correct memo'))
+          expect((await retry()).allocated).toBe(1)
+          expect((await retry()).scanned).toBe(0)
+          expect((await store.listExceptions({ tenantId: T, movementId: m.id }))[0]?.status).toBe('resolved')
+          expect((await store.listAllocations({ tenantId: T, movementId: m.id }))[0]?.score).toBeGreaterThan(0)
+          expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+        })
+      }
+
+      it('leaves ties and amount-only matches for review', async () => {
+        await record({ memo, amount: usdc('10') })
+        await record({ amount: usdc('10') })
+        await reconcile({ store, tenantId: T })
+        await retry()
+        for (const reference of ['A-1', 'A-2']) {
+          await store.transaction(tx => tx.insertExpectation({ tenantId: T, account: ACCOUNT, reference, memo, amount: usdc('10') }))
+        }
+        expect((await retry()).allocated).toBe(0)
+        expect(await store.listExceptions({ tenantId: T, status: 'open' })).toHaveLength(2)
+      })
+
+      it('serializes a manual decision against rematching', async () => {
+        const m = await record({ memo, amount: usdc('10') })
+        await reconcile({ store, tenantId: T })
+        await retry()
+        const e = await expect10(memo.value)
+        const [automatic] = await Promise.allSettled([retry(), applyMovement({
+          store, tenantId: T, movementId: m.id, allocations: [{ expectationId: e.id }], note: 'operator',
+        })])
+        expect(automatic.status).toBe('fulfilled')
+        expect(await store.listAllocations({ tenantId: T, movementId: m.id })).toHaveLength(1)
+        expect((await doctor({ store, tenantId: T })).ok).toBe(true)
+      })
+    })
+
+    describe('schedules', () => {
+      it('settles September through November in order for one fixed memo', async () => {
+        const memo = { type: 'text' as const, value: 'SUB-42' }
+        await store.transaction(tx => tx.insertSchedule(schedule({
+          referencePattern: 'SUB-42-{period}', memo, payers: [], amount: usdc('10'),
+          startAt: new Date('2026-09-01'),
+        })))
+        await generateExpectations({ store, tenantId: T, until: new Date('2026-11-30') })
+        for (const period of ['2026-09', '2026-10', '2026-11']) {
+          await record({ memo, amount: usdc('10') })
+          expect((await reconcile({ store, tenantId: T })).allocated).toBe(1)
+          expect((await store.getExpectationByReference(T, 'SUB-42-' + period))?.status).toBe('settled')
+        }
+        expect(await store.listExceptions({ tenantId: T })).toEqual([])
+      })
+
+      it('claims each month once and clamps day 31 in leap February', async () => {
+        const sc = await store.transaction(tx => tx.insertSchedule(schedule({
+          referencePattern: 'SUB-{period}', cadence: { type: 'monthly', dayOfMonth: 31 },
+          startAt: new Date('2024-01-01'), endAt: new Date('2024-03-31'),
+          dueAfterDays: 1, expiresAfterDays: 10,
+        })))
+        const generate = () => generateExpectations({ store, tenantId: T, until: new Date('2024-05-01') })
+        const runs = await Promise.all([generate(), generate()])
+        expect(runs.reduce((count, r) => count + r.created, 0)).toBe(3)
+        const rows = await store.listExpectations({ tenantId: T })
+        expect(rows.map(e => e.schedulePeriod)).toEqual(['2024-01', '2024-02', '2024-03'])
+        expect(rows[1]).toMatchObject({ scheduleId: sc.id, dueAt: new Date('2024-03-01'), expiresAt: new Date('2024-03-10') })
+        await store.transaction(tx => tx.amendExpectation(T, rows[1]!.id, { metadata: { changed: 'yes' } }, 'test'))
+        expect((await store.getExpectation(T, rows[1]!.id))?.scheduleId).toBe(sc.id)
+        expect((await generate()).created).toBe(0)
+      })
+
       const schedule = (over: Partial<NewSchedule> = {}): NewSchedule => ({
         tenantId: T,
-        referencePattern: "RENT-{YYYY}-{MM}",
+        referencePattern: 'RENT-{YYYY}-{MM}',
         account: ACCOUNT,
-        amount: usdc("1250.5"),
-        memo: { type: "id", value: (1n << 64n) - 1n },
+        amount: usdc('1250.5'),
+        memo: { type: 'id', value: (1n << 64n) - 1n },
         payers: [PAYER],
-        cadence: { type: "monthly", dayOfMonth: 28 },
-        startAt: new Date("2026-01-01T00:00:00Z"),
-        endAt: new Date("2027-01-01T00:00:00Z"),
+        cadence: { type: 'monthly', dayOfMonth: 28 },
+        startAt: new Date('2026-01-01T00:00:00Z'),
+        endAt: new Date('2027-01-01T00:00:00Z'),
         ...over,
-      });
+      })
 
-      it("keeps a schedule exactly, and scopes it to its tenant", async () => {
-        const made = await store.transaction((tx) =>
-          tx.insertSchedule(schedule()),
-        );
+      it('keeps a schedule exactly, and scopes it to its tenant', async () => {
+        const made = await store.transaction((tx) => tx.insertSchedule(schedule()))
         expect(made).toMatchObject({
-          tenantId: T,
-          referencePattern: "RENT-{YYYY}-{MM}",
-          account: ACCOUNT,
-          direction: "credit",
-          memo: { type: "id", value: (1n << 64n) - 1n },
-          payers: [PAYER],
-          cadence: { type: "monthly", dayOfMonth: 28 },
-          startAt: new Date("2026-01-01T00:00:00Z"),
-          endAt: new Date("2027-01-01T00:00:00Z"),
-          endedAt: null,
-        });
-        expect(made.amount.equals(usdc("1250.5"))).toBe(true);
-        expect(await store.getSchedule(T, made.id)).toEqual(made);
-        expect(await store.getSchedule(T2, made.id)).toBeNull();
-        expect(await store.getSchedule(T, "missing")).toBeNull();
+          tenantId: T, referencePattern: 'RENT-{YYYY}-{MM}', account: ACCOUNT, direction: 'credit',
+          memo: { type: 'id', value: (1n << 64n) - 1n }, payers: [PAYER], cadence: { type: 'monthly', dayOfMonth: 28 },
+          startAt: new Date('2026-01-01T00:00:00Z'), endAt: new Date('2027-01-01T00:00:00Z'), endedAt: null,
+        })
+        expect(made.amount.equals(usdc('1250.5'))).toBe(true)
+        expect(await store.getSchedule(T, made.id)).toEqual(made)
+        expect(await store.getSchedule(T2, made.id)).toBeNull()
+        expect(await store.getSchedule(T, 'missing')).toBeNull()
 
         const bare = await store.transaction((tx) =>
-          tx.insertSchedule({
-            tenantId: T,
-            referencePattern: "D-{YYYY}",
-            account: ACCOUNT,
-            direction: "debit",
-            amount: usdc("1"),
-            cadence: { type: "daily" },
-            startAt: new Date("2026-02-01T00:00:00Z"),
-          }),
-        );
+          tx.insertSchedule({ tenantId: T, referencePattern: 'D-{YYYY}', account: ACCOUNT, direction: 'debit', amount: usdc('1'), cadence: { type: 'daily' }, startAt: new Date('2026-02-01T00:00:00Z') }),
+        )
         expect(bare).toMatchObject({
-          direction: "debit",
+          direction: 'debit',
           memo: null,
           payers: [],
           endAt: null,
           endedAt: null,
-        });
-      });
+        })
+      })
 
-      it("lists schedules by start, active ones only when asked, and bounds the list", async () => {
+      it('lists schedules by start, active ones only when asked, and bounds the list', async () => {
         // Inserted out of order, so insertion order cannot pass for start order.
-        const [late, early] = await store.transaction(
-          async (tx) =>
-            [
-              await tx.insertSchedule(
-                schedule({ startAt: new Date("2026-06-01T00:00:00Z") }),
-              ),
-              await tx.insertSchedule(
-                schedule({ startAt: new Date("2026-03-01T00:00:00Z") }),
-              ),
-            ] as const,
-        );
-        await store.transaction((tx) =>
-          tx.insertSchedule(schedule({ tenantId: T2 })),
-        );
-        const ids = async (over: object = {}) =>
-          (await store.listSchedules({ tenantId: T, ...over })).map(
-            (x) => x.id,
-          );
-        expect(await ids()).toEqual([early.id, late.id]);
-        expect(await ids({ limit: 1 })).toEqual([early.id]);
+        const [late, early] = await store.transaction(async (tx) => [
+          await tx.insertSchedule(schedule({ startAt: new Date('2026-06-01T00:00:00Z') })),
+          await tx.insertSchedule(schedule({ startAt: new Date('2026-03-01T00:00:00Z') })),
+        ] as const)
+        await store.transaction((tx) => tx.insertSchedule(schedule({ tenantId: T2 })))
+        const ids = async (over: object = {}) => (await store.listSchedules({ tenantId: T, ...over })).map((x) => x.id)
+        expect(await ids()).toEqual([early.id, late.id])
+        expect(await ids({ limit: 1 })).toEqual([early.id])
 
-        const endedAt = new Date("2026-04-01T00:00:00Z");
-        const ended = await store.transaction((tx) =>
-          tx.endSchedule(T, early.id, endedAt),
-        );
-        expect(ended.endedAt).toEqual(endedAt);
-        expect((await store.getSchedule(T, early.id))!.endedAt).toEqual(
-          endedAt,
-        );
-        expect(await ids({ activeOnly: true })).toEqual([late.id]);
-        expect(await ids()).toEqual([early.id, late.id]);
+        const endedAt = new Date('2026-04-01T00:00:00Z')
+        const ended = await store.transaction((tx) => tx.endSchedule(T, early.id, endedAt))
+        expect(ended.endedAt).toEqual(endedAt)
+        expect((await store.getSchedule(T, early.id))!.endedAt).toEqual(endedAt)
+        expect(await ids({ activeOnly: true })).toEqual([late.id])
+        expect(await ids()).toEqual([early.id, late.id])
 
-        await expect(
-          store.transaction((tx) => tx.endSchedule(T2, late.id, endedAt)),
-        ).rejects.toMatchObject({ code: "NOT_FOUND" });
-        await expect(
-          store.transaction((tx) => tx.endSchedule(T, "missing", endedAt)),
-        ).rejects.toMatchObject({ code: "NOT_FOUND" });
-      });
+        await expect(store.transaction((tx) => tx.endSchedule(T2, late.id, endedAt))).rejects.toMatchObject({ code: 'NOT_FOUND' })
+        await expect(store.transaction((tx) => tx.endSchedule(T, 'missing', endedAt))).rejects.toMatchObject({ code: 'NOT_FOUND' })
+      })
 
-      it("leaves nothing when the transaction throws", async () => {
-        await expect(
-          store.transaction(async (tx) => {
-            await tx.insertSchedule(schedule());
-            throw new Error("abort");
-          }),
-        ).rejects.toThrow("abort");
-        expect(await store.listSchedules({ tenantId: T })).toEqual([]);
-      });
-    });
+      it('leaves nothing when the transaction throws', async () => {
+        await expect(store.transaction(async (tx) => {
+          await tx.insertSchedule(schedule())
+          throw new Error('abort')
+        })).rejects.toThrow('abort')
+        expect(await store.listSchedules({ tenantId: T })).toEqual([])
+      })
+    })
 
-    describe("decision records", () => {
-      it("keeps one snapshot per decided movement, in decision order, within a time range", async () => {
+    describe('decision records', () => {
+      it('keeps one snapshot per decided movement, in decision order, within a time range', async () => {
         await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "INV-9",
+            reference: 'INV-9',
             account: ACCOUNT,
-            amount: usdc("10"),
+            amount: usdc('10'),
           }),
-        );
+        )
         const { inserted } = await store.transaction((tx) =>
-          tx.insertMovements([
-            movement({ memo: { type: "text", value: "INV-9" } }),
-            movement({ memo: null }),
-          ]),
-        );
-        await reconcile({ store, tenantId: T, limit: 10 });
-        const all = await store.listDecisions({ tenantId: T });
-        expect(all.map((d) => d.movementId)).toEqual(inserted.map((m) => m.id));
-        expect(all[0]!.seq).toBeLessThan(all[1]!.seq);
-        expect(all[0]!.snapshot.inputs.movement.id).toBe(inserted[0]!.id);
-        expect(
-          all[0]!.snapshot.inputs.candidates.map(
-            (c) => c.expectation.reference,
-          ),
-        ).toEqual(["INV-9"]);
+          tx.insertMovements([movement({ memo: { type: 'text', value: 'INV-9' } }), movement({ memo: null })]),
+        )
+        await reconcile({ store, tenantId: T, limit: 10 })
+        const all = await store.listDecisions({ tenantId: T })
+        expect(all.map((d) => d.movementId)).toEqual(inserted.map((m) => m.id))
+        expect(all[0]!.seq).toBeLessThan(all[1]!.seq)
+        expect(all[0]!.snapshot.inputs.movement.id).toBe(inserted[0]!.id)
+        expect(all[0]!.snapshot.inputs.candidates.map((c) => c.expectation.reference)).toEqual(['INV-9'])
 
-        expect(await store.getDecision(T, inserted[0]!.id)).toEqual(all[0]);
-        expect(await store.getDecision(T2, inserted[0]!.id)).toBeNull();
-        expect(await store.getDecision(T, "missing")).toBeNull();
+        expect(await store.getDecision(T, inserted[0]!.id)).toEqual(all[0])
+        expect(await store.getDecision(T2, inserted[0]!.id)).toBeNull()
+        expect(await store.getDecision(T, 'missing')).toBeNull()
         expect(
           await store.listDecisions({
             tenantId: T,
             movementId: inserted[1]!.id,
           }),
-        ).toEqual([all[1]]);
-        expect(await store.listDecisions({ tenantId: T, limit: 1 })).toEqual([
-          all[0],
-        ]);
+        ).toEqual([all[1]])
+        expect(await store.listDecisions({ tenantId: T, limit: 1 })).toEqual([all[0]])
         // From is inclusive, to is exclusive.
-        const last = all[1]!.decidedAt;
+        const last = all[1]!.decidedAt
         expect(
           await store.listDecisions({
             tenantId: T,
             from: new Date(last.getTime() + 1),
           }),
-        ).toEqual([]);
-        expect(
-          await store.listDecisions({ tenantId: T, to: all[0]!.decidedAt }),
-        ).toEqual([]);
+        ).toEqual([])
+        expect(await store.listDecisions({ tenantId: T, to: all[0]!.decidedAt })).toEqual([])
         expect(
           await store.listDecisions({
             tenantId: T,
             from: all[0]!.decidedAt,
             to: new Date(last.getTime() + 1),
           }),
-        ).toEqual(all);
-        expect(await store.listDecisions({ tenantId: T2 })).toEqual([]);
-      });
-    });
+        ).toEqual(all)
+        expect(await store.listDecisions({ tenantId: T2 })).toEqual([])
+      })
+    })
 
-    describe("internal transfer links", () => {
-      const TX = "f".repeat(64);
+    describe('internal transfer links', () => {
+      const TX = 'f'.repeat(64)
       const pair = async () =>
-        (
-          await store.transaction((tx) =>
-            tx.insertMovements([
-              movement({ direction: "debit", txHash: TX }),
-              movement({ account: OTHER_ACCOUNT, txHash: TX }),
-              movement({ account: OTHER_ACCOUNT, txHash: TX }),
-            ]),
-          )
-        ).inserted;
-      const link = (
-        ids: readonly [string, string],
-        over: Partial<NewInternalTransferLink> = {},
-      ): NewInternalTransferLink => ({
-        tenantId: T,
-        network: "testnet",
-        txHash: TX,
-        movementIds: ids,
-        sameEntity: true,
-        ...over,
-      });
+        (await store.transaction((tx) =>
+          tx.insertMovements([
+            movement({ direction: 'debit', txHash: TX }),
+            movement({ account: OTHER_ACCOUNT, txHash: TX }),
+            movement({ account: OTHER_ACCOUNT, txHash: TX }),
+          ]),
+        )).inserted
+      const link = (ids: readonly [string, string], over: Partial<NewInternalTransferLink> = {}): NewInternalTransferLink => ({
+        tenantId: T, network: 'testnet', txHash: TX, movementIds: ids, sameEntity: true, ...over,
+      })
 
-      it("links two movements once, and finds the link by id, transaction and movement", async () => {
-        const [a, b, c] = await pair();
-        const made = await store.transaction((tx) =>
-          tx.linkInternalTransfer(link([a!.id, b!.id])),
-        );
+      it('links two movements once, and finds the link by id, transaction and movement', async () => {
+        const [a, b, c] = await pair()
+        const made = await store.transaction((tx) => tx.linkInternalTransfer(link([a!.id, b!.id])))
         expect(made).toMatchObject({
           tenantId: T,
-          network: "testnet",
+          network: 'testnet',
           txHash: TX,
           sameEntity: true,
-        });
-        expect([...made.movementIds].sort()).toEqual([a!.id, b!.id].sort());
-        expect(await store.getInternalTransferLink(T, made.id)).toEqual(made);
-        expect(await store.getInternalTransferLink(T2, made.id)).toBeNull();
-        for (const q of [
-          {},
-          { network: "testnet" },
-          { txHash: TX },
-          { movementIds: [b!.id] },
-          { limit: 5 },
-        ]) {
-          expect(
-            await store.listInternalTransferLinks({ tenantId: T, ...q }),
-            JSON.stringify(q),
-          ).toEqual([made]);
+        })
+        expect([...made.movementIds].sort()).toEqual([a!.id, b!.id].sort())
+        expect(await store.getInternalTransferLink(T, made.id)).toEqual(made)
+        expect(await store.getInternalTransferLink(T2, made.id)).toBeNull()
+        for (const q of [{}, { network: 'testnet' }, { txHash: TX }, { movementIds: [b!.id] }, { limit: 5 }]) {
+          expect(await store.listInternalTransferLinks({ tenantId: T, ...q }), JSON.stringify(q)).toEqual([made])
         }
-        for (const q of [
-          { network: "pubnet" },
-          { txHash: "e".repeat(64) },
-          { movementIds: [c!.id] },
-          { movementIds: [] },
-        ]) {
-          expect(
-            await store.listInternalTransferLinks({ tenantId: T, ...q }),
-            JSON.stringify(q),
-          ).toEqual([]);
+        for (const q of [{ network: 'pubnet' }, { txHash: 'e'.repeat(64) }, { movementIds: [c!.id] }, { movementIds: [] }]) {
+          expect(await store.listInternalTransferLinks({ tenantId: T, ...q }), JSON.stringify(q)).toEqual([])
         }
-        expect(await store.listInternalTransferLinks({ tenantId: T2 })).toEqual(
-          [],
-        );
+        expect(await store.listInternalTransferLinks({ tenantId: T2 })).toEqual([])
 
         // Neither the same pair again, in either order, nor one of them in another pair.
-        for (const ids of [
-          [a!.id, b!.id],
-          [b!.id, a!.id],
-          [b!.id, c!.id],
-          [c!.id, a!.id],
-        ] as const) {
-          await expect(
-            store.transaction((tx) => tx.linkInternalTransfer(link(ids))),
-          ).rejects.toMatchObject(constraint("internal_transfer_duplicate"));
+        for (const ids of [[a!.id, b!.id], [b!.id, a!.id], [b!.id, c!.id], [c!.id, a!.id]] as const) {
+          await expect(store.transaction((tx) => tx.linkInternalTransfer(link(ids)))).rejects.toMatchObject(constraint('internal_transfer_duplicate'))
         }
-      });
+      })
 
-      it("refuses a link that disagrees with its movements", async () => {
-        const [a, b] = await pair();
-        const ids = [a!.id, b!.id] as const;
-        await expect(
-          store.transaction((tx) =>
-            tx.linkInternalTransfer(link(ids, { network: "pubnet" })),
-          ),
-        ).rejects.toMatchObject(constraint("internal_transfer_invalid"));
-        await expect(
-          store.transaction((tx) =>
-            tx.linkInternalTransfer(link(ids, { sameEntity: false })),
-          ),
-        ).rejects.toMatchObject(constraint("internal_transfer_invalid"));
-        await expect(
-          store.transaction((tx) =>
-            tx.linkInternalTransfer(link([a!.id, "missing"])),
-          ),
-        ).rejects.toMatchObject({ code: "NOT_FOUND" });
-        expect(await store.listInternalTransferLinks({ tenantId: T })).toEqual(
-          [],
-        );
-      });
-    });
+      it('refuses a link that disagrees with its movements', async () => {
+        const [a, b] = await pair()
+        const ids = [a!.id, b!.id] as const
+        await expect(store.transaction((tx) => tx.linkInternalTransfer(link(ids, { network: 'pubnet' })))).rejects.toMatchObject(constraint('internal_transfer_invalid'))
+        await expect(store.transaction((tx) => tx.linkInternalTransfer(link(ids, { sameEntity: false })))).rejects.toMatchObject(constraint('internal_transfer_invalid'))
+        await expect(store.transaction((tx) => tx.linkInternalTransfer(link([a!.id, 'missing'])))).rejects.toMatchObject({ code: 'NOT_FOUND' })
+        expect(await store.listInternalTransferLinks({ tenantId: T })).toEqual([])
+      })
+    })
 
-    describe("account openings", () => {
-      it("lists openings by ledger, filtered and scoped to the tenant", async () => {
-        const opening = (
-          account: string,
-          ledger: number,
-          tenantId = T,
-        ): NewAccountOpening => ({
-          tenantId,
-          network: "testnet",
-          account,
-          ledger,
-          occurredAt: new Date("2026-01-01T00:00:00Z"),
-          balances: [{ amount: usdc("5"), lastModifiedLedger: 1 }],
-        });
-        const [b, a] = await store.transaction(
-          async (tx) =>
-            [
-              await tx.insertAccountOpening(opening(OTHER_ACCOUNT, 20)),
-              await tx.insertAccountOpening(opening(ACCOUNT, 10)),
-            ] as const,
-        );
-        await store.transaction((tx) =>
-          tx.insertAccountOpening(opening(ACCOUNT, 1, T2)),
-        );
-        expect(await store.listAccountOpenings({ tenantId: T })).toEqual([
-          a,
-          b,
-        ]);
+    describe('account openings', () => {
+      it('lists openings by ledger, filtered and scoped to the tenant', async () => {
+        const opening = (account: string, ledger: number, tenantId = T): NewAccountOpening => ({
+          tenantId, network: 'testnet', account, ledger,
+          occurredAt: new Date('2026-01-01T00:00:00Z'), balances: [{ amount: usdc('5'), lastModifiedLedger: 1 }],
+        })
+        const [b, a] = await store.transaction(async (tx) => [
+          await tx.insertAccountOpening(opening(OTHER_ACCOUNT, 20)),
+          await tx.insertAccountOpening(opening(ACCOUNT, 10)),
+        ] as const)
+        await store.transaction((tx) => tx.insertAccountOpening(opening(ACCOUNT, 1, T2)))
+        expect(await store.listAccountOpenings({ tenantId: T })).toEqual([a, b])
         expect(
           await store.listAccountOpenings({
             tenantId: T,
             account: OTHER_ACCOUNT,
           }),
-        ).toEqual([b]);
-        expect(
-          await store.listAccountOpenings({ tenantId: T, network: "pubnet" }),
-        ).toEqual([]);
-        expect(
-          await store.listAccountOpenings({ tenantId: T, limit: 1 }),
-        ).toEqual([a]);
-      });
-    });
+        ).toEqual([b])
+        expect(await store.listAccountOpenings({ tenantId: T, network: 'pubnet' })).toEqual([])
+        expect(await store.listAccountOpenings({ tenantId: T, limit: 1 })).toEqual([a])
+      })
+    })
 
-    describe("export marks and accruals", () => {
-      it("remembers the last entry exported to each destination", async () => {
-        expect(await store.exportGetMark(T, "xero")).toBeNull();
-        await store.exportSetMark(T, "xero", 7);
-        await store.exportSetMark(T, "qbo", 3);
-        await store.exportSetMark(T, "xero", 9);
-        await store.exportSetMark(T2, "xero", 1);
-        expect(await store.exportGetMark(T, "xero")).toBe("9");
-        expect(await store.exportGetMark(T2, "xero")).toBe("1");
-        const batches = await store.exportListBatches(T);
-        expect(
-          batches.map((x) => [x.destination, x.number, x.firstSeq, x.lastSeq]),
-        ).toEqual([
-          ["qbo", 1, 1, 3],
-          ["xero", 1, 1, 7],
-          ["xero", 2, 8, 9],
-        ]);
-        for (const x of batches)
-          expect(Math.abs(x.createdAt.getTime() - Date.now())).toBeLessThan(
-            3_600_000,
-          );
-      });
+    describe('export marks and accruals', () => {
+      it('remembers the last entry exported to each destination', async () => {
+        expect(await store.exportGetMark(T, 'xero')).toBeNull()
+        await store.exportSetMark(T, 'xero', 7)
+        await store.exportSetMark(T, 'qbo', 3)
+        await store.exportSetMark(T, 'xero', 9)
+        await store.exportSetMark(T2, 'xero', 1)
+        expect(await store.exportGetMark(T, 'xero')).toBe('9')
+        expect(await store.exportGetMark(T2, 'xero')).toBe('1')
+        const batches = await store.exportListBatches(T)
+        expect(batches.map((x) => [x.destination, x.number, x.firstSeq, x.lastSeq])).toEqual([
+          ['qbo', 1, 1, 3], ['xero', 1, 1, 7], ['xero', 2, 8, 9],
+        ])
+        for (const x of batches) expect(Math.abs(x.createdAt.getTime() - Date.now())).toBeLessThan(3_600_000)
+      })
 
-      it("claims each batch number once, so racing exports never share an entry", async () => {
+      it('claims each batch number once, so racing exports never share an entry', async () => {
         const batch = (number: number, lastSeq: number, checksum: string) => ({
-          tenantId: T,
-          destination: "race",
-          number,
-          format: "csv",
-          firstSeq: 1,
-          lastSeq,
-          entityId: "alpha",
-          lineCount: 4,
-          totals: { "USDC:GA5Z": "12.5000000" },
-          checksum,
-        });
-        const results = await Promise.all(
-          [1, 2, 3, 4, 5].map((i) =>
-            store.exportClaimBatch(batch(1, 10 + i, `c${i}`)),
-          ),
-        );
-        const winners = results.filter((r) => r !== null);
-        expect(winners).toHaveLength(1);
-        const [listed] = await store.exportListBatches(T, "race");
-        expect(listed).toMatchObject({
-          number: 1,
-          format: "csv",
-          firstSeq: 1,
-          entityId: "alpha",
-          lineCount: 4,
-          totals: { "USDC:GA5Z": "12.5000000" },
-          lastSeq: winners[0]!.lastSeq,
-          checksum: winners[0]!.checksum,
-        });
-        expect(await store.exportGetMark(T, "race")).toBe(
-          String(winners[0]!.lastSeq),
-        );
-        expect(
-          await store.exportClaimBatch(batch(2, 20, "next")),
-        ).not.toBeNull();
-        expect(await store.exportListBatches(T2, "race")).toEqual([]);
-      });
+          tenantId: T, destination: 'race', number, format: 'csv', firstSeq: 1, lastSeq, entityId: 'alpha',
+          lineCount: 4, totals: { 'USDC:GA5Z': '12.5000000' }, checksum,
+        })
+        const results = await Promise.all([1, 2, 3, 4, 5].map((i) => store.exportClaimBatch(batch(1, 10 + i, `c${i}`))))
+        const winners = results.filter((r) => r !== null)
+        expect(winners).toHaveLength(1)
+        const [listed] = await store.exportListBatches(T, 'race')
+        expect(listed).toMatchObject({ number: 1, format: 'csv', firstSeq: 1, entityId: 'alpha', lineCount: 4,
+          totals: { 'USDC:GA5Z': '12.5000000' }, lastSeq: winners[0]!.lastSeq, checksum: winners[0]!.checksum })
+        expect(await store.exportGetMark(T, 'race')).toBe(String(winners[0]!.lastSeq))
+        expect(await store.exportClaimBatch(batch(2, 20, 'next'))).not.toBeNull()
+        expect(await store.exportListBatches(T2, 'race')).toEqual([])
+      })
 
-      it("posts an expectation accrual once, and only one that matches it", async () => {
-        expect(await store.accrualGetMode(T)).toBe(false);
+      it('posts an expectation accrual once, and only one that matches it', async () => {
+        expect(await store.accrualGetMode(T)).toBe(false)
         const e = await store.transaction((tx) =>
           tx.insertExpectation({
             tenantId: T,
-            reference: "INV-ACC",
+            reference: 'INV-ACC',
             account: ACCOUNT,
-            amount: usdc("8"),
+            amount: usdc('8'),
           }),
-        );
+        )
         const post = (over: { amount?: Money; reference?: string } = {}) =>
-          store.postAccrualExpectation(
-            e.id,
-            T,
-            "credit",
-            over.amount ?? usdc("8"),
-            over.reference ?? "INV-ACC",
-          );
-        await post();
-        await post();
-        const entries = await store.listJournalEntries({ tenantId: T });
+          store.postAccrualExpectation(e.id, T, 'credit', over.amount ?? usdc('8'), over.reference ?? 'INV-ACC')
+        await post()
+        await post()
+        const entries = await store.listJournalEntries({ tenantId: T })
         expect(
-          entries.map((x) => [
-            x.kind,
-            x.lines.map((l) => [
-              l.role,
-              l.side,
-              l.amount.toString(),
-              l.expectationId,
-            ]),
-          ]),
+          entries.map((x) => [x.kind, x.lines.map((l) => [l.role, l.side, l.amount.toString(), l.expectationId])]),
         ).toEqual([
           [
-            "accrual",
+            'accrual',
             [
-              ["receivable", "debit", "8.0000000", e.id],
-              ["uncategorized_income", "credit", "8.0000000", e.id],
+              ['receivable', 'debit', '8.0000000', e.id],
+              ['uncategorized_income', 'credit', '8.0000000', e.id],
             ],
           ],
-        ]);
-        await expect(post({ amount: usdc("9") })).rejects.toBeInstanceOf(
-          ValidationError,
-        );
-        await expect(post({ reference: "INV-OTHER" })).rejects.toBeInstanceOf(
-          ValidationError,
-        );
-      });
-    });
+        ])
+        await expect(post({ amount: usdc('9') })).rejects.toBeInstanceOf(ValidationError)
+        await expect(post({ reference: 'INV-OTHER' })).rejects.toBeInstanceOf(ValidationError)
+      })
+    })
 
-    it("reports errors with stable, typed codes", () => {
-      expect(new ConstraintError("allocation_unique", "x").code).toBe(
-        "CONSTRAINT",
-      );
-      expect(new NotFoundError("movement", "x").code).toBe("NOT_FOUND");
-      expect(new TransactionClosedError().code).toBe("TX_CLOSED");
-    });
-  });
+    it('reports errors with stable, typed codes', () => {
+      expect(new ConstraintError('allocation_unique', 'x').code).toBe('CONSTRAINT')
+      expect(new NotFoundError('movement', 'x').code).toBe('NOT_FOUND')
+      expect(new TransactionClosedError().code).toBe('TX_CLOSED')
+    })
+  })
 }

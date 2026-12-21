@@ -1,0 +1,257 @@
+{
+  "description": "Recorded Horizon records for one testnet-shaped account: its creation, then three payments. horizon.mjs serves the first entry at start and one more on each POST /_pay.",
+  "account": "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI",
+  "payer": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+  "ledgers": [
+    {
+      "ledger": 52000100,
+      "note": "the account is created",
+      "effects": [
+        {
+          "id": "0223338728888733697-0000000001",
+          "paging_token": "223338728888733697-1",
+          "account": "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI",
+          "type": "account_created",
+          "type_i": 0,
+          "created_at": "2026-12-01T09:00:00Z",
+          "starting_balance": "100.0000000"
+        }
+      ],
+      "operations": [
+        {
+          "id": "223338728888733697",
+          "paging_token": "223338728888733697",
+          "transaction_successful": true,
+          "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "type": "create_account",
+          "type_i": 0,
+          "created_at": "2026-12-01T09:00:00Z",
+          "transaction_hash": "00000000000000000000000000000000000000000000000000000000a4365564",
+          "starting_balance": "100.0000000",
+          "funder": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "account": "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI",
+          "transaction": {
+            "id": "00000000000000000000000000000000000000000000000000000000a4365564",
+            "hash": "00000000000000000000000000000000000000000000000000000000a4365564",
+            "paging_token": "223338728888733696",
+            "ledger": 52000100,
+            "created_at": "2026-12-01T09:00:00Z",
+            "successful": true,
+            "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+            "fee_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+            "fee_charged": "100",
+            "operation_count": 1,
+            "memo_type": "none"
+          }
+        }
+      ],
+      "transactions": [
+        {
+          "id": "00000000000000000000000000000000000000000000000000000000a4365564",
+          "hash": "00000000000000000000000000000000000000000000000000000000a4365564",
+          "paging_token": "223338728888733696",
+          "ledger": 52000100,
+          "created_at": "2026-12-01T09:00:00Z",
+          "successful": true,
+          "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "fee_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "fee_charged": "100",
+          "operation_count": 1,
+          "memo_type": "none"
+        }
+      ]
+    },
+    {
+      "ledger": 52000200,
+      "note": "25.0000000 XLM, memo INV-1001, to the M... address for 1001",
+      "effects": [
+        {
+          "id": "0223339158385463297-0000000001",
+          "paging_token": "223339158385463297-1",
+          "account": "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI",
+          "account_muxed": "MADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOAAAAAAAAAAD5HGV6",
+          "account_muxed_id": "1001",
+          "type": "account_credited",
+          "type_i": 2,
+          "created_at": "2026-12-01T10:00:00Z",
+          "asset_type": "native",
+          "amount": "25.0000000"
+        }
+      ],
+      "operations": [
+        {
+          "id": "223339158385463297",
+          "paging_token": "223339158385463297",
+          "transaction_successful": true,
+          "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "type": "payment",
+          "type_i": 1,
+          "created_at": "2026-12-01T10:00:00Z",
+          "transaction_hash": "00000000000000000000000000000000000000000000000000000000a43655c8",
+          "asset_type": "native",
+          "from": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "to": "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI",
+          "to_muxed": "MADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOAAAAAAAAAAD5HGV6",
+          "to_muxed_id": "1001",
+          "amount": "25.0000000",
+          "transaction": {
+            "id": "00000000000000000000000000000000000000000000000000000000a43655c8",
+            "hash": "00000000000000000000000000000000000000000000000000000000a43655c8",
+            "paging_token": "223339158385463296",
+            "ledger": 52000200,
+            "created_at": "2026-12-01T10:00:00Z",
+            "successful": true,
+            "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+            "fee_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+            "fee_charged": "100",
+            "operation_count": 1,
+            "memo_type": "text",
+            "memo": "INV-1001"
+          }
+        }
+      ],
+      "transactions": [
+        {
+          "id": "00000000000000000000000000000000000000000000000000000000a43655c8",
+          "hash": "00000000000000000000000000000000000000000000000000000000a43655c8",
+          "paging_token": "223339158385463296",
+          "ledger": 52000200,
+          "created_at": "2026-12-01T10:00:00Z",
+          "successful": true,
+          "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "fee_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "fee_charged": "100",
+          "operation_count": 1,
+          "memo_type": "text",
+          "memo": "INV-1001"
+        }
+      ]
+    },
+    {
+      "ledger": 52000300,
+      "note": "30.0000000 XLM, memo INV-1002, to the M... address for 1002",
+      "effects": [
+        {
+          "id": "0223339587882192897-0000000001",
+          "paging_token": "223339587882192897-1",
+          "account": "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI",
+          "account_muxed": "MADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOAAAAAAAAAAD5KXG6",
+          "account_muxed_id": "1002",
+          "type": "account_credited",
+          "type_i": 2,
+          "created_at": "2026-12-01T10:05:00Z",
+          "asset_type": "native",
+          "amount": "30.0000000"
+        }
+      ],
+      "operations": [
+        {
+          "id": "223339587882192897",
+          "paging_token": "223339587882192897",
+          "transaction_successful": true,
+          "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "type": "payment",
+          "type_i": 1,
+          "created_at": "2026-12-01T10:05:00Z",
+          "transaction_hash": "00000000000000000000000000000000000000000000000000000000a436562c",
+          "asset_type": "native",
+          "from": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "to": "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI",
+          "to_muxed": "MADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOAAAAAAAAAAD5KXG6",
+          "to_muxed_id": "1002",
+          "amount": "30.0000000",
+          "transaction": {
+            "id": "00000000000000000000000000000000000000000000000000000000a436562c",
+            "hash": "00000000000000000000000000000000000000000000000000000000a436562c",
+            "paging_token": "223339587882192896",
+            "ledger": 52000300,
+            "created_at": "2026-12-01T10:05:00Z",
+            "successful": true,
+            "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+            "fee_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+            "fee_charged": "100",
+            "operation_count": 1,
+            "memo_type": "text",
+            "memo": "INV-1002"
+          }
+        }
+      ],
+      "transactions": [
+        {
+          "id": "00000000000000000000000000000000000000000000000000000000a436562c",
+          "hash": "00000000000000000000000000000000000000000000000000000000a436562c",
+          "paging_token": "223339587882192896",
+          "ledger": 52000300,
+          "created_at": "2026-12-01T10:05:00Z",
+          "successful": true,
+          "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "fee_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "fee_charged": "100",
+          "operation_count": 1,
+          "memo_type": "text",
+          "memo": "INV-1002"
+        }
+      ]
+    },
+    {
+      "ledger": 52000400,
+      "note": "10.0000000 XLM, no memo, to the G... address",
+      "effects": [
+        {
+          "id": "0223340017378922497-0000000001",
+          "paging_token": "223340017378922497-1",
+          "account": "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI",
+          "type": "account_credited",
+          "type_i": 2,
+          "created_at": "2026-12-01T10:10:00Z",
+          "asset_type": "native",
+          "amount": "10.0000000"
+        }
+      ],
+      "operations": [
+        {
+          "id": "223340017378922497",
+          "paging_token": "223340017378922497",
+          "transaction_successful": true,
+          "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "type": "payment",
+          "type_i": 1,
+          "created_at": "2026-12-01T10:10:00Z",
+          "transaction_hash": "00000000000000000000000000000000000000000000000000000000a4365690",
+          "asset_type": "native",
+          "from": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "to": "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI",
+          "amount": "10.0000000",
+          "transaction": {
+            "id": "00000000000000000000000000000000000000000000000000000000a4365690",
+            "hash": "00000000000000000000000000000000000000000000000000000000a4365690",
+            "paging_token": "223340017378922496",
+            "ledger": 52000400,
+            "created_at": "2026-12-01T10:10:00Z",
+            "successful": true,
+            "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+            "fee_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+            "fee_charged": "100",
+            "operation_count": 1,
+            "memo_type": "none"
+          }
+        }
+      ],
+      "transactions": [
+        {
+          "id": "00000000000000000000000000000000000000000000000000000000a4365690",
+          "hash": "00000000000000000000000000000000000000000000000000000000a4365690",
+          "paging_token": "223340017378922496",
+          "ledger": 52000400,
+          "created_at": "2026-12-01T10:10:00Z",
+          "successful": true,
+          "source_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "fee_account": "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
+          "fee_charged": "100",
+          "operation_count": 1,
+          "memo_type": "none"
+        }
+      ]
+    }
+  ]
+}

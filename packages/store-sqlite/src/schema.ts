@@ -1,111 +1,96 @@
 /**
- * The SQLite schema, as ordered migrations tracked in `PRAGMA user_version`.
+ * The SQLite schema, as ordered migrations tracked in `PRAGMA user_version`
+ * and the `migrations` table (with SHA-256 checksums).
  *
  * SQLite integers stop at 64 bits, so amounts are stored as decimal text and
  * constrained to positive integers without leading zeros; sums are taken in
  * application code as bigints. Text memos are BLOBs so NUL survives.
  *
  * Append new migrations; never edit one that has shipped.
+ *
+ * How to add a new value to a closed list (e.g. EXCEPTION_CODES, LINE_ROLES, EVENT_TYPES):
+ * 1. Add the value to the exported constant in `@nostro-labs/nostro`.
+ * 2. Leave existing migrations untouched with their literal lists so their checksums never change.
+ * 3. Append a new migration that updates the CHECK constraint using the imported list from `@nostro-labs/nostro`.
+ * 4. Update `SCHEMA_LISTS` and regenerate the schema manifest.
  */
+import {
+  DISPOSITIONS as CORE_DISPOSITIONS,
+  EVENT_TYPES as CORE_EVENT_TYPES,
+  EXCEPTION_CODES as CORE_EXCEPTION_CODES,
+  EXPECTATION_STATUSES as CORE_EXPECTATION_STATUSES,
+  JOURNAL_ENTRY_KINDS as CORE_JOURNAL_ENTRY_KINDS,
+  LINE_ROLES as CORE_LINE_ROLES,
+  MOVEMENT_KINDS as CORE_MOVEMENT_KINDS,
+  migrationChecksum,
+} from '@nostro-labs/nostro'
 
-const list = (values: readonly string[]) =>
-  values.map((v) => `'${v}'`).join(", ");
+const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(', ')
 
-const KINDS = list(["transfer", "mint", "burn", "clawback", "fee"]);
-const DIRECTIONS = list(["credit", "debit"]);
-const DISPOSITIONS = list([
-  "pending",
-  "allocated",
-  "partial",
-  "exception",
-  "ignored",
-]);
-const MEMO_TYPES = list(["text", "id", "hash", "return"]);
-const EXPECTATION_STATUSES = list([
-  "open",
-  "partially_paid",
-  "settled",
-  "cancelled",
-]);
-const EXCEPTION_STATUSES = list(["open", "resolved", "dismissed"]);
+const KINDS = list(['transfer', 'mint', 'burn', 'clawback', 'fee'])
+const DIRECTIONS = list(['credit', 'debit'])
+const DISPOSITIONS = list(['pending', 'allocated', 'partial', 'exception', 'ignored'])
+const MEMO_TYPES = list(['text', 'id', 'hash', 'return'])
+const EXPECTATION_STATUSES = list(['open', 'partially_paid', 'settled', 'cancelled'])
+const EXCEPTION_STATUSES = list(['open', 'resolved', 'dismissed'])
 const LINE_ROLES = list([
-  "cash",
-  "issued",
-  "receivable",
-  "payable",
-  "unapplied",
-  "customer_credit",
-  "unexplained",
-  "network_fees",
-  "uncategorized_income",
-  "uncategorized_expense",
-  "conversion",
-]);
-const ENTRY_KINDS = list(["initial", "reclass", "correction"]);
-const MANUAL_ENTRY_KINDS = list([
-  "initial",
-  "reclass",
-  "correction",
-  "conversion",
-  "manual",
-]);
+  'cash',
+  'issued',
+  'receivable',
+  'payable',
+  'unapplied',
+  'customer_credit',
+  'unexplained',
+  'network_fees',
+  'uncategorized_income',
+  'uncategorized_expense',
+  'conversion',
+])
+const ENTRY_KINDS = list(['initial', 'reclass', 'correction'])
+const MANUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual'])
 const CURRENT_LINE_ROLES = list([
-  "cash",
-  "issued",
-  "receivable",
-  "payable",
-  "unapplied",
-  "customer_credit",
-  "unexplained",
-  "network_fees",
-  "uncategorized_income",
-  "uncategorized_expense",
-  "conversion",
-  "refund_clearing",
-  "deposit_clearing",
-  "redemption_payable",
-  "clawback",
-  "due_to",
-  "due_from",
-  "in_transit",
-  "opening_balance",
-  "other",
-]);
-const CURRENT_ENTRY_KINDS = list([
-  "initial",
-  "reclass",
-  "correction",
-  "conversion",
-  "manual",
-  "opening",
-]);
-const ACCRUAL_ENTRY_KINDS = list([
-  "initial",
-  "reclass",
-  "correction",
-  "conversion",
-  "manual",
-  "opening",
-  "accrual",
-]);
+  'cash',
+  'issued',
+  'receivable',
+  'payable',
+  'unapplied',
+  'customer_credit',
+  'unexplained',
+  'network_fees',
+  'uncategorized_income',
+  'uncategorized_expense',
+  'conversion',
+  'refund_clearing',
+  'deposit_clearing',
+  'redemption_payable',
+  'clawback',
+  'due_to',
+  'due_from',
+  'in_transit',
+  'opening_balance',
+  'other',
+])
+const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+const ACCRUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening', 'accrual'])
 const EVENT_TYPES = [
-  "movement.decided",
-  "expectation.partially_paid",
-  "expectation.settled",
-  "expectation.cancelled",
-  "expectation.amended",
-  "exception.opened",
-  "exception.resolved",
-  "exception.dismissed",
-  "expectation.created",
-  "movement.recorded",
-  "journal.posted",
-];
+  'movement.decided',
+  'expectation.partially_paid',
+  'expectation.settled',
+  'expectation.cancelled',
+  'allocation.reversed',
+  'expectation.amended',
+  'exception.opened',
+  'exception.resolved',
+  'exception.dismissed',
+  'expectation.created',
+  'movement.recorded',
+  'journal.posted',
+]
 const appendOnly = (table: string) => `
     CREATE TRIGGER ${table}_no_update BEFORE UPDATE ON ${table}
       BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
     CREATE TRIGGER ${table}_no_delete BEFORE DELETE ON ${table}
-      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;`;
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;`
 const journalChecks = (entry: string) => `
       SELECT CASE
         WHEN (SELECT count(*) FROM journal_lines WHERE entry_id = ${entry}) < 2
@@ -144,30 +129,30 @@ const journalChecks = (entry: string) => `
               WHERE m.id = (SELECT movement_id FROM journal_entries WHERE id = ${entry}))
           )
           THEN RAISE(ABORT, 'cash leg does not match the movement')
-      END;`;
+      END;`
 const EXCEPTION_CODES = list([
-  "UNMATCHED_NO_CANDIDATE",
-  "AMBIGUOUS_MATCH",
-  "WRONG_ASSET",
-  "OVERPAYMENT",
-  "DUPLICATE_PAYMENT",
-  "PARTIAL_UNRESOLVED",
-  "LATE_BEYOND_WINDOW",
-  "EXPECTATION_EXPIRED",
-  "MEMO_MISSING",
-  "MEMO_MALFORMED",
-  "MEMO_TRUNCATED",
-  "UNEXPECTED_CREDIT",
-  "UNEXPECTED_DEBIT",
-  "REFUND_UNLINKED",
-  "BALANCE_ATTESTATION_FAILED",
-  "SOURCE_GAP_DETECTED",
-  "ENRICHMENT_MISSING",
-]);
+  'UNMATCHED_NO_CANDIDATE',
+  'AMBIGUOUS_MATCH',
+  'WRONG_ASSET',
+  'OVERPAYMENT',
+  'DUPLICATE_PAYMENT',
+  'PARTIAL_UNRESOLVED',
+  'LATE_BEYOND_WINDOW',
+  'EXPECTATION_EXPIRED',
+  'MEMO_MISSING',
+  'MEMO_MALFORMED',
+  'MEMO_TRUNCATED',
+  'UNEXPECTED_CREDIT',
+  'UNEXPECTED_DEBIT',
+  'REFUND_UNLINKED',
+  'BALANCE_ATTESTATION_FAILED',
+  'SOURCE_GAP_DETECTED',
+  'ENRICHMENT_MISSING',
+])
 
 /** A positive integer in decimal text, no sign, no leading zero. */
 const positive = (column: string) =>
-  `CHECK (typeof(${column}) = 'text' AND ${column} GLOB '[1-9]*' AND ${column} NOT GLOB '*[^0-9]*')`;
+  `CHECK (typeof(${column}) = 'text' AND ${column} GLOB '[1-9]*' AND ${column} NOT GLOB '*[^0-9]*')`
 
 export const MIGRATIONS: readonly string[] = [
   `
@@ -184,7 +169,7 @@ export const MIGRATIONS: readonly string[] = [
       kind           TEXT NOT NULL CHECK (kind IN (${KINDS})),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive("amount")},
+      amount         TEXT NOT NULL ${positive('amount')},
       counterparty   TEXT,
       muxed_id       TEXT,
       memo_type      TEXT CHECK (memo_type IN (${MEMO_TYPES})),
@@ -213,7 +198,7 @@ export const MIGRATIONS: readonly string[] = [
       direction     TEXT NOT NULL CHECK (direction IN (${DIRECTIONS})),
       asset         TEXT NOT NULL,
       decimals      INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount        TEXT NOT NULL ${positive("amount")},
+      amount        TEXT NOT NULL ${positive('amount')},
       muxed_id      TEXT,
       memo_type     TEXT CHECK (memo_type IN (${MEMO_TYPES})),
       memo_value    TEXT,
@@ -239,7 +224,7 @@ export const MIGRATIONS: readonly string[] = [
       expectation_id TEXT NOT NULL REFERENCES expectations (id),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL,
-      amount         TEXT NOT NULL ${positive("amount")},
+      amount         TEXT NOT NULL ${positive('amount')},
       strategy       TEXT NOT NULL,
       score          REAL CHECK (score BETWEEN 0 AND 1),
       created_at     INTEGER NOT NULL,
@@ -307,14 +292,14 @@ export const MIGRATIONS: readonly string[] = [
       side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive("amount")},
+      amount         TEXT NOT NULL ${positive('amount')},
       expectation_id TEXT REFERENCES expectations (id),
       exception_id   TEXT REFERENCES exceptions (id),
       PRIMARY KEY (entry_id, line_no)
     );
     CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
-    ${appendOnly("journal_entries")}
-    ${appendOnly("journal_lines")}
+    ${appendOnly('journal_entries')}
+    ${appendOnly('journal_lines')}
   `,
   // 3: look up a movement's entries without scanning the tenant's whole
   // journal. Without it SQLite answers through the (tenant_id, effective_at)
@@ -396,7 +381,7 @@ PRIMARY KEY (tenant_id, destination)
       active        INTEGER NOT NULL DEFAULT 0
     );
   `,
-  `
+`
     CREATE TABLE exceptions_new (
       seq             INTEGER PRIMARY KEY AUTOINCREMENT,
       id              TEXT NOT NULL UNIQUE,
@@ -429,7 +414,7 @@ PRIMARY KEY (tenant_id, destination)
       side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive("amount")},
+      amount         TEXT NOT NULL ${positive('amount')},
       expectation_id TEXT REFERENCES expectations (id),
       exception_id   TEXT REFERENCES exceptions_new (id),
       PRIMARY KEY (entry_id, line_no)
@@ -445,7 +430,7 @@ PRIMARY KEY (tenant_id, destination)
     CREATE UNIQUE INDEX exceptions_expiry_once ON exceptions (tenant_id, expectation_id)
       WHERE code = 'EXPECTATION_EXPIRED' AND expectation_id IS NOT NULL;
     CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
-    ${appendOnly("journal_lines")}
+    ${appendOnly('journal_lines')}
 
     CREATE TABLE events_new (
       seq        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -523,7 +508,7 @@ PRIMARY KEY (tenant_id, destination)
     ALTER TABLE journal_entries_new RENAME TO journal_entries;
     CREATE INDEX journal_entries_effective ON journal_entries (tenant_id, effective_at);
     CREATE INDEX journal_entries_movement ON journal_entries (tenant_id, movement_id, seq);
-    ${appendOnly("journal_entries")}
+    ${appendOnly('journal_entries')}
     CREATE TABLE journal_lines (
       entry_id TEXT NOT NULL REFERENCES journal_entries(id),
       line_no INTEGER NOT NULL CHECK (line_no >= 1), tenant_id TEXT NOT NULL,
@@ -531,14 +516,14 @@ PRIMARY KEY (tenant_id, destination)
       role TEXT NOT NULL CHECK (role IN (${LINE_ROLES}, 'other')),
       side TEXT NOT NULL CHECK (side IN ('debit','credit')),
       asset TEXT NOT NULL, decimals INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount TEXT NOT NULL ${positive("amount")},
+      amount TEXT NOT NULL ${positive('amount')},
       expectation_id TEXT REFERENCES expectations(id), exception_id TEXT REFERENCES exceptions(id),
       PRIMARY KEY(entry_id,line_no)
     );
     INSERT INTO journal_lines SELECT * FROM saved_journal_lines;
     DROP TABLE saved_journal_lines;
     CREATE INDEX journal_lines_account ON journal_lines(tenant_id,account,asset);
-    ${appendOnly("journal_lines")}
+    ${appendOnly('journal_lines')}
 
     CREATE TABLE IF NOT EXISTS movement_valuations (
       tenant_id        TEXT NOT NULL,
@@ -560,23 +545,23 @@ PRIMARY KEY (tenant_id, destination)
       seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, tenant_id TEXT NOT NULL,
       credit_movement_id TEXT NOT NULL REFERENCES movements(id), refund_movement_id TEXT NOT NULL UNIQUE REFERENCES movements(id),
       asset TEXT NOT NULL, decimals INTEGER NOT NULL CHECK(decimals BETWEEN 0 AND 38),
-      amount TEXT NOT NULL ${positive("amount")}, residual_amount TEXT NOT NULL, created_at INTEGER NOT NULL
+      amount TEXT NOT NULL ${positive('amount')}, residual_amount TEXT NOT NULL, created_at INTEGER NOT NULL
     );
     CREATE INDEX refund_credit ON refund_links(tenant_id,credit_movement_id,seq);
     CREATE INDEX IF NOT EXISTS movements_transaction ON movements(tenant_id,account,tx_hash);
-    ${appendOnly("refund_links")}
+    ${appendOnly('refund_links')}
     CREATE TABLE journal_lines_refunds (
       entry_id TEXT NOT NULL REFERENCES journal_entries(id), line_no INTEGER NOT NULL CHECK(line_no>=1),
       tenant_id TEXT NOT NULL, account TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN (${LINE_ROLES},'other','refund_clearing')),
       side TEXT NOT NULL CHECK(side IN ('debit','credit')), asset TEXT NOT NULL, decimals INTEGER NOT NULL CHECK(decimals BETWEEN 0 AND 38),
-      amount TEXT NOT NULL ${positive("amount")}, expectation_id TEXT REFERENCES expectations(id), exception_id TEXT REFERENCES exceptions(id),
+      amount TEXT NOT NULL ${positive('amount')}, expectation_id TEXT REFERENCES expectations(id), exception_id TEXT REFERENCES exceptions(id),
       PRIMARY KEY(entry_id,line_no)
     );
     INSERT INTO journal_lines_refunds SELECT * FROM journal_lines;
     DROP TABLE journal_lines;
     ALTER TABLE journal_lines_refunds RENAME TO journal_lines;
     CREATE INDEX journal_lines_account ON journal_lines(tenant_id,account,asset);
-    ${appendOnly("journal_lines")}
+    ${appendOnly('journal_lines')}
   `,
 
   // 14: webhook delivery observability and replay audit. Separate from the
@@ -669,7 +654,7 @@ PRIMARY KEY (tenant_id, destination)
     ALTER TABLE journal_entries_current RENAME TO journal_entries;
     CREATE INDEX journal_entries_effective ON journal_entries (tenant_id, effective_at);
     CREATE INDEX journal_entries_movement ON journal_entries (tenant_id, movement_id, seq);
-    ${appendOnly("journal_entries")}
+    ${appendOnly('journal_entries')}
     CREATE TABLE journal_lines (
       entry_id       TEXT NOT NULL REFERENCES journal_entries (id),
       line_no        INTEGER NOT NULL CHECK (line_no >= 1),
@@ -679,7 +664,7 @@ PRIMARY KEY (tenant_id, destination)
       side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive("amount")},
+      amount         TEXT NOT NULL ${positive('amount')},
       expectation_id TEXT REFERENCES expectations (id),
       exception_id   TEXT REFERENCES exceptions (id),
       PRIMARY KEY (entry_id, line_no)
@@ -687,7 +672,7 @@ PRIMARY KEY (tenant_id, destination)
     INSERT INTO journal_lines SELECT * FROM saved_journal_lines;
     DROP TABLE saved_journal_lines;
     CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
-    ${appendOnly("journal_lines")}
+    ${appendOnly('journal_lines')}
   `,
   `
     CREATE TABLE account_openings (
@@ -797,7 +782,7 @@ PRIMARY KEY (tenant_id, destination)
       side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive("amount")},
+      amount         TEXT NOT NULL ${positive('amount')},
       expectation_id TEXT REFERENCES expectations (id),
       exception_id   TEXT REFERENCES exceptions (id),
       entity_id      TEXT,
@@ -809,15 +794,15 @@ PRIMARY KEY (tenant_id, destination)
     DROP TABLE saved_journal_lines;
     CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
     CREATE INDEX journal_lines_entity ON journal_lines (tenant_id, entity_id, entry_id);
-    ${appendOnly("journal_lines")}
+    ${appendOnly('journal_lines')}
     CREATE TRIGGER journal_entries_checked AFTER INSERT ON journal_entries
     BEGIN
-      ${journalChecks("NEW.id")}
+      ${journalChecks('NEW.id')}
     END;
     CREATE TRIGGER journal_lines_checked AFTER INSERT ON journal_lines
       WHEN EXISTS (SELECT 1 FROM journal_entries WHERE id = NEW.entry_id)
     BEGIN
-      ${journalChecks("NEW.entry_id")}
+      ${journalChecks('NEW.entry_id')}
     END;
   `,
   `
@@ -842,7 +827,7 @@ PRIMARY KEY (tenant_id, destination)
       direction         TEXT NOT NULL CHECK (direction IN (${DIRECTIONS})),
       asset             TEXT NOT NULL,
       decimals          INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount            TEXT NOT NULL ${positive("amount")},
+      amount            TEXT NOT NULL ${positive('amount')},
       memo_type         TEXT CHECK (memo_type IN (${MEMO_TYPES})),
       memo_value        TEXT,
       memo_text         BLOB,
@@ -896,7 +881,7 @@ PRIMARY KEY (tenant_id, destination)
     UPDATE sqlite_sequence
        SET seq = max(seq, (SELECT coalesce(max(pruned_through), 0) FROM event_prune_state))
      WHERE name = 'events';
-  `, // Numbered export batches. Each mark from `exports` becomes batch 0.
+  `,  // Numbered export batches. Each mark from `exports` becomes batch 0.
   `
     CREATE TABLE IF NOT EXISTS export_batches (
       tenant_id   TEXT NOT NULL,
@@ -917,7 +902,199 @@ PRIMARY KEY (tenant_id, destination)
              CASE WHEN last_exported_at < 100000000000 THEN last_exported_at * 1000 ELSE last_exported_at END
         FROM exports;
   `,
+  // Migration checksums table for detecting edited or tampered migrations.
+  `
+    CREATE TABLE IF NOT EXISTS migrations (
+      version    INTEGER PRIMARY KEY,
+      checksum   TEXT NOT NULL,
+      applied_at INTEGER NOT NULL
+    );
+  `,
+  // Tenant removal audit log and tenant-scoped delete guards on append-only tables.
+  `
+    CREATE TABLE IF NOT EXISTS tenant_removals (
+      id                TEXT PRIMARY KEY,
+      removed_tenant_id TEXT NOT NULL,
+      removed_at        INTEGER NOT NULL,
+      actor             TEXT NOT NULL,
+      reason            TEXT NOT NULL,
+      row_counts        TEXT NOT NULL CHECK (json_valid(row_counts))
+    );
+    CREATE INDEX IF NOT EXISTS tenant_removals_tenant ON tenant_removals (removed_tenant_id, removed_at);
 
+    DROP TRIGGER IF EXISTS journal_entries_no_delete;
+    CREATE TRIGGER journal_entries_no_delete BEFORE DELETE ON journal_entries
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
+
+    DROP TRIGGER IF EXISTS journal_lines_no_delete;
+    CREATE TRIGGER journal_lines_no_delete BEFORE DELETE ON journal_lines
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
+
+    DROP TRIGGER IF EXISTS journal_period_actions_no_delete;
+    CREATE TRIGGER journal_period_actions_no_delete BEFORE DELETE ON journal_period_actions
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'journal period actions are append-only'); END;
+
+    DROP TRIGGER IF EXISTS refund_links_no_delete;
+    CREATE TRIGGER refund_links_no_delete BEFORE DELETE ON refund_links
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
+
+    DROP TRIGGER IF EXISTS events_no_delete;
+    CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+      WHEN nostro_event_prune_allowed() = 0 AND nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the event log is append-only'); END;
+  `,
+  // Tenant-scoped keyset pages must not scan other tenants' sequence rows.
+  `
+    CREATE INDEX IF NOT EXISTS movements_tenant_seq ON movements (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS expectations_tenant_seq ON expectations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS exceptions_tenant_seq ON exceptions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS journal_entries_tenant_seq ON journal_entries (tenant_id, seq);
+  `,
+  `
+    UPDATE exceptions SET evidence = json_set(evidence, '$.expiresAt',
+      (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', expires_at / 1000.0, 'unixepoch')
+       FROM expectations WHERE id = exceptions.expectation_id AND tenant_id = exceptions.tenant_id))
+      WHERE code = 'EXPECTATION_EXPIRED';
+    DROP INDEX exceptions_expiry_once;
+    CREATE UNIQUE INDEX exceptions_expiry_once ON exceptions (tenant_id, expectation_id)
+      WHERE code = 'EXPECTATION_EXPIRED' AND status = 'open';
+    CREATE INDEX expectations_expiry ON expectations (tenant_id, status, expires_at);
+  `,
+  `
+    ALTER TABLE expectations ADD COLUMN schedule_id TEXT;
+    ALTER TABLE expectations ADD COLUMN schedule_period TEXT;
+    ALTER TABLE schedules ADD COLUMN due_after_days INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE schedules ADD COLUMN expires_after_days INTEGER;
+    ALTER TABLE schedules ADD COLUMN generated_through INTEGER;
+    UPDATE expectations SET schedule_id = json_extract(metadata, '$.scheduleId'), schedule_period = json_extract(metadata, '$.schedulePeriod');
+  `,
+  `
+    ALTER TABLE allocations RENAME TO old_allocations;
+    CREATE TABLE allocations (
+      seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+      id             TEXT NOT NULL UNIQUE,
+      tenant_id      TEXT NOT NULL,
+      movement_id    TEXT NOT NULL REFERENCES movements (id),
+      expectation_id TEXT NOT NULL REFERENCES expectations (id),
+      asset          TEXT NOT NULL,
+      decimals       INTEGER NOT NULL,
+      amount         TEXT NOT NULL ${positive('amount')},
+      strategy       TEXT NOT NULL,
+      score          REAL CHECK (score BETWEEN 0 AND 1),
+      created_at     INTEGER NOT NULL,
+      decision       TEXT CHECK (decision IS NULL OR json_valid(decision)),
+      reversed_at    INTEGER,
+      reversal_reason TEXT,
+      CHECK ((reversed_at IS NULL) = (reversal_reason IS NULL))
+    );
+    INSERT INTO allocations (seq, id, tenant_id, movement_id, expectation_id, asset, decimals, amount, strategy, score, created_at, decision)
+      SELECT seq, id, tenant_id, movement_id, expectation_id, asset, decimals, amount, strategy, score, created_at, decision FROM old_allocations;
+    DROP TABLE old_allocations;
+    CREATE INDEX allocations_expectation ON allocations (expectation_id);
+    CREATE UNIQUE INDEX allocations_unique ON allocations (movement_id, expectation_id) WHERE reversed_at IS NULL;
+    CREATE TABLE events_new (
+      seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+      id         TEXT NOT NULL UNIQUE,
+      tenant_id  TEXT NOT NULL,
+      type       TEXT NOT NULL CHECK (type IN (${list(EVENT_TYPES)})),
+      subject_id TEXT NOT NULL,
+      payload    TEXT NOT NULL CHECK (json_valid(payload)),
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO events_new (seq, id, tenant_id, type, subject_id, payload, created_at)
+      SELECT seq, id, tenant_id, type, subject_id, payload, created_at FROM events;
+    DROP TABLE events;
+    ALTER TABLE events_new RENAME TO events;
+    CREATE INDEX events_tenant ON events (tenant_id, seq);
+    CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+      BEGIN SELECT RAISE(ABORT, 'the event log is append-only'); END;
+    CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+      WHEN nostro_event_prune_allowed() = 0 AND nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the event log is append-only'); END;
+    INSERT INTO sqlite_sequence (name, seq)
+      SELECT 'events', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'events');
+    UPDATE sqlite_sequence
+       SET seq = max(seq, (SELECT coalesce(max(pruned_through), 0) FROM event_prune_state))
+     WHERE name = 'events';
+  `,
+  // Query indexes for movements (asset, seq) and expectations (due_at), plus append-only api_writes audit table.
+  `
+    CREATE INDEX movements_tenant_asset_seq ON movements (tenant_id, asset, seq);
+    CREATE INDEX expectations_tenant_due_at ON expectations (tenant_id, due_at);
+
+    CREATE TABLE api_writes (
+      seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id   TEXT NOT NULL,
+      phase        TEXT NOT NULL CHECK (phase IN ('started', 'finished')),
+      tenant_id    TEXT NOT NULL,
+      occurred_at  INTEGER NOT NULL,
+      key_id       TEXT NOT NULL,
+      key_label    TEXT,
+      method       TEXT NOT NULL CHECK (method IN ('POST', 'DELETE')),
+      operation_id TEXT NOT NULL,
+      subject_id   TEXT,
+      body_sha256  TEXT,
+      status_code  INTEGER,
+      problem_code TEXT
+    );
+    CREATE INDEX api_writes_tenant_seq ON api_writes (tenant_id, seq);
+    CREATE INDEX api_writes_tenant_request ON api_writes (tenant_id, request_id);
+    CREATE INDEX api_writes_tenant_key ON api_writes (tenant_id, key_id, seq);
+    CREATE INDEX api_writes_tenant_subject ON api_writes (tenant_id, subject_id, seq);
+    CREATE INDEX api_writes_tenant_operation ON api_writes (tenant_id, operation_id, seq);
+    CREATE TRIGGER api_writes_no_update BEFORE UPDATE ON api_writes
+      BEGIN SELECT RAISE(ABORT, 'api_writes is append-only'); END;
+    CREATE TRIGGER api_writes_no_delete BEFORE DELETE ON api_writes
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'api_writes is append-only'); END;
+  `,
+  // A period close records the blockers it accepted and why (issue #220).
+  `
+    ALTER TABLE journal_period_actions ADD COLUMN accepted_open TEXT;
+    ALTER TABLE journal_period_actions ADD COLUMN blocker_counts TEXT;
+  `,
+  `
+    CREATE TABLE source_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id TEXT NOT NULL, network TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('effect','operation','transaction')),
+      horizon_id TEXT NOT NULL, digest TEXT NOT NULL, json TEXT NOT NULL CHECK (json_valid(json)),
+      first_seen_at INTEGER NOT NULL,
+      UNIQUE (tenant_id, network, kind, horizon_id, digest)
+    );
+    CREATE TABLE movement_source_records (
+      tenant_id TEXT NOT NULL,
+      movement_id TEXT NOT NULL REFERENCES movements(id),
+      source_record_id INTEGER NOT NULL REFERENCES source_records(id),
+      PRIMARY KEY (movement_id, source_record_id)
+    );
+    CREATE INDEX movement_source_records_record ON movement_source_records(source_record_id);
+    CREATE INDEX movement_source_records_tenant ON movement_source_records(tenant_id, movement_id);
+  `,
+  `
+    -- Each network label is pinned to one chain, shared by all tenants (#167).
+    CREATE TABLE networks (
+      label      TEXT PRIMARY KEY,
+      passphrase TEXT NOT NULL,
+      pinned_at  INTEGER NOT NULL
+    );
+  `,
+  // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
+  // Existing keys get NULL in each: they never expire and use the server's default rate.
+  `
+    ALTER TABLE api_keys ADD COLUMN expires_at INTEGER;
+    ALTER TABLE api_keys ADD COLUMN rate_per_minute INTEGER CHECK (rate_per_minute IS NULL OR rate_per_minute > 0);
+    ALTER TABLE api_keys ADD COLUMN replaced_by TEXT;
+  `,
+  // Find a payment by its memo, of any type (issue #258).
+  `
+    CREATE INDEX IF NOT EXISTS movements_memo_value ON movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS movements_memo_text ON movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  `,
   // Accrual entries belong to an expectation and have their own posting sequence.
   `
     CREATE TABLE saved_journal_lines AS SELECT * FROM journal_lines;
@@ -958,7 +1135,7 @@ PRIMARY KEY (tenant_id, destination)
       side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
       asset          TEXT NOT NULL,
       decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
-      amount         TEXT NOT NULL ${positive("amount")},
+      amount         TEXT NOT NULL ${positive('amount')},
       expectation_id TEXT REFERENCES expectations (id),
       exception_id   TEXT REFERENCES exceptions (id),
       entity_id      TEXT,
@@ -986,18 +1163,28 @@ PRIMARY KEY (tenant_id, destination)
      WHERE id IN (SELECT id FROM legacy_accrual_entries);
     DROP TABLE legacy_accrual_entries;
     DROP TABLE saved_journal_lines;
-    ${appendOnly("journal_entries")}
+    ${appendOnly('journal_entries')}
     CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
     CREATE INDEX journal_lines_entity ON journal_lines (tenant_id, entity_id, entry_id);
-    ${appendOnly("journal_lines")}
+    ${appendOnly('journal_lines')}
+    -- Keep main's tenant removal: the rebuilt tables must still let removeTenant delete them.
+    DROP TRIGGER journal_entries_no_delete;
+    CREATE TRIGGER journal_entries_no_delete BEFORE DELETE ON journal_entries
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
+    DROP TRIGGER journal_lines_no_delete;
+    CREATE TRIGGER journal_lines_no_delete BEFORE DELETE ON journal_lines
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
+    CREATE INDEX journal_entries_tenant_seq ON journal_entries (tenant_id, seq);
     CREATE TRIGGER journal_entries_checked AFTER INSERT ON journal_entries
     BEGIN
-      ${journalChecks("NEW.id")}
+      ${journalChecks('NEW.id')}
     END;
     CREATE TRIGGER journal_lines_checked AFTER INSERT ON journal_lines
       WHEN EXISTS (SELECT 1 FROM journal_entries WHERE id = NEW.entry_id)
     BEGIN
-      ${journalChecks("NEW.entry_id")}
+      ${journalChecks('NEW.entry_id')}
     END;
   `,
   // Reversal links and frozen dimension snapshots (issues #216, #217).
@@ -1006,4 +1193,24 @@ PRIMARY KEY (tenant_id, destination)
     CREATE UNIQUE INDEX journal_entries_reversal ON journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
     ALTER TABLE journal_lines ADD COLUMN dimensions TEXT;
   `,
-];
+]
+
+export const SCHEMA_LISTS = {
+  movementKinds: CORE_MOVEMENT_KINDS,
+  dispositions: CORE_DISPOSITIONS,
+  expectationStatuses: CORE_EXPECTATION_STATUSES,
+  exceptionCodes: CORE_EXCEPTION_CODES,
+  lineRoles: CORE_LINE_ROLES,
+  journalEntryKinds: CORE_JOURNAL_ENTRY_KINDS,
+  eventTypes: CORE_EVENT_TYPES,
+} as const
+
+export const MIGRATION_CHECKSUMS: readonly string[] = MIGRATIONS.map((sql) => migrationChecksum(sql))
+
+/** Known checksums from published 0.1.0 releases for historical migrations. */
+export const KNOWN_010_CHECKSUMS: Readonly<Record<number, readonly string[]>> = {}
+
+export function isAcceptedMigrationChecksum(version: number, checksum: string): boolean {
+  if (MIGRATION_CHECKSUMS[version - 1] === checksum) return true
+  return KNOWN_010_CHECKSUMS[version]?.includes(checksum) ?? false
+}

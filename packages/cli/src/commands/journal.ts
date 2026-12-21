@@ -82,6 +82,7 @@ ${COMMON_HELP}`,
     reason: { type: 'string' },
     note: { type: 'string' },
     'posted-by': { type: 'string' },
+    movement: { type: 'string' },
     'effective-at': { type: 'string' },
     entity: { type: 'string' },
     line: { type: 'string', multiple: true },
@@ -95,7 +96,8 @@ ${COMMON_HELP}`,
 
     if (sub === 'reverse') {
       if (id === undefined || id.trim() === '') throw new UsageError('journal reverse requires an entry id.')
-      if (reason === undefined || reason.trim() === '') throw new UsageError('journal reverse requires --reason <text>.')
+      if (reason === undefined || reason.trim() === '')
+        throw new UsageError('journal reverse requires --reason <text>.')
       const note = string(args, 'note')
       const postedBy = string(args, 'posted-by')
       const effectiveAt = date(args, 'effective-at')
@@ -122,11 +124,17 @@ ${COMMON_HELP}`,
         if (entry === undefined) throw new UsageError(`Unknown journal entry ${id}.`)
         const reversal = (await store.listJournalEntries({ tenantId, reversesEntryId: id }))[0] ?? null
         if (isJson) {
-          await write(io.stdout, json({ ...entryJson(entry), reversal: reversal === null ? null : entryJson(reversal) }))
+          await write(
+            io.stdout,
+            json({ ...entryJson(entry), reversal: reversal === null ? null : entryJson(reversal) }),
+          )
         } else {
           await write(io.stdout, `Entry ${entry.id} (${entry.kind}, seq ${entry.seq})\n`)
           for (const [i, line] of entry.lines.entries()) {
-            await write(io.stdout, `  ${i + 1}. ${line.side} ${line.amount.toString()} ${line.account}${line.entityId ? ` [${line.entityId}]` : ''}\n`)
+            await write(
+              io.stdout,
+              `  ${i + 1}. ${line.side} ${line.amount.toString()} ${line.account}${line.entityId ? ` [${line.entityId}]` : ''}\n`,
+            )
           }
           if (reversal !== null) await write(io.stdout, `Reversed by ${reversal.id}.\n`)
         }
@@ -148,6 +156,7 @@ ${COMMON_HELP}`,
 
     const note = string(args, 'note')
     const postedBy = string(args, 'posted-by')
+    const movementId = string(args, 'movement')
     const entityId = string(args, 'entity')
     const effectiveAt = date(args, 'effective-at')
 
@@ -191,6 +200,7 @@ ${COMMON_HELP}`,
         reason,
         ...(note !== undefined ? { note } : {}),
         ...(postedBy !== undefined ? { postedBy } : {}),
+        ...(movementId !== undefined ? { movementId } : {}),
         ...(entityId !== undefined ? { entityId } : {}),
         ...(effectiveAt !== undefined ? { effectiveAt } : {}),
         lines,

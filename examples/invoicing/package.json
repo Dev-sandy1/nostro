@@ -2,8 +2,17 @@
   "name": "@nostro-labs/example-invoicing",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
-    "start": "node server.mjs",
+    "start": "node start.mjs",
     "test": "node smoke-test.mjs"
+  },
+  "dependencies": {
+    "@nostro-labs/cli": "^0.1.0",
+    "@nostro-labs/client": "^0.1.0",
+    "@nostro-labs/nostro": "^0.1.0",
+    "better-sqlite3": "^12.11.1"
   }
 }

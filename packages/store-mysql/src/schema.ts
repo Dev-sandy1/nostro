@@ -1,147 +1,123 @@
-const DB_RE = /^[A-Za-z0-9_$]{1,64}$/;
+/**
+ * The MySQL schema, as ordered migrations.
+ *
+ * Append new migrations; never edit one that has shipped.
+ *
+ * How to add a new value to a closed list (e.g. EXCEPTION_CODES, LINE_ROLES, EVENT_TYPES):
+ * 1. Add the value to the exported constant in `@nostro-labs/nostro`.
+ * 2. Leave existing migrations untouched with their literal lists so their checksums never change.
+ * 3. Append a new migration that updates the CHECK constraint using the imported list from `@nostro-labs/nostro`.
+ * 4. Update `SCHEMA_LISTS` and regenerate the schema manifest.
+ */
+import {
+  DISPOSITIONS as CORE_DISPOSITIONS,
+  EVENT_TYPES as CORE_EVENT_TYPES,
+  EXCEPTION_CODES as CORE_EXCEPTION_CODES,
+  EXPECTATION_STATUSES as CORE_EXPECTATION_STATUSES,
+  JOURNAL_ENTRY_KINDS as CORE_JOURNAL_ENTRY_KINDS,
+  LINE_ROLES as CORE_LINE_ROLES,
+  MOVEMENT_KINDS as CORE_MOVEMENT_KINDS,
+  migrationChecksum,
+} from '@nostro-labs/nostro'
+
+const DB_RE = /^[A-Za-z0-9_$]{1,64}$/
 
 export function quoteSchema(schema: string): string {
   if (!DB_RE.test(schema)) {
-    throw new Error(
-      `Invalid database name ${JSON.stringify(schema)}: use letters, digits, _ and $.`,
-    );
+    throw new Error(`Invalid database name ${JSON.stringify(schema)}: use letters, digits, _ and $.`)
   }
-  return `\`${schema}\``;
+  return `\`${schema}\``
 }
 
-const list = (values: readonly string[]) =>
-  values.map((v) => `'${v}'`).join(", ");
+const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(', ')
 
-const KINDS = list(["transfer", "mint", "burn", "clawback", "fee"]);
-const DIRECTIONS = list(["credit", "debit"]);
-const DISPOSITIONS = list([
-  "pending",
-  "allocated",
-  "partial",
-  "exception",
-  "ignored",
-]);
-const MEMO_TYPES = list(["text", "id", "hash", "return"]);
-const EXPECTATION_STATUSES = list([
-  "open",
-  "partially_paid",
-  "settled",
-  "cancelled",
-]);
-const EXCEPTION_STATUSES = list(["open", "resolved", "dismissed"]);
+const KINDS = list(['transfer', 'mint', 'burn', 'clawback', 'fee'])
+const DIRECTIONS = list(['credit', 'debit'])
+const DISPOSITIONS = list(['pending', 'allocated', 'partial', 'exception', 'ignored'])
+const MEMO_TYPES = list(['text', 'id', 'hash', 'return'])
+const EXPECTATION_STATUSES = list(['open', 'partially_paid', 'settled', 'cancelled'])
+const EXCEPTION_STATUSES = list(['open', 'resolved', 'dismissed'])
 const LINE_ROLES = list([
-  "cash",
-  "issued",
-  "receivable",
-  "payable",
-  "unapplied",
-  "customer_credit",
-  "unexplained",
-  "network_fees",
-  "uncategorized_income",
-  "uncategorized_expense",
-  "conversion",
-]);
-const ENTRY_KINDS = list(["initial", "reclass", "correction"]);
-const MANUAL_ENTRY_KINDS = list([
-  "initial",
-  "reclass",
-  "correction",
-  "conversion",
-  "manual",
-]);
+  'cash',
+  'issued',
+  'receivable',
+  'payable',
+  'unapplied',
+  'customer_credit',
+  'unexplained',
+  'network_fees',
+  'uncategorized_income',
+  'uncategorized_expense',
+  'conversion',
+])
+const ENTRY_KINDS = list(['initial', 'reclass', 'correction'])
+const MANUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual'])
 const CURRENT_LINE_ROLES = list([
-  "cash",
-  "issued",
-  "receivable",
-  "payable",
-  "unapplied",
-  "customer_credit",
-  "unexplained",
-  "network_fees",
-  "uncategorized_income",
-  "uncategorized_expense",
-  "conversion",
-  "refund_clearing",
-  "deposit_clearing",
-  "redemption_payable",
-  "clawback",
-  "due_to",
-  "due_from",
-  "in_transit",
-  "opening_balance",
-  "other",
-]);
-const CURRENT_ENTRY_KINDS = list([
-  "initial",
-  "reclass",
-  "correction",
-  "conversion",
-  "manual",
-  "opening",
-]);
-const ACCRUAL_ENTRY_KINDS = list([
-  "initial",
-  "reclass",
-  "correction",
-  "conversion",
-  "manual",
-  "opening",
-  "accrual",
-]);
+  'cash',
+  'issued',
+  'receivable',
+  'payable',
+  'unapplied',
+  'customer_credit',
+  'unexplained',
+  'network_fees',
+  'uncategorized_income',
+  'uncategorized_expense',
+  'conversion',
+  'refund_clearing',
+  'deposit_clearing',
+  'redemption_payable',
+  'clawback',
+  'due_to',
+  'due_from',
+  'in_transit',
+  'opening_balance',
+  'other',
+])
+const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+const ACCRUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening', 'accrual'])
 const EVENT_TYPES = list([
-  "movement.decided",
-  "expectation.partially_paid",
-  "expectation.settled",
-  "expectation.cancelled",
-  "expectation.amended",
-  "exception.opened",
-  "exception.resolved",
-  "exception.dismissed",
-  "expectation.created",
-  "movement.recorded",
-  "journal.posted",
-]);
+  'movement.decided',
+  'expectation.partially_paid',
+  'expectation.settled',
+  'expectation.cancelled',
+  'allocation.reversed',
+  'expectation.amended',
+  'exception.opened',
+  'exception.resolved',
+  'exception.dismissed',
+  'expectation.created',
+  'movement.recorded',
+  'journal.posted',
+])
 const EXCEPTION_CODES = list([
-  "UNMATCHED_NO_CANDIDATE",
-  "AMBIGUOUS_MATCH",
-  "WRONG_ASSET",
-  "OVERPAYMENT",
-  "DUPLICATE_PAYMENT",
-  "PARTIAL_UNRESOLVED",
-  "LATE_BEYOND_WINDOW",
-  "EXPECTATION_EXPIRED",
-  "MEMO_MISSING",
-  "MEMO_MALFORMED",
-  "MEMO_TRUNCATED",
-  "UNEXPECTED_CREDIT",
-  "UNEXPECTED_DEBIT",
-  "REFUND_UNLINKED",
-  "BALANCE_ATTESTATION_FAILED",
-  "SOURCE_GAP_DETECTED",
-  "ENRICHMENT_MISSING",
-]);
+  'UNMATCHED_NO_CANDIDATE',
+  'AMBIGUOUS_MATCH',
+  'WRONG_ASSET',
+  'OVERPAYMENT',
+  'DUPLICATE_PAYMENT',
+  'PARTIAL_UNRESOLVED',
+  'LATE_BEYOND_WINDOW',
+  'EXPECTATION_EXPIRED',
+  'MEMO_MISSING',
+  'MEMO_MALFORMED',
+  'MEMO_TRUNCATED',
+  'UNEXPECTED_CREDIT',
+  'UNEXPECTED_DEBIT',
+  'REFUND_UNLINKED',
+  'BALANCE_ATTESTATION_FAILED',
+  'SOURCE_GAP_DETECTED',
+  'ENRICHMENT_MISSING',
+])
 
-const ENGINE =
-  " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin ROW_FORMAT=DYNAMIC";
-const T = "VARCHAR(191)";
-const TIME = "DATETIME(6)";
-const MONEY = "DECIMAL(40, 0)";
+const ENGINE = ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin ROW_FORMAT=DYNAMIC'
+const T = 'VARCHAR(191)'
+const TIME = 'DATETIME(6)'
+const MONEY = 'DECIMAL(40, 0)'
 
-const appendOnly = (
-  s: string,
-  table: string,
-  message: string,
-  guard = "",
-): string[] => {
-  const condition =
-    guard === ""
-      ? ""
-      : `  IF ${guard} THEN\n    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${message}';\n  END IF;`;
-  const body =
-    condition === ""
-      ? `  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${message}';`
-      : condition;
+const appendOnly = (s: string, table: string, message: string, guard = ''): string[] => {
+  const condition = guard === '' ? '' : `  IF ${guard} THEN\n    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${message}';\n  END IF;`
+  const body = condition === '' ? `  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${message}';` : condition
   return [
     `CREATE TRIGGER ${table}_append_only_u BEFORE UPDATE ON ${s}.${table}
        FOR EACH ROW BEGIN
@@ -151,8 +127,8 @@ const appendOnly = (
        FOR EACH ROW BEGIN
      ${body}
        END`,
-  ];
-};
+  ]
+}
 
 export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
   (s) => [
@@ -301,8 +277,8 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        PRIMARY KEY (entry_id, line_no)
      )${ENGINE}`,
     `CREATE INDEX journal_lines_account ON ${s}.journal_lines (tenant_id, account, asset)`,
-    ...appendOnly(s, "journal_entries", "the journal is append-only"),
-    ...appendOnly(s, "journal_lines", "the journal is append-only"),
+    ...appendOnly(s, 'journal_entries', 'the journal is append-only'),
+    ...appendOnly(s, 'journal_lines', 'the journal is append-only'),
   ],
 
   (s) => [
@@ -316,7 +292,7 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        created_at ${TIME} NOT NULL
      )${ENGINE}`,
     `CREATE INDEX events_tenant ON ${s}.events (tenant_id, seq)`,
-    ...appendOnly(s, "events", "the event log is append-only"),
+    ...appendOnly(s, 'events', 'the event log is append-only'),
   ],
 
   (s) => [
@@ -334,11 +310,7 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        )
      )${ENGINE}`,
     `CREATE INDEX journal_period_actions_tenant ON ${s}.journal_period_actions (tenant_id, seq)`,
-    ...appendOnly(
-      s,
-      "journal_period_actions",
-      "journal period actions are append-only",
-    ),
+    ...appendOnly(s, 'journal_period_actions', 'journal period actions are append-only'),
   ],
 
   (s) => [
@@ -615,11 +587,11 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        last_error_at   ${TIME},
         PRIMARY KEY (tenant_id, network, source, account)
       )${ENGINE}`,
-  ],
+   ],
 
-  (s) => [
-    `ALTER TABLE ${s}.allocations ADD COLUMN decision LONGTEXT`,
-    `CREATE TABLE IF NOT EXISTS ${s}.decisions (
+   (s) => [
+     `ALTER TABLE ${s}.allocations ADD COLUMN decision LONGTEXT`,
+     `CREATE TABLE IF NOT EXISTS ${s}.decisions (
         seq         BIGINT NOT NULL AUTO_INCREMENT UNIQUE KEY,
         tenant_id   ${T} NOT NULL,
         movement_id ${T} NOT NULL REFERENCES ${s}.movements (id),
@@ -627,8 +599,8 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
         snapshot    LONGTEXT NOT NULL,
         CONSTRAINT decisions_unique UNIQUE (tenant_id, movement_id)
       )${ENGINE}`,
-    `CREATE INDEX decisions_range ON ${s}.decisions (tenant_id, decided_at, seq)`,
-    `CREATE TABLE IF NOT EXISTS ${s}.schedules (
+     `CREATE INDEX decisions_range ON ${s}.decisions (tenant_id, decided_at, seq)`,
+     `CREATE TABLE IF NOT EXISTS ${s}.schedules (
         id                ${T} PRIMARY KEY,
         tenant_id         ${T} NOT NULL,
         reference_pattern ${T} NOT NULL,
@@ -648,8 +620,8 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
         created_at        ${TIME} NOT NULL,
         updated_at        ${TIME} NOT NULL
       )${ENGINE}`,
-    `CREATE INDEX schedules_tenant ON ${s}.schedules (tenant_id, ended_at, start_at)`,
-  ],
+     `CREATE INDEX schedules_tenant ON ${s}.schedules (tenant_id, ended_at, start_at)`,
+   ],
 
   (s) => [
     `CREATE INDEX movements_tx_hash ON ${s}.movements (tenant_id, tx_hash)`,
@@ -662,7 +634,7 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
   (s) => [
     `ALTER TABLE ${s}.events DROP CHECK events_type_check`,
     `ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}))`,
-  ], // Numbered export batches. Each mark from `exports` becomes batch 0.
+  ],  // Numbered export batches. Each mark from `exports` becomes batch 0.
   (s) => [
     `CREATE TABLE IF NOT EXISTS ${s}.export_batches (
        tenant_id   ${T} NOT NULL,
@@ -680,6 +652,160 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
      )${ENGINE}`,
     `INSERT IGNORE INTO ${s}.export_batches (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
        SELECT tenant_id, destination, 0, '', 1, last_seq, NULL, 0, '{}', '', last_exported_at FROM ${s}.exports`,
+  ],
+  // Store SHA-256 checksums on applied migrations. migrate() adds the column before it runs any
+  // migration (it needs it to verify them), so this only settles its type: MySQL 8.0 has no
+  // ADD COLUMN IF NOT EXISTS, and a plain ADD COLUMN would fail on every database.
+  (s) => [
+    `ALTER TABLE ${s}.migrations MODIFY COLUMN checksum VARCHAR(64)`,
+  ],
+  // Tenant removal audit log and tenant-scoped delete guards on append-only tables.
+  (s) => [
+    `CREATE TABLE IF NOT EXISTS ${s}.tenant_removals (
+       id                ${T} PRIMARY KEY,
+       removed_tenant_id ${T} NOT NULL,
+       removed_at        ${TIME} NOT NULL,
+       actor             TEXT NOT NULL,
+       reason            TEXT NOT NULL,
+       row_counts        LONGTEXT NOT NULL
+     )${ENGINE}`,
+    `CREATE INDEX tenant_removals_tenant ON ${s}.tenant_removals (removed_tenant_id, removed_at)`,
+    `DROP TRIGGER IF EXISTS ${s}.journal_entries_append_only_d`,
+    `CREATE TRIGGER journal_entries_append_only_d BEFORE DELETE ON ${s}.journal_entries
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the journal is append-only';
+         END IF;
+       END`,
+    `DROP TRIGGER IF EXISTS ${s}.journal_lines_append_only_d`,
+    `CREATE TRIGGER journal_lines_append_only_d BEFORE DELETE ON ${s}.journal_lines
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the journal is append-only';
+         END IF;
+       END`,
+    `DROP TRIGGER IF EXISTS ${s}.journal_period_actions_append_only_d`,
+    `CREATE TRIGGER journal_period_actions_append_only_d BEFORE DELETE ON ${s}.journal_period_actions
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'journal period actions are append-only';
+         END IF;
+       END`,
+    `DROP TRIGGER IF EXISTS ${s}.refund_links_append_only_d`,
+    `CREATE TRIGGER refund_links_append_only_d BEFORE DELETE ON ${s}.refund_links
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the journal is append-only';
+         END IF;
+       END`,
+    `DROP TRIGGER IF EXISTS ${s}.events_append_only_d`,
+    `CREATE TRIGGER events_append_only_d BEFORE DELETE ON ${s}.events
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_event_prune, 'off') <> 'on'
+            AND (COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id) THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the event log is append-only';
+         END IF;
+       END`,
+  ],
+  // Tenant-scoped keyset pages must not scan other tenants' sequence rows.
+  (s) => [
+    `CREATE INDEX movements_tenant_seq ON ${s}.movements (tenant_id, seq)`,
+    `CREATE INDEX expectations_tenant_seq ON ${s}.expectations (tenant_id, seq)`,
+    `CREATE INDEX exceptions_tenant_seq ON ${s}.exceptions (tenant_id, seq)`,
+    `CREATE INDEX journal_entries_tenant_seq ON ${s}.journal_entries (tenant_id, seq)`,
+  ],
+  (s) => [
+    `UPDATE ${s}.exceptions x JOIN ${s}.expectations e ON e.tenant_id = x.tenant_id AND e.id = x.expectation_id
+     SET x.evidence = JSON_SET(x.evidence, '$.expiresAt',
+       CONCAT(LEFT(DATE_FORMAT(e.expires_at, '%Y-%m-%dT%H:%i:%s.%f'), 23), 'Z'))
+     WHERE x.code = 'EXPECTATION_EXPIRED'`,
+    `ALTER TABLE ${s}.exceptions MODIFY COLUMN expired_expectation ${T}
+       GENERATED ALWAYS AS (CASE WHEN code = 'EXPECTATION_EXPIRED' AND status = 'open' THEN expectation_id END) STORED`,
+    `CREATE INDEX expectations_expiry ON ${s}.expectations (tenant_id, status, expires_at)`,
+  ],
+  (s) => [
+    `ALTER TABLE ${s}.expectations ADD COLUMN schedule_id TEXT`,
+    `ALTER TABLE ${s}.expectations ADD COLUMN schedule_period TEXT`,
+    `ALTER TABLE ${s}.schedules ADD COLUMN due_after_days INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE ${s}.schedules ADD COLUMN expires_after_days INTEGER`,
+    `ALTER TABLE ${s}.schedules ADD COLUMN generated_through DATETIME(6)`,
+    `UPDATE ${s}.expectations SET schedule_id = JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.scheduleId')), schedule_period = JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.schedulePeriod'))`,
+  ],
+  (s) => [
+    `ALTER TABLE ${s}.allocations ADD COLUMN reversed_at ${TIME}, ADD COLUMN reversal_reason TEXT,
+       ADD COLUMN live_expectation ${T} GENERATED ALWAYS AS (CASE WHEN reversed_at IS NULL THEN expectation_id END) STORED,
+       DROP INDEX allocations_unique, ADD UNIQUE INDEX allocations_unique (movement_id, live_expectation)`,
+    `ALTER TABLE ${s}.events DROP CHECK events_type_check`,
+    `ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}))`,
+  ],
+  // Query indexes for movements (asset, seq) and expectations (due_at), plus append-only api_writes audit table.
+  (s) => [
+    `CREATE INDEX movements_tenant_asset_seq ON ${s}.movements (tenant_id, asset, seq)`,
+    `CREATE INDEX expectations_tenant_due_at ON ${s}.expectations (tenant_id, due_at)`,
+    `CREATE TABLE ${s}.api_writes (
+       seq          BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+       request_id   VARCHAR(128) NOT NULL,
+       phase        VARCHAR(16) NOT NULL CONSTRAINT api_writes_phase_check CHECK (phase IN ('started', 'finished')),
+       tenant_id    VARCHAR(128) NOT NULL,
+       occurred_at  DATETIME(6) NOT NULL,
+       key_id       VARCHAR(128) NOT NULL,
+       key_label    VARCHAR(255),
+       method       VARCHAR(16) NOT NULL CONSTRAINT api_writes_method_check CHECK (method IN ('POST', 'DELETE')),
+       operation_id VARCHAR(128) NOT NULL,
+       subject_id   VARCHAR(255),
+       body_sha256  VARCHAR(64),
+       status_code  INTEGER,
+       problem_code VARCHAR(128)
+     ) ENGINE=InnoDB`,
+    `CREATE INDEX api_writes_tenant_seq ON ${s}.api_writes (tenant_id, seq)`,
+    `CREATE INDEX api_writes_tenant_request ON ${s}.api_writes (tenant_id, request_id)`,
+    `CREATE INDEX api_writes_tenant_key ON ${s}.api_writes (tenant_id, key_id, seq)`,
+    `CREATE INDEX api_writes_tenant_subject ON ${s}.api_writes (tenant_id, subject_id, seq)`,
+    `CREATE INDEX api_writes_tenant_operation ON ${s}.api_writes (tenant_id, operation_id, seq)`,
+    `CREATE TRIGGER api_writes_append_only_u BEFORE UPDATE ON ${s}.api_writes
+       FOR EACH ROW BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'api_writes is append-only'; END`,
+    `CREATE TRIGGER api_writes_append_only_d BEFORE DELETE ON ${s}.api_writes
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'api_writes is append-only';
+         END IF;
+       END`,
+  ],
+  // A period close records the blockers it accepted and why (issue #220).
+  (s) => [
+    `ALTER TABLE ${s}.journal_period_actions ADD COLUMN accepted_open TEXT NULL, ADD COLUMN blocker_counts LONGTEXT NULL`,
+  ],
+  (s) => [
+    `CREATE TABLE ${s}.source_records (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, tenant_id ${T} NOT NULL, network ${T} NOT NULL,
+      kind ${T} NOT NULL CHECK (kind IN ('effect','operation','transaction')), horizon_id ${T} NOT NULL,
+      digest CHAR(64) NOT NULL, record_key CHAR(64) NOT NULL, json JSON NOT NULL, first_seen_at ${TIME} NOT NULL,
+      UNIQUE KEY source_records_identity (record_key)
+    )${ENGINE}`,
+    `CREATE TABLE ${s}.movement_source_records (
+      tenant_id ${T} NOT NULL, movement_id ${T} NOT NULL, source_record_id BIGINT NOT NULL,
+      PRIMARY KEY (movement_id,source_record_id), KEY movement_source_records_tenant (tenant_id,movement_id),
+      CONSTRAINT movement_source_records_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id),
+      CONSTRAINT movement_source_records_record_fk FOREIGN KEY (source_record_id) REFERENCES ${s}.source_records(id)
+    )${ENGINE}`,
+  ],
+  (s) => [
+    `CREATE TABLE ${s}.networks (
+      label ${T} NOT NULL PRIMARY KEY, passphrase TEXT NOT NULL, pinned_at ${TIME} NOT NULL
+    )${ENGINE}`,
+  ],
+  // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
+  // Existing keys get NULL in each: they never expire and use the server's default rate.
+  (s) => [
+    `ALTER TABLE ${s}.api_keys ADD COLUMN expires_at ${TIME} NULL,
+       ADD COLUMN rate_per_minute INT NULL,
+       ADD COLUMN replaced_by ${T} NULL,
+       ADD CONSTRAINT api_keys_rate_positive CHECK (rate_per_minute IS NULL OR rate_per_minute > 0)`,
+  ],
+  // Find a payment by its memo, of any type (issue #258). A text memo is at most 28 bytes.
+  (s) => [
+    `CREATE INDEX movements_memo_value ON ${s}.movements (tenant_id, memo_value)`,
+    `CREATE INDEX movements_memo_text ON ${s}.movements (tenant_id, memo_text(28))`,
   ],
   (s) => [
     `ALTER TABLE ${s}.journal_entries
@@ -711,7 +837,17 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        JOIN legacy_accrual_entries legacy ON legacy.id = e.id
         SET e.expectation_id = legacy.expectation_id, e.posting_no = legacy.posting_no, e.kind = 'accrual'`,
     `DROP TEMPORARY TABLE legacy_accrual_entries`,
-    ...appendOnly(s, "journal_entries", "the journal is append-only"),
+    `CREATE TRIGGER journal_entries_append_only_u BEFORE UPDATE ON ${s}.journal_entries
+       FOR EACH ROW BEGIN
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the journal is append-only';
+       END`,
+    // Keep main's tenant removal check: removeTenant may delete this tenant's entries.
+    `CREATE TRIGGER journal_entries_append_only_d BEFORE DELETE ON ${s}.journal_entries
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the journal is append-only';
+         END IF;
+       END`,
     `CREATE INDEX journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq)`,
   ],
   // Reversal links and frozen dimension snapshots (issues #216, #217).
@@ -720,4 +856,28 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
     `ALTER TABLE ${s}.journal_entries ADD CONSTRAINT journal_entries_reversal UNIQUE (tenant_id, reverses_entry_id)`,
     `ALTER TABLE ${s}.journal_lines ADD COLUMN dimensions JSON NULL`,
   ],
-];
+]
+
+export const SCHEMA_LISTS = {
+  movementKinds: CORE_MOVEMENT_KINDS,
+  dispositions: CORE_DISPOSITIONS,
+  expectationStatuses: CORE_EXPECTATION_STATUSES,
+  exceptionCodes: CORE_EXCEPTION_CODES,
+  lineRoles: CORE_LINE_ROLES,
+  journalEntryKinds: CORE_JOURNAL_ENTRY_KINDS,
+  eventTypes: CORE_EVENT_TYPES,
+} as const
+
+const CANONICAL_DB = '`__nostro_schema__`'
+
+export const MIGRATION_CHECKSUMS: readonly string[] = MIGRATIONS.map((m) =>
+  migrationChecksum(m(CANONICAL_DB).join('\n;\n')),
+)
+
+/** Known checksums from published 0.1.0 releases for historical migrations. */
+export const KNOWN_010_CHECKSUMS: Readonly<Record<number, readonly string[]>> = {}
+
+export function isAcceptedMigrationChecksum(version: number, checksum: string): boolean {
+  if (MIGRATION_CHECKSUMS[version - 1] === checksum) return true
+  return KNOWN_010_CHECKSUMS[version]?.includes(checksum) ?? false
+}

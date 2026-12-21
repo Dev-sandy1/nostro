@@ -59,10 +59,15 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r typecheck
+      - run: pnpm lint
+      - run: pnpm vitest run tools/eslint-plugin-nostro
       - run: pnpm -r build
+      - run: pnpm contracts:check
       - run: pnpm test
       - name: Verify SQLite backup and restore
         run: node scripts/check-backup-restore.mjs
+      - name: Verify security claims
+        run: node scripts/check-security-claims.mjs
 
   packages:
     runs-on: ubuntu-latest
@@ -79,6 +84,8 @@ jobs:
       - run: pnpm -r build
       # Pack, install the tarballs into an empty directory with npm, and use them.
       - run: node scripts/check-packages.mjs
+      # Run examples/invoicing's README commands and smoke test from the packed packages.
+      - run: node scripts/check-invoicing-example.mjs
 
   image:
     runs-on: ubuntu-latest
