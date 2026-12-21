@@ -99,16 +99,19 @@ try {
 
   await waitFor('INV-1001 and INV-1002 to settle', async () => (await invoice('INV-1001')).status === 'settled' && (await invoice('INV-1002')).status === 'settled')
   ok('an exact payment settles INV-1001')
-  const exceptions = await waitFor('two open exceptions', async () => {
+  // Three: the account's 100 XLM starting balance, which no invoice expects, then the two payments.
+  const exceptions = await waitFor('three open exceptions', async () => {
     const list = (await call('GET', `${app}/exceptions`)).body
-    return list.length >= 2 ? list : null
+    return list.length >= 3 ? list : null
   })
+  const funding = exceptions.find((x) => x.code === 'UNEXPECTED_CREDIT' && x.amount === '100.0000000')
+  assert.ok(funding, JSON.stringify(exceptions))
   const overpaid = exceptions.find((x) => x.code === 'OVERPAYMENT')
   assert.ok(overpaid, JSON.stringify(exceptions))
   assert.equal(overpaid.invoice, 'INV-1002')
   assert.match(overpaid.resolve, /^npx nostro resolve \S+ --ignore --note ".+" --db /)
   ok('an overpayment settles INV-1002 and opens an OVERPAYMENT exception, with its resolve command')
-  const noMemo = exceptions.find((x) => x.code !== 'OVERPAYMENT')
+  const noMemo = exceptions.find((x) => x.code !== 'OVERPAYMENT' && x !== funding)
   assert.ok(noMemo, JSON.stringify(exceptions))
   assert.equal(noMemo.amount, '10.0000000')
   assert.match(noMemo.resolve, /^npx nostro resolve \S+ --apply \S+ --note ".+" --db /)
