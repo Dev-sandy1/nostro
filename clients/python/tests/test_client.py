@@ -13,7 +13,7 @@ import pytest
 from nostro_client import Client, ProblemError, parse_money
 
 API_KEY = "super-secret-key"
-ACCOUNT = "G" + "A" * 55
+ACCOUNT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 
 
 class FakeResponse:
@@ -187,3 +187,33 @@ def test_every_openapi_operation_id_has_a_client_method():
     expected = {snake(op) for op in operation_ids}
     missing = sorted(name for name in expected if not hasattr(Client, name))
     assert missing == [], f"Client is missing operationIds: {missing}"
+
+
+def test_get_payment_request_sends_the_network_and_quotes_the_id():
+    body = {
+        "expectationId": "e/1",
+        "reference": "INV-1",
+        "network": "testnet",
+        "account": ACCOUNT,
+        "muxedAddress": None,
+        "memo": {"type": "text", "value": "INV-1"},
+        "amount": "25.0000000",
+        "asset": "native",
+        "uri": "web+stellar:pay?destination=G&amount=25",
+        "warnings": [],
+    }
+    opener = FakeOpener(FakeResponse(json.dumps(body).encode("utf-8")))
+    client = Client("http://example.test", API_KEY, opener=opener)
+    assert client.get_payment_request("e/1", network="testnet") == body
+    request = opener.requests[0]
+    assert request.get_method() == "GET"
+    assert request.full_url == "http://example.test/v1/expectations/e%2F1/payment-request?network=testnet"
+
+
+def test_list_movements_sends_the_memo_filter():
+    opener = FakeOpener(FakeResponse(b'{"data":[],"next":null}'))
+    client = Client("http://example.test", API_KEY, opener=opener)
+    assert client.list_movements_page(memo="INV 1042", txHash="a" * 64) == {"data": [], "next": None}
+    url = opener.requests[0].full_url
+    assert "memo=INV+1042" in url or "memo=INV%201042" in url
+    assert "txHash=" + "a" * 64 in url

@@ -12,6 +12,7 @@
  */
 import type { Disposition, JournalEntry, Movement } from '../model/index.js'
 import { Money } from '../money/index.js'
+import { isPoolAsset } from '../money/index.js'
 import type { AssetId } from '../money/index.js'
 import type { Store, StoreReader } from '../store/index.js'
 import { sumAmounts } from '../store/index.js'
@@ -63,11 +64,18 @@ async function recordsOf(reader: StoreReader, tenantId: string, movement: Moveme
   const movementId = movement.id
   return {
     movement,
-    refunds: await reader.listRefundLinks({tenantId,movementIds:[movementId]}),
-    transfers: await reader.listInternalTransferLinks({ tenantId, movementIds: [movementId] }),
+    refunds: await reader.listRefundLinks({
+      tenantId,
+      movementIds: [movementId],
+    }),
+    transfers: await reader.listInternalTransferLinks({
+      tenantId,
+      movementIds: [movementId],
+    }),
     allocations: await reader.listAllocations({ tenantId, movementId }),
     exceptions: await reader.listExceptions({ tenantId, movementId }),
     entries: await reader.listJournalEntries({ tenantId, movementId }),
+    poolOperation: isPoolAsset(movement.amount.asset) || (movement.operationId !== null && (await reader.listMovements({tenantId, account: movement.account})).some(m => m.network === movement.network && m.operationId === movement.operationId && isPoolAsset(m.amount.asset))),
   }
 }
 
@@ -75,22 +83,31 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
   const { store, tenantId } = options
   const limit = options.pageSize ?? 500
   const findings: Finding[] = []
-  const byDisposition: Record<Disposition, number> = { pending: 0, allocated: 0, partial: 0, exception: 0, ignored: 0 }
+  const byDisposition: Record<Disposition, number> = {
+    pending: 0,
+    allocated: 0,
+    partial: 0,
+    exception: 0,
+    ignored: 0,
+  }
   let total = 0
   let oldestPending: Date | null = null
 
   // First, so the movements it catches up are checked below too.
   const balances = options.attest === undefined ? null : await attestBalances({ store, tenantId, ...options.attest })
   for (const c of balances ?? []) {
-    if (c.status === 'match' || c.status === 'issuer' || c.status === 'supply_match') continue
-    if (c.status === 'supply_mismatch') {
+    if (
+      c.status === 'match' ||
+      c.status === 'supply_match' ||
+      c.status === 'not_attested'
+    ) continue
+  
+    if (c.status === 'issuer') {
       findings.push({
         invariant: 'I2',
-        severity: 'error',
-        code: 'balance_mismatch',
-        detail:
-          `the chain says ${c.account} issues ${c.outstanding!.toString()} ${c.asset}` +
-          `${c.ledger === null ? '' : ` outstanding as of ledger ${c.ledger}`}, but its recorded movements net to ${c.recorded.toString()} (expected ${c.outstanding!.negate().toString()})`,
+        severity: 'warning',
+        code: 'supply_short',
+        detail: c.reason ?? `Issuer supply for ${c.asset} was not attested because the account has an opening.`,
         movementId: null,
         entryId: null,
         account: c.account,
@@ -98,13 +115,20 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
       })
       continue
     }
+  
+    const isMissingIssue = c.status === 'supply_missing_issue'
+    const isSupply = isMissingIssue || c.status === 'supply_short'
+    const parts = isSupply
+      ? `accounts ${c.outstanding!.subtract(c.outstanding!.subtract(c.outstanding!)).toString()}, claimable balances, pools, and contracts`
+      : ''
+  
     findings.push({
       invariant: 'I2',
-      severity: 'error',
-      code: 'balance_mismatch',
-      detail:
-        `the chain says ${c.account} holds ${c.chain.toString()} ${c.asset}` +
-        `${c.ledger === null ? '' : ` as of ledger ${c.ledger}`}, but its recorded movements add up to ${c.recorded.toString()}`,
+      severity: isMissingIssue ? 'error' : c.status === 'supply_short' ? 'warning' : 'error',
+      code: isMissingIssue ? 'supply_missing_issue' : c.status === 'supply_short' ? 'supply_short' : 'balance_mismatch',
+      detail: isSupply
+        ? `Horizon reports ${c.outstanding!.toString()} ${c.asset} outstanding (${parts}); recorded issuer movements net to ${c.recorded.toString()}.`
+        : `the chain says ${c.account} holds ${c.chain.toString()} ${c.asset}${c.ledger === null ? '' : ` as of ledger ${c.ledger}`}, but its recorded movements add up to ${c.recorded.toString()}`,
       movementId: null,
       entryId: null,
       account: c.account,
@@ -114,7 +138,11 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
 
   for (let afterSeq: number | undefined; ; ) {
     if (options.signal?.aborted === true) break
-    const page = await store.listMovements({ tenantId, limit, ...(afterSeq === undefined ? {} : { afterSeq }) })
+    const page = await store.listMovements({
+      tenantId,
+      limit,
+      ...(afterSeq === undefined ? {} : { afterSeq }),
+    })
     const movementIds = page.map((movement) => movement.id)
     const [pageAllocations, pageExceptions, pageEntries, pageRefunds, pageTransfers] = await Promise.all([
       store.listAllocations({ tenantId, movementIds }),
@@ -159,6 +187,7 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
         allocations: allocationsByMovement.get(m.id) ?? [],
         exceptions: exceptionsByMovement.get(m.id) ?? [],
         entries: entriesByMovement.get(m.id) ?? [],
+        poolOperation: isPoolAsset(m.amount.asset) || (m.operationId !== null && (await store.listMovements({tenantId, account: m.account})).some(x=>x.network === m.network && x.operationId === m.operationId && isPoolAsset(x.amount.asset))),
       })
       if (found.length > 0) {
         found = await store.transaction(async (tx) => {
@@ -176,12 +205,32 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
   // the balance of entries the movement pass did not see.
   const reported = new Set(findings.map((f) => `${f.code} ${f.entryId}`))
   const sums = new Map<string, { like: Money; debits: bigint; credits: bigint }>()
+  const accrualMode = await store.accrualGetMode(tenantId)
+  const accruals = new Map<string, Map<string, { amount: bigint; entryId: string }>>()
   let entries = 0
   for (let afterSeq: number | undefined; ; ) {
     if (options.signal?.aborted === true) break
-    const page = await store.listJournalEntries({ tenantId, limit, ...(afterSeq === undefined ? {} : { afterSeq }) })
+    const page = await store.listJournalEntries({
+      tenantId,
+      limit,
+      ...(afterSeq === undefined ? {} : { afterSeq }),
+    })
     for (const entry of page) {
       entries += 1
+      if (entry.kind === 'accrual' && entry.expectationId !== null) {
+        const byRoleAsset = accruals.get(entry.expectationId) ?? new Map()
+        for (const line of entry.lines) {
+          if (line.role !== 'receivable' && line.role !== 'payable') continue
+          const key = `${line.role}/${line.amount.asset}`
+          const current = byRoleAsset.get(key) ?? {
+            amount: 0n,
+            entryId: entry.id,
+          }
+          current.amount += line.side === 'debit' ? line.amount.raw : -line.amount.raw
+          byRoleAsset.set(key, current)
+        }
+        accruals.set(entry.expectationId, byRoleAsset)
+      }
       if (entry.movementId === null || entry.kind === 'manual') {
         for (const line of entry.lines) {
           if (line.role === 'cash' || line.role === 'issued') {
@@ -220,13 +269,20 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
   let after: number | undefined
   for (;;) {
     if (options.signal?.aborted === true) break
-    const page = await store.listExpectations({ tenantId, limit, ...(after === undefined ? {} : { afterSeq: after }) })
+    const page = await store.listExpectations({
+      tenantId,
+      limit,
+      ...(after === undefined ? {} : { afterSeq: after }),
+    })
     if (page.length === 0) break
     after = page[page.length - 1]!.seq
 
     // Fetch all allocations for this page of expectations, to check them.
     const expectationIds = page.map((e) => e.id)
-    const pageAllocations = await store.listAllocations({ tenantId, expectationIds })
+    const pageAllocations = await store.listAllocations({
+      tenantId,
+      expectationIds,
+    })
     const allocationsByExpectation = new Map<string, typeof pageAllocations>()
     for (const a of pageAllocations) {
       allocationsByExpectation.set(a.expectationId, [
@@ -239,7 +295,10 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
     const movementIds = [...new Set(pageAllocations.map((a) => a.movementId))]
     const movementMap = new Map<string, Movement>()
     if (movementIds.length > 0) {
-      for (const m of await store.listMovements({ tenantId, ids: movementIds })) {
+      for (const m of await store.listMovements({
+        tenantId,
+        ids: movementIds,
+      })) {
         movementMap.set(m.id, m)
       }
     }
@@ -314,6 +373,27 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
         })
       }
 
+      if (accrualMode) {
+        const expectedRole = e.direction === 'credit' ? 'receivable' : 'payable'
+        const expectedKey = `${expectedRole}/${e.amount.asset}`
+        const byRoleAsset = accruals.get(e.id) ?? new Map()
+        const actual = byRoleAsset.get(expectedKey)?.amount ?? 0n
+        const wanted = e.status === 'cancelled' ? 0n : e.direction === 'credit' ? e.amount.raw : -e.amount.raw
+        const otherRoles = [...byRoleAsset.keys()].filter((key) => key !== expectedKey)
+        if (actual !== wanted || otherRoles.length > 0) {
+          findings.push({
+            invariant: 'I3',
+            severity: 'error',
+            code: 'accrual_mismatch',
+            detail: `expectation ${e.id} (${e.reference}) has accrual balance ${actual} in ${expectedRole} ${e.amount.asset}, expected ${wanted}${otherRoles.length === 0 ? '' : `; unexpected accrual lines: ${otherRoles.join(', ')}`}`,
+            movementId: null,
+            entryId: byRoleAsset.get(expectedKey)?.entryId ?? byRoleAsset.values().next().value?.entryId ?? null,
+            account: e.account,
+            asset: e.amount.asset,
+          })
+        }
+      }
+
       // Each allocation's movement must match the expectation's account and direction.
       for (const a of allocs) {
         const m = movementMap.get(a.movementId)
@@ -352,13 +432,23 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
     const movementsDecided = new Map<string, { previous: string; disposition: string }[]>()
     for (let afterSeq: number | undefined; ; ) {
       if (options.signal?.aborted === true) break
-      const page = await store.listEvents({ tenantId, limit, ...(afterSeq === undefined ? {} : { afterSeq }) })
+      const page = await store.listEvents({
+        tenantId,
+        limit,
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+      })
       if (page.length === 0) break
       for (const ev of page) {
         if (ev.type !== 'movement.decided') continue
-        const payload = ev.payload as { previous?: string; movement?: { disposition?: string } }
+        const payload = ev.payload as {
+          previous?: string
+          movement?: { disposition?: string }
+        }
         const chain = movementsDecided.get(ev.subjectId) ?? []
-        chain.push({ previous: payload.previous ?? 'pending', disposition: payload.movement?.disposition ?? 'pending' })
+        chain.push({
+          previous: payload.previous ?? 'pending',
+          disposition: payload.movement?.disposition ?? 'pending',
+        })
         movementsDecided.set(ev.subjectId, chain)
       }
       if (page.length < limit) break
@@ -368,7 +458,11 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
     // Every decided movement must have at least one event, and the chain must end at the current disposition.
     for (let afterSeq: number | undefined; ; ) {
       if (options.signal?.aborted === true) break
-      const page = await store.listMovements({ tenantId, limit, ...(afterSeq === undefined ? {} : { afterSeq }) })
+      const page = await store.listMovements({
+        tenantId,
+        limit,
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+      })
       if (page.length === 0) break
       for (const m of page) {
         if (m.disposition === 'pending') continue

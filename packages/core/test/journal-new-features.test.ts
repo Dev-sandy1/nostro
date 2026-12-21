@@ -82,7 +82,9 @@ describe('bucketNameForDays', () => {
 // ---------------------------------------------------------------------------
 describe('agingReport', () => {
   async function storeWithExpectation() {
-    const store = new MemoryStore({now:()=>new Date('2026-09-01T00:00:00Z')})
+    const store = new MemoryStore({
+      now: () => new Date('2026-09-01T00:00:00Z'),
+    })
     const exp: NewExpectation = {
       tenantId: T,
       reference: 'INV-001',
@@ -97,7 +99,11 @@ describe('agingReport', () => {
 
   it('reports a fully open expectation as a receivable', async () => {
     const store = await storeWithExpectation()
-    const report = await agingReport({ store, tenantId: T, asOf: new Date('2026-10-01T00:00:00Z') })
+    const report = await agingReport({
+      store,
+      tenantId: T,
+      asOf: new Date('2026-10-01T00:00:00Z'),
+    })
     expect(report.receivables.items).toHaveLength(1)
     const item = report.receivables.items[0]!
     expect(item.reference).toBe('INV-001')
@@ -109,13 +115,19 @@ describe('agingReport', () => {
 
   it('reports no receivables before the expectation was created', async () => {
     const store = await storeWithExpectation()
-    const report = await agingReport({ store, tenantId: T, asOf: new Date('2026-08-01T00:00:00Z') })
+    const report = await agingReport({
+      store,
+      tenantId: T,
+      asOf: new Date('2026-08-01T00:00:00Z'),
+    })
     // The expectation was created on 2026-09-01; asOf is before that so no items
     expect(report.receivables.items).toHaveLength(0)
   })
 
   it('handles expectations with no due date in no_due_date bucket', async () => {
-    const store = new MemoryStore({now:()=>new Date('2026-09-01T00:00:00Z')})
+    const store = new MemoryStore({
+      now: () => new Date('2026-09-01T00:00:00Z'),
+    })
     await store.transaction((tx) =>
       tx.insertExpectation({
         tenantId: T,
@@ -126,7 +138,11 @@ describe('agingReport', () => {
         dueAt: null,
       }),
     )
-    const report = await agingReport({ store, tenantId: T, asOf: new Date('2026-10-01T00:00:00Z') })
+    const report = await agingReport({
+      store,
+      tenantId: T,
+      asOf: new Date('2026-10-01T00:00:00Z'),
+    })
     expect(report.receivables.items[0]!.bucket).toBe('no_due_date')
     expect(report.receivables.items[0]!.daysPastDue).toBeNull()
   })
@@ -151,10 +167,20 @@ describe('agingReport', () => {
     )
     clock=new Date('2026-10-15T00:00:00Z')
     await store.transaction((tx) =>
-      tx.allocate({ tenantId: T, movementId: mov.id, expectationId: exp.id, amount: usdc('40'), strategy: 'manual' }),
+      tx.allocate({
+        tenantId: T,
+        movementId: mov.id,
+        expectationId: exp.id,
+        amount: usdc('40'),
+        strategy: 'manual',
+      }),
     )
     // As of a past date before payment, it was 100
-    const pastReport = await agingReport({ store, tenantId: T, asOf: new Date('2026-10-01T00:00:00Z') })
+    const pastReport = await agingReport({
+      store,
+      tenantId: T,
+      asOf: new Date('2026-10-01T00:00:00Z'),
+    })
     expect(pastReport.receivables.items[0]!.remainingAmount.toString()).toBe('100.0000000')
 
     // Today (after payment), it is 60
@@ -164,20 +190,28 @@ describe('agingReport', () => {
   })
 
   it('byAsset totals match the sum of remaining amounts', async () => {
-    const store = new MemoryStore({now:()=>new Date('2026-09-01T00:00:00Z')})
+    const store = new MemoryStore({
+      now: () => new Date('2026-09-01T00:00:00Z'),
+    })
     await store.transaction((tx) =>
       tx.insertExpectation({ tenantId: T, reference: 'A', account: ACCOUNT, direction: 'credit', amount: usdc('100'), dueAt: new Date('2026-09-01T00:00:00Z') }),
     )
     await store.transaction((tx) =>
       tx.insertExpectation({ tenantId: T, reference: 'B', account: ACCOUNT, direction: 'credit', amount: usdc('200'), dueAt: new Date('2026-09-15T00:00:00Z') }),
     )
-    const report = await agingReport({ store, tenantId: T, asOf: new Date('2026-10-20T00:00:00Z') })
+    const report = await agingReport({
+      store,
+      tenantId: T,
+      asOf: new Date('2026-10-20T00:00:00Z'),
+    })
     const byAsset = report.receivables.byAsset[0]!
     expect(byAsset.totalRemaining.toString()).toBe('300.0000000')
   })
 
   it('reports payables separately from receivables', async () => {
-    const store = new MemoryStore({now:()=>new Date('2026-09-01T00:00:00Z')})
+    const store = new MemoryStore({
+      now: () => new Date('2026-09-01T00:00:00Z'),
+    })
     await store.transaction((tx) =>
       tx.insertExpectation({ tenantId: T, reference: 'PAY-001', account: ACCOUNT, direction: 'debit', amount: usdc('50'), dueAt: null }),
     )
@@ -187,11 +221,18 @@ describe('agingReport', () => {
   })
 
   it('uses custom bucket boundaries', async () => {
-    const store = new MemoryStore({now:()=>new Date('2026-09-01T00:00:00Z')})
+    const store = new MemoryStore({
+      now: () => new Date('2026-09-01T00:00:00Z'),
+    })
     await store.transaction((tx) =>
       tx.insertExpectation({ tenantId: T, reference: 'C', account: ACCOUNT, direction: 'credit', amount: usdc('10'), dueAt: new Date('2026-09-15T00:00:00Z') }),
     )
-    const report = await agingReport({ store, tenantId: T, asOf: new Date('2026-10-01T00:00:00Z'), buckets: [15, 45] })
+    const report = await agingReport({
+      store,
+      tenantId: T,
+      asOf: new Date('2026-10-01T00:00:00Z'),
+      buckets: [15, 45],
+    })
     // 2026-10-01 - 2026-09-15 = 16 days → bucket 16-45
     expect(report.receivables.items[0]!.bucket).toBe('16-45')
   })
@@ -248,8 +289,20 @@ describe('valuation', () => {
       const t1 = new Date('2026-10-01T00:00:00Z')
       const t2 = new Date('2026-10-01T01:00:00Z')
       const prices: Price[] = [
-        { base: NATIVE, quote: USDC, price: { n: 3n, d: 10n }, source: 'test', timestamp: t1 },
-        { base: NATIVE, quote: USDC, price: { n: 4n, d: 10n }, source: 'test', timestamp: t2 },
+        {
+          base: NATIVE,
+          quote: USDC,
+          price: { n: 3n, d: 10n },
+          source: 'test',
+          timestamp: t1,
+        },
+        {
+          base: NATIVE,
+          quote: USDC,
+          price: { n: 4n, d: 10n },
+          source: 'test',
+          timestamp: t2,
+        },
       ]
       const source = new MapPriceSource(prices)
       const result = await source.price(NATIVE, USDC, new Date('2026-10-01T00:10:00Z'))
@@ -264,7 +317,10 @@ describe('valuation', () => {
         status: 200,
         json: async () => ({ _embedded: { records: [] } }),
       })) as unknown as typeof globalThis.fetch
-      const source = new HorizonPriceSource({ url: 'https://horizon-testnet.stellar.org', fetch: fakeFetch })
+      const source = new HorizonPriceSource({
+        url: 'https://horizon-testnet.stellar.org',
+        fetch: fakeFetch,
+      })
       const result = await source.price(NATIVE, USDC, new Date('2026-10-01T00:00:00Z'))
       expect(result).toBeNull()
     })
@@ -275,11 +331,20 @@ describe('valuation', () => {
         status: 200,
         json: async () => ({
           _embedded: {
-            records: [{ timestamp: Date.now(), count: '0', close_r: { n: '3', d: '10' } }],
+            records: [
+              {
+                timestamp: Date.now(),
+                count: '0',
+                close_r: { n: '3', d: '10' },
+              },
+            ],
           },
         }),
       })) as unknown as typeof globalThis.fetch
-      const source = new HorizonPriceSource({ url: 'https://horizon-testnet.stellar.org', fetch: fakeFetch })
+      const source = new HorizonPriceSource({
+        url: 'https://horizon-testnet.stellar.org',
+        fetch: fakeFetch,
+      })
       const result = await source.price(NATIVE, USDC, new Date('2026-10-01T00:00:00Z'))
       expect(result).toBeNull()
     })
@@ -292,26 +357,49 @@ describe('valuation', () => {
         json: async () => ({
           _embedded: {
             records: [
-              { timestamp: now.getTime() - 3600000, count: '5', close_r: { n: '3', d: '10' } },
-              { timestamp: now.getTime(), count: '10', close_r: { n: '4', d: '10' } },
+              {
+                timestamp: now.getTime() - 3600000,
+                count: '5',
+                close_r: { n: '3', d: '10' },
+              },
+              {
+                timestamp: now.getTime(),
+                count: '10',
+                close_r: { n: '4', d: '10' },
+              },
             ],
           },
         }),
       })) as unknown as typeof globalThis.fetch
-      const source = new HorizonPriceSource({ url: 'https://horizon-testnet.stellar.org', fetch: fakeFetch })
+      const source = new HorizonPriceSource({
+        url: 'https://horizon-testnet.stellar.org',
+        fetch: fakeFetch,
+      })
       const result = await source.price(NATIVE, USDC, now)
       expect(result?.price).toEqual({ n: 4n, d: 10n })
     })
 
     it('throws on non-404 HTTP error', async () => {
-      const fakeFetch = (async () => ({ ok: false, status: 500 })) as unknown as typeof globalThis.fetch
-      const source = new HorizonPriceSource({ url: 'https://horizon-testnet.stellar.org', fetch: fakeFetch })
+      const fakeFetch = (async () => ({
+        ok: false,
+        status: 500,
+      })) as unknown as typeof globalThis.fetch
+      const source = new HorizonPriceSource({
+        url: 'https://horizon-testnet.stellar.org',
+        fetch: fakeFetch,
+      })
       await expect(source.price(NATIVE, USDC, new Date())).rejects.toThrow('HTTP 500')
     })
 
     it('returns null on 404', async () => {
-      const fakeFetch = (async () => ({ ok: false, status: 404 })) as unknown as typeof globalThis.fetch
-      const source = new HorizonPriceSource({ url: 'https://horizon-testnet.stellar.org', fetch: fakeFetch })
+      const fakeFetch = (async () => ({
+        ok: false,
+        status: 404,
+      })) as unknown as typeof globalThis.fetch
+      const source = new HorizonPriceSource({
+        url: 'https://horizon-testnet.stellar.org',
+        fetch: fakeFetch,
+      })
       const result = await source.price(NATIVE, USDC, new Date())
       expect(result).toBeNull()
     })
@@ -331,13 +419,23 @@ describe('valuation', () => {
         timestamp: mov.occurredAt,
       }
       const priceSource = new MapPriceSource([price])
-      const result1 = await valueMovements({ store, tenantId: T, priceSource, reportingAsset: USDC })
+      const result1 = await valueMovements({
+        store,
+        tenantId: T,
+        priceSource,
+        reportingAsset: USDC,
+      })
       expect(result1.examined).toBe(1)
       expect(result1.valued).toBe(1)
       expect(result1.skipped).toBe(0)
 
       // Running again changes nothing
-      const result2 = await valueMovements({ store, tenantId: T, priceSource, reportingAsset: USDC })
+      const result2 = await valueMovements({
+        store,
+        tenantId: T,
+        priceSource,
+        reportingAsset: USDC,
+      })
       expect(result2.examined).toBe(1)
       expect(result2.valued).toBe(0)
       expect(result2.skipped).toBe(1)
@@ -349,7 +447,12 @@ describe('valuation', () => {
         tx.insertMovements([newMovement({ amount: xlm('10') })]).then((r) => r.inserted[0]!),
       )
       const priceSource = new MapPriceSource([])
-      const result = await valueMovements({ store, tenantId: T, priceSource, reportingAsset: USDC })
+      const result = await valueMovements({
+        store,
+        tenantId: T,
+        priceSource,
+        reportingAsset: USDC,
+      })
       expect(result.examined).toBe(1)
       expect(result.valued).toBe(0)
       expect(result.skipped).toBe(0)
@@ -361,7 +464,12 @@ describe('valuation', () => {
         tx.insertMovements([newMovement({ amount: usdc('10') })]).then((r) => r.inserted[0]!),
       )
       const priceSource = new MapPriceSource([])
-      const result = await valueMovements({ store, tenantId: T, priceSource, reportingAsset: USDC })
+      const result = await valueMovements({
+        store,
+        tenantId: T,
+        priceSource,
+        reportingAsset: USDC,
+      })
       expect(result.valued).toBe(1)
       const vals = await store.listValuations({ tenantId: T })
       expect(vals[0]!.value.toString()).toBe('10.0000000')
@@ -378,7 +486,15 @@ describe('costBasis', () => {
     const store = new MemoryStore()
     // Credit: 10 XLM at 0.3 USD each = 3 USD
     const credit = await store.transaction((tx) =>
-      tx.insertMovements([newMovement({ amount: xlm('10'), direction: 'credit', occurredAt: new Date('2026-10-01T00:00:00Z') })]).then((r) => r.inserted[0]!),
+      tx
+        .insertMovements([
+          newMovement({
+            amount: xlm('10'),
+            direction: 'credit',
+            occurredAt: new Date('2026-10-01T00:00:00Z'),
+          }),
+        ])
+        .then((r) => r.inserted[0]!),
     )
     const price: Price = {
       base: NATIVE,
@@ -387,11 +503,24 @@ describe('costBasis', () => {
       source: 'test',
       timestamp: new Date('2026-10-01T00:00:00Z'),
     }
-    await valueMovements({ store, tenantId: T, priceSource: new MapPriceSource([price]), reportingAsset: USDC })
+    await valueMovements({
+      store,
+      tenantId: T,
+      priceSource: new MapPriceSource([price]),
+      reportingAsset: USDC,
+    })
 
     // Debit: 5 XLM at 0.4 USD each = 2 USD proceeds
     const debit = await store.transaction((tx) =>
-      tx.insertMovements([newMovement({ amount: xlm('5'), direction: 'debit', occurredAt: new Date('2026-10-15T00:00:00Z') })]).then((r) => r.inserted[0]!),
+      tx
+        .insertMovements([
+          newMovement({
+            amount: xlm('5'),
+            direction: 'debit',
+            occurredAt: new Date('2026-10-15T00:00:00Z'),
+          }),
+        ])
+        .then((r) => r.inserted[0]!),
     )
     const price2: Price = {
       base: NATIVE,
@@ -400,14 +529,24 @@ describe('costBasis', () => {
       source: 'test',
       timestamp: new Date('2026-10-15T00:00:00Z'),
     }
-    await valueMovements({ store, tenantId: T, priceSource: new MapPriceSource([price2]), reportingAsset: USDC })
+    await valueMovements({
+      store,
+      tenantId: T,
+      priceSource: new MapPriceSource([price2]),
+      reportingAsset: USDC,
+    })
 
     return { store, credit, debit }
   }
 
   it('opens a lot from a credit and closes part on a debit (FIFO)', async () => {
     const { store } = await storeWithCreditAndDebit()
-    const report = await costBasis({ store, tenantId: T, asset: NATIVE, method: 'fifo' })
+    const report = await costBasis({
+      store,
+      tenantId: T,
+      asset: NATIVE,
+      method: 'fifo',
+    })
     expect(report.openLots).toHaveLength(1)
     expect(report.disposals).toHaveLength(1)
     const disposal = report.disposals[0]!
@@ -421,7 +560,12 @@ describe('costBasis', () => {
 
   it('open lots plus disposals always equal total movements (amount)', async () => {
     const { store } = await storeWithCreditAndDebit()
-    const report = await costBasis({ store, tenantId: T, asset: NATIVE, method: 'fifo' })
+    const report = await costBasis({
+      store,
+      tenantId: T,
+      asset: NATIVE,
+      method: 'fifo',
+    })
     const lotTotal = report.openLots.reduce((s, l) => s + l.remainingAmount.raw, 0n)
     const disposalTotal = report.disposals.reduce((s, d) => s + d.amount.raw, 0n)
     // Total credit was 10 XLM; 5 disposed; 5 remain
@@ -430,7 +574,12 @@ describe('costBasis', () => {
 
   it('open lots plus disposals always equal total cost', async () => {
     const { store } = await storeWithCreditAndDebit()
-    const report = await costBasis({ store, tenantId: T, asset: NATIVE, method: 'fifo' })
+    const report = await costBasis({
+      store,
+      tenantId: T,
+      asset: NATIVE,
+      method: 'fifo',
+    })
     const lotCost = report.openLots.reduce((s, l) => s + l.remainingCost.raw, 0n)
     const disposalCost = report.disposals.reduce((s, d) => s + d.cost.raw, 0n)
     // Total original cost = 3 USD raw = 30_000_000
@@ -454,25 +603,65 @@ describe('costBasis', () => {
     for (const [i, priceVal] of [[0, 0.2], [1, 0.4]] as const) {
       const occ = new Date(`2026-10-0${i + 1}T00:00:00Z`)
       await store.transaction((tx) =>
-        tx.insertMovements([newMovement({ amount: xlm('5'), direction: 'credit', externalId: `c${i}`, occurredAt: occ })]),
+        tx.insertMovements([
+          newMovement({
+            amount: xlm('5'),
+            direction: 'credit',
+            externalId: `c${i}`,
+            occurredAt: occ,
+          }),
+        ]),
       )
       const n = BigInt(Math.round(priceVal * 10))
       await valueMovements({
-        store, tenantId: T, priceSource: new MapPriceSource([{ base: NATIVE, quote: USDC, price: { n, d: 10n }, source: 'test', timestamp: occ }]),
+        store,
+        tenantId: T,
+        priceSource: new MapPriceSource([
+          {
+            base: NATIVE,
+            quote: USDC,
+            price: { n, d: 10n },
+            source: 'test',
+            timestamp: occ,
+          },
+        ]),
         reportingAsset: USDC,
       })
     }
     // Debit 3 XLM at 0.5 USD proceeds
     const debitOcc = new Date('2026-10-05T00:00:00Z')
     await store.transaction((tx) =>
-      tx.insertMovements([newMovement({ amount: xlm('3'), direction: 'debit', externalId: 'debit1', occurredAt: debitOcc })]).then((r) => r.inserted[0]!),
+      tx
+        .insertMovements([
+          newMovement({
+            amount: xlm('3'),
+            direction: 'debit',
+            externalId: 'debit1',
+            occurredAt: debitOcc,
+          }),
+        ])
+        .then((r) => r.inserted[0]!),
     )
     await valueMovements({
-      store, tenantId: T,
-      priceSource: new MapPriceSource([{ base: NATIVE, quote: USDC, price: { n: 5n, d: 10n }, source: 'test', timestamp: debitOcc }]),
+      store,
+      tenantId: T,
+      priceSource: new MapPriceSource([
+        {
+          base: NATIVE,
+          quote: USDC,
+          price: { n: 5n, d: 10n },
+          source: 'test',
+          timestamp: debitOcc,
+        },
+      ]),
       reportingAsset: USDC,
     })
-    const report = await costBasis({ store, tenantId: T, asset: NATIVE, method: 'lifo' })
+    const report = await costBasis({
+      store,
+      tenantId: T,
+      asset: NATIVE,
+      method: 'lifo',
+    })
     // LIFO: use the most recent lot (cost 0.4 USD/XLM)
     // cost = 3 * 0.4 = 1.2 USD
     expect(report.disposals[0]!.cost.toString()).toBe('1.2000000')
@@ -482,26 +671,66 @@ describe('costBasis', () => {
     const store = new MemoryStore()
     const occ = new Date('2026-10-01T00:00:00Z')
     await store.transaction((tx) =>
-      tx.insertMovements([newMovement({ amount: xlm('9'), direction: 'credit', occurredAt: occ })]).then((r) => r.inserted[0]!),
+      tx
+        .insertMovements([
+          newMovement({
+            amount: xlm('9'),
+            direction: 'credit',
+            occurredAt: occ,
+          }),
+        ])
+        .then((r) => r.inserted[0]!),
     )
     await valueMovements({
-      store, tenantId: T,
-      priceSource: new MapPriceSource([{ base: NATIVE, quote: USDC, price: { n: 1n, d: 1n }, source: 'test', timestamp: occ }]),
+      store,
+      tenantId: T,
+      priceSource: new MapPriceSource([
+        {
+          base: NATIVE,
+          quote: USDC,
+          price: { n: 1n, d: 1n },
+          source: 'test',
+          timestamp: occ,
+        },
+      ]),
       reportingAsset: USDC,
     })
     // 3 debits of 3 XLM each
     for (let i = 0; i < 3; i++) {
       const dOcc = new Date(`2026-10-0${i + 2}T00:00:00Z`)
       await store.transaction((tx) =>
-        tx.insertMovements([newMovement({ amount: xlm('3'), direction: 'debit', externalId: `d${i}`, occurredAt: dOcc })]).then((r) => r.inserted[0]!),
+        tx
+          .insertMovements([
+            newMovement({
+              amount: xlm('3'),
+              direction: 'debit',
+              externalId: `d${i}`,
+              occurredAt: dOcc,
+            }),
+          ])
+          .then((r) => r.inserted[0]!),
       )
       await valueMovements({
-        store, tenantId: T,
-        priceSource: new MapPriceSource([{ base: NATIVE, quote: USDC, price: { n: 1n, d: 1n }, source: 'test', timestamp: dOcc }]),
+        store,
+        tenantId: T,
+        priceSource: new MapPriceSource([
+          {
+            base: NATIVE,
+            quote: USDC,
+            price: { n: 1n, d: 1n },
+            source: 'test',
+            timestamp: dOcc,
+          },
+        ]),
         reportingAsset: USDC,
       })
     }
-    const report = await costBasis({ store, tenantId: T, asset: NATIVE, method: 'fifo' })
+    const report = await costBasis({
+      store,
+      tenantId: T,
+      asset: NATIVE,
+      method: 'fifo',
+    })
     expect(report.openLots).toHaveLength(0)
     expect(report.disposals).toHaveLength(3)
     const lotCost = report.openLots.reduce((s, l) => s + l.remainingCost.raw, 0n)
@@ -529,8 +758,18 @@ describe('postManualEntry', () => {
       tenantId: T,
       description: 'Write off old suspense',
       lines: [
-        { account: 'assets:suspense', role: 'other', side: 'credit', amount: usdc('10') },
-        { account: 'expenses:write-off', role: 'uncategorized_expense', side: 'debit', amount: usdc('10') },
+        {
+          account: 'assets:suspense',
+          role: 'other',
+          side: 'credit',
+          amount: usdc('10'),
+        },
+        {
+          account: 'expenses:write-off',
+          role: 'uncategorized_expense',
+          side: 'debit',
+          amount: usdc('10'),
+        },
       ],
       reason: 'Balance confirmed unrecoverable after 2 years',
       postedBy: 'alice@example.com',
@@ -550,8 +789,18 @@ describe('postManualEntry', () => {
         tenantId: T,
         description: 'Invalid cash touch',
         lines: [
-          { account: 'assets:stellar:wallet', role: 'cash', side: 'debit', amount: usdc('10') },
-          { account: 'liabilities:something', role: 'unapplied', side: 'credit', amount: usdc('10') },
+          {
+            account: 'assets:stellar:wallet',
+            role: 'cash',
+            side: 'debit',
+            amount: usdc('10'),
+          },
+          {
+            account: 'liabilities:something',
+            role: 'unapplied',
+            side: 'credit',
+            amount: usdc('10'),
+          },
         ],
         reason: 'Testing the guard',
       }),
@@ -566,8 +815,18 @@ describe('postManualEntry', () => {
         tenantId: T,
         description: 'Entry without reason',
         lines: [
-          { account: 'assets:suspense', role: 'other', side: 'credit', amount: usdc('5') },
-          { account: 'expenses:write-off', role: 'uncategorized_expense', side: 'debit', amount: usdc('5') },
+          {
+            account: 'assets:suspense',
+            role: 'other',
+            side: 'credit',
+            amount: usdc('5'),
+          },
+          {
+            account: 'expenses:write-off',
+            role: 'uncategorized_expense',
+            side: 'debit',
+            amount: usdc('5'),
+          },
         ],
       }),
     ).rejects.toMatchObject({ field: 'reason' })
@@ -581,8 +840,18 @@ describe('postManualEntry', () => {
         tenantId: T,
         description: '',
         lines: [
-          { account: 'assets:suspense', role: 'other', side: 'credit', amount: usdc('5') },
-          { account: 'expenses:write-off', role: 'uncategorized_expense', side: 'debit', amount: usdc('5') },
+          {
+            account: 'assets:suspense',
+            role: 'other',
+            side: 'credit',
+            amount: usdc('5'),
+          },
+          {
+            account: 'expenses:write-off',
+            role: 'uncategorized_expense',
+            side: 'debit',
+            amount: usdc('5'),
+          },
         ],
         reason: 'Some reason',
       }),
@@ -597,8 +866,18 @@ describe('postManualEntry', () => {
         tenantId: T,
         description: 'Unbalanced',
         lines: [
-          { account: 'assets:suspense', role: 'other', side: 'credit', amount: usdc('10') },
-          { account: 'expenses:write-off', role: 'uncategorized_expense', side: 'debit', amount: usdc('5') },
+          {
+            account: 'assets:suspense',
+            role: 'other',
+            side: 'credit',
+            amount: usdc('10'),
+          },
+          {
+            account: 'expenses:write-off',
+            role: 'uncategorized_expense',
+            side: 'debit',
+            amount: usdc('5'),
+          },
         ],
         reason: 'Testing unbalanced',
       }),
@@ -612,8 +891,18 @@ describe('postManualEntry', () => {
       tenantId: T,
       description: 'Reclassify rent',
       lines: [
-        { account: 'assets:suspense', role: 'other', side: 'debit', amount: usdc('500') },
-        { account: 'expenses:rent', role: 'uncategorized_expense', side: 'credit', amount: usdc('500') },
+        {
+          account: 'assets:suspense',
+          role: 'other',
+          side: 'debit',
+          amount: usdc('500'),
+        },
+        {
+          account: 'expenses:rent',
+          role: 'uncategorized_expense',
+          side: 'credit',
+          amount: usdc('500'),
+        },
       ],
       reason: 'Identified as rent',
     })
@@ -633,6 +922,42 @@ describe('postManualEntry', () => {
     }
   })
 
+  it('refuses a second reversal of the same manual entry', async () => {
+    const store = new MemoryStore()
+    const original = await postManualEntry({
+      store,
+      tenantId: T,
+      description: 'Reclassify rent once',
+      lines: [
+        {
+          account: 'assets:suspense',
+          role: 'other',
+          side: 'debit',
+          amount: usdc('50'),
+        },
+        {
+          account: 'expenses:rent',
+          role: 'uncategorized_expense',
+          side: 'credit',
+          amount: usdc('50'),
+        },
+      ],
+      reason: 'Identified as rent',
+    })
+    const options = {
+      store,
+      tenantId: T,
+      entryId: original.id,
+      reason: 'Was posted to wrong account',
+    }
+    await reverseManualEntry(options)
+
+    await expect(reverseManualEntry(options)).rejects.toMatchObject({
+      constraint: 'journal_already_reversed',
+    })
+    expect(await store.listJournalEntries({ tenantId: T })).toHaveLength(2)
+  })
+
   it('doctor reports an existing manual entry that touches cash', async () => {
     const store = new MemoryStore()
     const badEntry = {
@@ -644,8 +969,18 @@ describe('postManualEntry', () => {
       kind: 'manual' as const,
       description: 'Bad manual entry',
       lines: [
-        { account: 'assets:stellar:wallet', role: 'cash' as const, side: 'debit' as const, amount: usdc('10') },
-        { account: 'liabilities:something', role: 'unapplied' as const, side: 'credit' as const, amount: usdc('10') },
+        {
+          account: 'assets:stellar:wallet',
+          role: 'cash' as const,
+          side: 'debit' as const,
+          amount: usdc('10'),
+        },
+        {
+          account: 'liabilities:something',
+          role: 'unapplied' as const,
+          side: 'credit' as const,
+          amount: usdc('10'),
+        },
       ],
       effectiveAt: new Date(),
       postedAt: new Date(),

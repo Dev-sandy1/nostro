@@ -99,6 +99,8 @@ export const TENANT_DELETE_ORDER = [
   'journal_period_actions',
   'refund_links',
   'internal_transfer_links',
+  'movement_source_records',
+  'source_records',
   'movement_valuations',
   'decisions',
   'allocations',
@@ -114,6 +116,8 @@ export const TENANT_DELETE_ORDER = [
   'event_prune_state',
   'webhook_delivery_attempts',
   'webhook_rewinds',
+  'webhook_retry_states',
+  'webhook_parked_events',
   'cursors',
   'export_batches',
   'exports',
@@ -121,6 +125,8 @@ export const TENANT_DELETE_ORDER = [
   'sync_state',
   'watched_accounts',
   'api_keys',
+  'api_writes',
+  'idempotency_keys',
 ] as const
 
 export function validateRemoveTenantInput(input: RemoveTenantInput): void {

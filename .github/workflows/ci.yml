@@ -84,6 +84,8 @@ jobs:
       - run: pnpm -r build
       # Pack, install the tarballs into an empty directory with npm, and use them.
       - run: node scripts/check-packages.mjs
+      # Run examples/invoicing's README commands and smoke test from the packed packages.
+      - run: node scripts/check-invoicing-example.mjs
 
   image:
     runs-on: ubuntu-latest

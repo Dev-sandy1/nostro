@@ -114,6 +114,15 @@ describe('config profiles', () => {
     expect(r.schema).toMatchObject({ value: 'profile_schema', source: 'profile' })
   })
 
+  it('refuses --db and --api together as flags, but not when both come from the environment', async () => {
+    const cwd = workspace()
+    const both = await nostro(cwd, ['config', '--db', 'x.db', '--api', 'http://127.0.0.1:9'])
+    expect(both).toMatchObject({ code: 2, stderr: expect.stringContaining('Use --db or --api, not both.') })
+    const r = await rows(cwd, [], { NOSTRO_DB: 'env.db', NOSTRO_API_URL: 'http://127.0.0.1:9' })
+    expect(r.db).toMatchObject({ value: 'env.db', source: 'environment' })
+    expect(r.api).toMatchObject({ value: 'http://127.0.0.1:9', source: 'environment' })
+  })
+
   it('selects a named profile with --profile and NOSTRO_PROFILE', async () => {
     const cwd = workspace()
     writeFileSync(join(cwd, 'nostro.json'), JSON.stringify({

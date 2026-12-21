@@ -12,7 +12,11 @@ function horizon(balance = '19.9999900'): FakeHorizon {
   const h = new FakeHorizon()
   h.payment(10, B, A, '25', { memo: 'INV-1042' })
   h.payment(11, A, B, '5', { memo: 'refund' })
-  h.accounts.set(A, { id: A, last_modified_ledger: 11, balances: [{ balance, asset_type: 'native' }] })
+  h.accounts.set(A, {
+    id: A,
+    last_modified_ledger: 11,
+    balances: [{ balance, asset_type: 'native' }],
+  })
   return h
 }
 
@@ -74,7 +78,22 @@ describe('nostro doctor', () => {
     const asJson = JSON.parse((await nostro(cwd, ['doctor', '--attest', '--attempts', '1', '--account', A, '--json'], { fetch: h.fetch })).stdout)
     expect(asJson.ok).toBe(false)
     expect(asJson.balances).toEqual([
-      { account: A, asset: 'native', chain: '20.0000000', recorded: '19.9999900', outstanding: null, ledger: 11, status: 'mismatch' },
+      {
+        account: A,
+        asset: 'native',
+        chain: '20.0000000',
+        recorded: '19.9999900',
+        outstanding: null,
+        ledger: 11,
+        status: 'mismatch',
+      },
+    ])
+    expect(asJson.findings).toEqual([
+      expect.objectContaining({
+        invariant: 'I2',
+        code: 'balance_mismatch',
+        account: A,
+      }),
     ])
     expect(asJson.findings).toEqual([expect.objectContaining({ invariant: 'I2', code: 'balance_mismatch', account: A })])
   })
@@ -90,14 +109,21 @@ describe('nostro doctor', () => {
     expect(run.stdout).toMatch(new RegExp(`error {5}I1 {9}disposition_unsupported {2}movement ${id} {2}`))
     expect(run.stdout).toContain('FAILED: 1 error(s)')
     const asJson = JSON.parse((await nostro(cwd, ['doctor', '--json'])).stdout)
-    expect(asJson).toMatchObject({ ok: false, movements: { total: 3 }, balances: null })
+    expect(asJson).toMatchObject({
+      ok: false,
+      movements: { total: 3 },
+      balances: null,
+    })
     expect(asJson.journal.totals).toEqual([{ asset: 'native', debits: '30.0000100', credits: '30.0000100' }])
   })
 
   it('lists a warning without failing: a decision made by hand and not posted yet', async () => {
     const cwd = await books(horizon(), false)
     const store = new SqliteStore({ filename: join(cwd, 'nostro.db') })
-    const [first] = await store.listMovements({ tenantId: 'default', limit: 1 })
+    const [first] = await store.listMovements({
+      tenantId: 'default',
+      limit: 1,
+    })
     await store.transaction((tx) => tx.setDisposition('default', first!.id, 'ignored', 'test payment'))
     await store.close()
     const run = await nostro(cwd, ['doctor'])
@@ -111,7 +137,15 @@ describe('nostro doctor', () => {
     expect((await nostro(cwd, ['post'])).stdout).toBe('The journal reflects every decision (3 movement(s) examined).\n')
     expect(JSON.parse((await nostro(cwd, ['post', '--json'])).stdout)).toEqual({
       examined: 3,
-      posted: { initial: 0, reclass: 0, correction: 0, conversion: 0, manual: 0, opening: 0 },
+      posted: {
+        initial: 0,
+        reclass: 0,
+        correction: 0,
+        conversion: 0,
+        manual: 0,
+        opening: 0,
+        accrual: 0,
+      },
       errors: [],
     })
     expect((await nostro(cwd, ['doctor'])).stdout).not.toContain('journal_stale')
@@ -120,15 +154,23 @@ describe('nostro doctor', () => {
   it('post exits 1 and names each movement it could not post', async () => {
     const cwd = await books(horizon(), false)
     const store = new SqliteStore({ filename: join(cwd, 'nostro.db') })
-    const [first] = await store.listMovements({ tenantId: 'default', limit: 1 })
+    const [first] = await store.listMovements({
+      tenantId: 'default',
+      limit: 1,
+    })
     await store.transaction((tx) => tx.setDisposition('default', first!.id, 'ignored', 'test payment'))
     await store.close()
     const db = new Database(join(cwd, 'nostro.db'))
     db.exec("CREATE TRIGGER boom BEFORE INSERT ON journal_lines BEGIN SELECT RAISE(ABORT, 'disk on fire'); END")
     db.close()
     const run = await nostro(cwd, ['post'])
-    expect(run).toMatchObject({ code: 1, stderr: `Failed on movement ${first!.id}: disk on fire\n` })
-    expect(JSON.parse((await nostro(cwd, ['post', '--json'])).stdout).errors).toEqual([{ movementId: first!.id, error: 'disk on fire' }])
+    expect(run).toMatchObject({
+      code: 1,
+      stderr: `Failed on movement ${first!.id}: disk on fire\n`,
+    })
+    expect(JSON.parse((await nostro(cwd, ['post', '--json'])).stdout).errors).toEqual([
+      { movementId: first!.id, error: 'disk on fire' },
+    ])
   })
 
   it('exits 2 when told about accounts without --attest, or the reverse', async () => {
@@ -169,12 +211,18 @@ describe('nostro export', () => {
     const cwd = await books()
     const path = join(cwd, 'journal.csv')
     const first = await nostro(cwd, ['export', '--output', 'journal.csv'])
-    expect(first).toMatchObject({ code: 0, stdout: `Wrote 6 journal line(s) to ${path}.\n` })
+    expect(first).toMatchObject({
+      code: 0,
+      stdout: `Wrote 6 journal line(s) to ${path}.\n`,
+    })
     expect(readFileSync(path, 'utf8')).toBe((await nostro(cwd, ['export'])).stdout)
 
     writeFileSync(path, 'mine')
     const again = await nostro(cwd, ['export', '--output', 'journal.csv'])
-    expect(again).toMatchObject({ code: 1, stderr: `nostro: ${path} exists; pass --force to overwrite it.\n` })
+    expect(again).toMatchObject({
+      code: 1,
+      stderr: `nostro: ${path} exists; pass --force to overwrite it.\n`,
+    })
     expect(readFileSync(path, 'utf8')).toBe('mine')
     expect((await nostro(cwd, ['export', '--output', path, '--force'])).code).toBe(0)
     expect(readFileSync(path, 'utf8')).toMatch(/^entry_id,/)
@@ -210,15 +258,24 @@ describe('nostro report', () => {
     expect(tb.stdout).toMatch(new RegExp(`${CASH} +XLM +25\\.0000000 +5\\.0000100 +19\\.9999900\\n`))
     expect(tb.stdout).toContain('\nBalanced: yes\n')
     const tbJson = JSON.parse((await nostro(cwd, ['report', 'trial-balance', '--json'])).stdout)
-    expect(tbJson).toMatchObject({ balanced: true, assetTotals: [{ asset: 'native', net: '0' }] })
-    expect(JSON.parse((await nostro(cwd, ['report', 'trial-balance', '--as-of', '2026-01-01', '--json'])).stdout).lines).toEqual([])
+    expect(tbJson).toMatchObject({
+      balanced: true,
+      assetTotals: [{ asset: 'native', net: '0' }],
+    })
+    expect(
+      JSON.parse((await nostro(cwd, ['report', 'trial-balance', '--as-of', '2026-01-01', '--json'])).stdout).lines,
+    ).toEqual([])
 
     const bs = await nostro(cwd, ['report', 'balance-sheet'])
     expect(bs.stdout).toContain('=== ASSET ===\n')
     expect(bs.stdout).toMatch(/=== CURRENT EARNINGS ===\n\(net income\) +XLM +-0\.0000100\n/)
     expect(bs.stdout).toContain('\nBalanced: yes\n')
     const bsJson = JSON.parse((await nostro(cwd, ['report', 'balance-sheet', '--json'])).stdout)
-    expect(bsJson).toMatchObject({ asOf: null, balanced: true, currentEarnings: [{ asset: 'native', amount: '-100' }] })
+    expect(bsJson).toMatchObject({
+      asOf: null,
+      balanced: true,
+      currentEarnings: [{ asset: 'native', amount: '-100' }],
+    })
   })
 
   it('prints an account ledger with running balances, and an income statement', async () => {
@@ -239,7 +296,14 @@ describe('nostro report', () => {
     expect(income.stdout).toMatch(/=== EXPENSES ===\nexpenses:network-fees +XLM +0\.0000100\n/)
     expect(income.stdout).toMatch(/=== NET RESULT ===\nXLM +-0\.0000100\n/)
     const incomeJson = JSON.parse((await nostro(cwd, ['report', 'income', '--to', '2027-01-01', '--json'])).stdout)
-    expect(incomeJson.lines).toEqual([{ account: 'expenses:network-fees', kind: 'expense', asset: 'native', amount: '100' }])
+    expect(incomeJson.lines).toEqual([
+      {
+        account: 'expenses:network-fees',
+        kind: 'expense',
+        asset: 'native',
+        amount: '100',
+      },
+    ])
   })
 
   it('exits 2 on an unknown report or a ledger without its account', async () => {
@@ -265,10 +329,22 @@ describe('nostro chart move', () => {
   it('refuses a cash account, an unknown subcommand and missing codes', async () => {
     const cwd = await books()
     const cash = await nostro(cwd, ['chart', 'move', '--from', `assets:stellar:testnet:${A}`, '--to', 'assets:x'])
-    expect(cash).toMatchObject({ code: 1, stderr: expect.stringContaining('is a cash account') })
-    expect(await nostro(cwd, ['chart', 'nope'])).toMatchObject({ code: 2, stderr: expect.stringContaining('Use "move"') })
-    expect(await nostro(cwd, ['chart', 'move', '--to', 'x'])).toMatchObject({ code: 2, stderr: expect.stringContaining('--from') })
-    expect(await nostro(cwd, ['chart', 'move', '--from', 'x'])).toMatchObject({ code: 2, stderr: expect.stringContaining('--to') })
+    expect(cash).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining('is a cash account'),
+    })
+    expect(await nostro(cwd, ['chart', 'nope'])).toMatchObject({
+      code: 2,
+      stderr: expect.stringContaining('Use "move"'),
+    })
+    expect(await nostro(cwd, ['chart', 'move', '--to', 'x'])).toMatchObject({
+      code: 2,
+      stderr: expect.stringContaining('--from'),
+    })
+    expect(await nostro(cwd, ['chart', 'move', '--from', 'x'])).toMatchObject({
+      code: 2,
+      stderr: expect.stringContaining('--to'),
+    })
   })
 })
 
@@ -278,9 +354,18 @@ describe('manual journal CLI', () => {
     const run = await nostro(cwd, ['journal','post','--description','Opening adjustment','--reason','Verified statement',
       '--line','assets:adjustments:other:debit:5', '--line','equity:opening:other:credit:5'])
     expect(run.code).toBe(0)
-    const db = new Database(join(cwd,'nostro.db'))
-    expect(db.prepare('SELECT account FROM journal_lines ORDER BY line_no').all()).toEqual([{account:'assets:adjustments'},{account:'equity:opening'}])
-    expect((db.prepare('SELECT description FROM journal_entries').get() as {description:string}).description).toContain('Verified statement')
+    const db = new Database(join(cwd, 'nostro.db'))
+    expect(db.prepare('SELECT account FROM journal_lines ORDER BY line_no').all()).toEqual([
+      { account: 'assets:adjustments' },
+      { account: 'equity:opening' },
+    ])
+    expect(
+      (
+        db.prepare('SELECT description FROM journal_entries').get() as {
+          description: string
+        }
+      ).description,
+    ).toContain('Verified statement')
     db.close()
   })
 })
@@ -291,9 +376,15 @@ describe('nostro open', () => {
   it('posts opening balances and syncs only movements after the opening ledger', async () => {
     const h = new FakeHorizon()
     h.latestLedger = 100
-    h.accounts.set(A, { id: A, last_modified_ledger: 100, balances: [{ balance: '10', asset_type: 'native' }] })
+    h.accounts.set(A, {
+      id: A,
+      last_modified_ledger: 100,
+      balances: [{ balance: '10', asset_type: 'native' }],
+    })
     const cwd = await migrated()
-    const run = await nostro(cwd, [...argv, '--note', 'Opening', '--json'], { fetch: h.fetch })
+    const run = await nostro(cwd, [...argv, '--note', 'Opening', '--json'], {
+      fetch: h.fetch,
+    })
     expect(run).toMatchObject({ code: 0, stderr: '' })
     expect(JSON.parse(run.stdout)).toEqual({
       account: A,
@@ -305,8 +396,14 @@ describe('nostro open', () => {
 
     const store = new SqliteStore({ filename: join(cwd, 'nostro.db') })
     expect(await store.getAccountOpening('default', 'testnet', A)).toMatchObject({ ledger: 100, note: 'Opening' })
-    expect(await store.getCursor({ tenantId: 'default', network: 'testnet', source: 'horizon-fees', account: A }))
-      .toBe('433791696895')
+    expect(
+      await store.getCursor({
+        tenantId: 'default',
+        network: 'testnet',
+        source: 'horizon-fees',
+        account: A,
+      }),
+    ).toBe('433791696895')
     expect((await store.listJournalEntries({ tenantId: 'default' })).map((e) => e.kind)).toEqual(['opening'])
     await store.close()
 
@@ -318,7 +415,7 @@ describe('nostro open', () => {
     await after.close()
   })
 
-  it('refuses pool shares rather than silently dropping them', async () => {
+  it('opens pool shares as seven-decimal balances', async () => {
     const h = new FakeHorizon()
     h.latestLedger = 100
     h.accounts.set(A, {
@@ -326,11 +423,15 @@ describe('nostro open', () => {
       last_modified_ledger: 100,
       balances: [
         { balance: '10', asset_type: 'native' },
-        { balance: '1', asset_type: 'liquidity_pool_shares', liquidity_pool_id: 'pool-1' },
+        { balance: '1.2500000', asset_type: 'liquidity_pool_shares', liquidity_pool_id: 'a'.repeat(64) },
       ],
     })
-    const run = await nostro(await migrated(), argv, { fetch: h.fetch })
-    expect(run.code).toBe(2)
-    expect(run.stderr).toContain('liquidity pool shares')
+    const cwd = await migrated()
+    const run = await nostro(cwd, argv, { fetch: h.fetch })
+    expect(run.code).toBe(0)
+    const opened = new SqliteStore({ filename: join(cwd, 'nostro.db') })
+    const entries = await opened.listJournalEntries({ tenantId: 'default' })
+    expect(entries.flatMap(e => e.lines.map(l => l.amount.asset))).toContain(`pool:${'a'.repeat(64)}`)
+    await opened.close()
   })
 })

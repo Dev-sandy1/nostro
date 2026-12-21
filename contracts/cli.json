@@ -1,6 +1,40 @@
 {
   "commands": [
     {
+      "name": "accrual",
+      "options": {
+        "api": {
+          "type": "string"
+        },
+        "backfill": {
+          "type": "boolean"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        }
+      },
+      "summary": "Turn expectation accruals on or off",
+      "supportsJson": true,
+      "supportsJsonl": false,
+      "usage": "<on|off|status> [--backfill] [options]"
+    },
+    {
       "name": "amend",
       "options": {
         "amount": {
@@ -68,6 +102,64 @@
       "supportsJson": true,
       "supportsJsonl": false,
       "usage": "<reference> --reason <why> [--amount <amount>] [options]"
+    },
+    {
+      "name": "audit",
+      "options": {
+        "after": {
+          "type": "string"
+        },
+        "api": {
+          "type": "string"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "jsonl": {
+          "type": "boolean"
+        },
+        "key-id": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "string"
+        },
+        "operation-id": {
+          "type": "string"
+        },
+        "order": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "subject-id": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "summary": "List API write audit entries",
+      "supportsJson": true,
+      "supportsJsonl": true,
+      "usage": "[options]"
     },
     {
       "name": "cancel",
@@ -509,13 +601,31 @@
         "after": {
           "type": "string"
         },
+        "amount": {
+          "type": "string"
+        },
         "api": {
+          "type": "string"
+        },
+        "asset": {
           "type": "string"
         },
         "config": {
           "type": "string"
         },
         "db": {
+          "type": "string"
+        },
+        "decimals": {
+          "type": "string"
+        },
+        "direction": {
+          "type": "string"
+        },
+        "due-from": {
+          "type": "string"
+        },
+        "due-to": {
           "type": "string"
         },
         "help": {
@@ -531,7 +641,22 @@
         "limit": {
           "type": "string"
         },
+        "max-amount": {
+          "type": "string"
+        },
+        "min-amount": {
+          "type": "string"
+        },
+        "order": {
+          "type": "string"
+        },
+        "overdue": {
+          "type": "boolean"
+        },
         "profile": {
+          "type": "string"
+        },
+        "reference-prefix": {
           "type": "string"
         },
         "status": {
@@ -585,6 +710,10 @@
         "destination": {
           "type": "string"
         },
+        "dimension": {
+          "multiple": true,
+          "type": "string"
+        },
         "entity": {
           "type": "string"
         },
@@ -601,6 +730,9 @@
           "short": "h",
           "type": "boolean"
         },
+        "in-reporting-currency": {
+          "type": "boolean"
+        },
         "include-memo": {
           "type": "boolean"
         },
@@ -611,6 +743,10 @@
           "type": "string"
         },
         "output": {
+          "type": "string"
+        },
+        "price": {
+          "multiple": true,
           "type": "string"
         },
         "profile": {
@@ -656,6 +792,10 @@
         "json": {
           "type": "boolean"
         },
+        "map": {
+          "multiple": true,
+          "type": "string"
+        },
         "profile": {
           "type": "string"
         },
@@ -667,6 +807,50 @@
       "supportsJson": true,
       "supportsJsonl": false,
       "usage": "<file|-> [options]"
+    },
+    {
+      "name": "import-history",
+      "options": {
+        "account": {
+          "multiple": true,
+          "type": "string"
+        },
+        "api": {
+          "type": "string"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "horizon": {
+          "type": "string"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "network": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        }
+      },
+      "summary": "Import pre-Horizon token transfers from a Hubble JSON Lines export",
+      "supportsJson": true,
+      "supportsJsonl": false,
+      "usage": "--account <G...> --file <export.jsonl> [options]"
     },
     {
       "name": "journal",
@@ -684,6 +868,9 @@
           "type": "string"
         },
         "effective-at": {
+          "type": "string"
+        },
+        "entity": {
           "type": "string"
         },
         "help": {
@@ -719,10 +906,10 @@
           "type": "string"
         }
       },
-      "summary": "Post manual journal entries",
+      "summary": "Post, reverse and show manual journal entries",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<post> [options]"
+      "usage": "<post|reverse|show> [options]"
     },
     {
       "name": "keys",
@@ -736,6 +923,9 @@
         "db": {
           "type": "string"
         },
+        "expires": {
+          "type": "string"
+        },
         "help": {
           "short": "h",
           "type": "boolean"
@@ -746,7 +936,13 @@
         "label": {
           "type": "string"
         },
+        "overlap": {
+          "type": "string"
+        },
         "profile": {
+          "type": "string"
+        },
+        "rate": {
           "type": "string"
         },
         "scopes": {
@@ -756,10 +952,10 @@
           "type": "string"
         }
       },
-      "summary": "Create, list and revoke the API keys serve accepts from its store",
+      "summary": "Create, list, rotate and revoke the API keys serve accepts from its store",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<create|list|revoke> [options]"
+      "usage": "<create|list|rotate|revoke> [options]"
     },
     {
       "name": "load",
@@ -832,7 +1028,16 @@
         "account": {
           "type": "string"
         },
+        "after": {
+          "type": "string"
+        },
+        "amount": {
+          "type": "string"
+        },
         "api": {
+          "type": "string"
+        },
+        "asset": {
           "type": "string"
         },
         "config": {
@@ -841,7 +1046,19 @@
         "db": {
           "type": "string"
         },
+        "decimals": {
+          "type": "string"
+        },
+        "direction": {
+          "type": "string"
+        },
         "disposition": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "from-ledger": {
           "type": "string"
         },
         "help": {
@@ -851,7 +1068,28 @@
         "json": {
           "type": "boolean"
         },
+        "jsonl": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
         "limit": {
+          "type": "string"
+        },
+        "max-amount": {
+          "type": "string"
+        },
+        "memo": {
+          "type": "string"
+        },
+        "min-amount": {
+          "type": "string"
+        },
+        "order": {
+          "type": "string"
+        },
+        "payer": {
           "type": "string"
         },
         "profile": {
@@ -859,11 +1097,20 @@
         },
         "tenant": {
           "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "to-ledger": {
+          "type": "string"
+        },
+        "tx": {
+          "type": "string"
         }
       },
-      "summary": "List payments and other movements, newest ledger first",
+      "summary": "Find payments and other movements: newest ledger first, by hash, payer, memo or date",
       "supportsJson": true,
-      "supportsJsonl": false,
+      "supportsJsonl": true,
       "usage": "[options]"
     },
     {
@@ -917,8 +1164,45 @@
       "usage": "--account <G...> [--network <name>] [--note <text>] [options]"
     },
     {
+      "name": "payment-request",
+      "options": {
+        "api": {
+          "type": "string"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "network": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        }
+      },
+      "summary": "Print what a customer needs to pay an expectation: account, memo, amount and a SEP-7 link",
+      "supportsJson": true,
+      "supportsJsonl": false,
+      "usage": "<reference> --network <public|testnet> [options]"
+    },
+    {
       "name": "period",
       "options": {
+        "accept-open": {
+          "type": "string"
+        },
         "api": {
           "type": "string"
         },
@@ -951,10 +1235,10 @@
           "type": "string"
         }
       },
-      "summary": "Close or reopen a tenant accounting period",
+      "summary": "Check, close, reopen a tenant accounting period, or list its history",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<close|reopen> [options]"
+      "usage": "<check|close|reopen|list> [options]"
     },
     {
       "name": "post",
@@ -1024,6 +1308,9 @@
     {
       "name": "reconcile",
       "options": {
+        "all": {
+          "type": "boolean"
+        },
         "api": {
           "type": "string"
         },
@@ -1046,6 +1333,9 @@
         "profile": {
           "type": "string"
         },
+        "rematch": {
+          "type": "boolean"
+        },
         "tenant": {
           "type": "string"
         }
@@ -1054,6 +1344,62 @@
       "supportsJson": true,
       "supportsJsonl": false,
       "usage": "[options]"
+    },
+    {
+      "name": "reingest",
+      "options": {
+        "account": {
+          "multiple": true,
+          "type": "string"
+        },
+        "api": {
+          "type": "string"
+        },
+        "apply": {
+          "type": "boolean"
+        },
+        "burst": {
+          "type": "string"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "horizon": {
+          "type": "string"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "network": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "rate-limit": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "summary": "Compare Horizon movements with stored records, or backfill differences in a ledger range",
+      "supportsJson": true,
+      "supportsJsonl": false,
+      "usage": "--account <G...> --from <ledger> --to <ledger> [--apply] [options]"
     },
     {
       "name": "replay",
@@ -1123,8 +1469,14 @@
         "buckets": {
           "type": "string"
         },
+        "by": {
+          "type": "string"
+        },
         "config": {
           "type": "string"
+        },
+        "consolidated": {
+          "type": "boolean"
         },
         "csv": {
           "type": "boolean"
@@ -1145,6 +1497,12 @@
         "json": {
           "type": "boolean"
         },
+        "known-at": {
+          "type": "string"
+        },
+        "known-at-before": {
+          "type": "string"
+        },
         "method": {
           "type": "string"
         },
@@ -1158,10 +1516,10 @@
           "type": "string"
         }
       },
-      "summary": "Trial balance, account ledger, balance sheet, income statement, aging, and gains",
+      "summary": "Trial balance, account ledger, balance sheet, income statement, aging, intercompany, changes, and gains",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<trial-balance|ledger|balance-sheet|income|aging|gains> [options]"
+      "usage": "<trial-balance|ledger|balance-sheet|income|aging|intercompany|changes|gains> [options]"
     },
     {
       "name": "resolve",
@@ -1215,6 +1573,40 @@
       "supportsJson": true,
       "supportsJsonl": false,
       "usage": "<exception-id> (--apply <reference[=amount]>... | --ignore | --close) --note <why> [options] | --file <decisions.csv> [--mode atomic|row] [options]"
+    },
+    {
+      "name": "reverse",
+      "options": {
+        "api": {
+          "type": "string"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        }
+      },
+      "summary": "Reverse an allocation and return the payment to review",
+      "supportsJson": true,
+      "supportsJsonl": false,
+      "usage": "<allocation-id> --reason <why> [options]"
     },
     {
       "name": "review",
@@ -1280,7 +1672,13 @@
         "direction": {
           "type": "string"
         },
+        "due-after-days": {
+          "type": "string"
+        },
         "end-at": {
+          "type": "string"
+        },
+        "expires-after-days": {
           "type": "string"
         },
         "help": {
@@ -1289,6 +1687,12 @@
         },
         "json": {
           "type": "boolean"
+        },
+        "memo": {
+          "type": "string"
+        },
+        "payers": {
+          "type": "string"
         },
         "profile": {
           "type": "string"
@@ -1313,6 +1717,9 @@
           "type": "string"
         },
         "api": {
+          "type": "string"
+        },
+        "api-rate": {
           "type": "string"
         },
         "burst": {
@@ -1342,6 +1749,9 @@
         },
         "interval": {
           "type": "string"
+        },
+        "keep-source-records": {
+          "type": "boolean"
         },
         "keys-file": {
           "type": "string"
@@ -1405,6 +1815,9 @@
         "profile": {
           "type": "string"
         },
+        "source": {
+          "type": "boolean"
+        },
         "tenant": {
           "type": "string"
         }
@@ -1412,7 +1825,7 @@
       "summary": "Trace one payment: its movement, allocations, exceptions and journal, or an expectation's payments",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<id-or-reference> [options]"
+      "usage": "<id, transaction hash or reference> [options]"
     },
     {
       "name": "sync",
@@ -1441,6 +1854,9 @@
           "type": "string"
         },
         "json": {
+          "type": "boolean"
+        },
+        "keep-source-records": {
           "type": "boolean"
         },
         "network": {
