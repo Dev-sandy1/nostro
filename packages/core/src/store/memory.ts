@@ -579,6 +579,7 @@ abstract class MemoryReader implements StoreReader {
     const out: OutboxEvent[] = []
     for (const e of this.snapshot().events.values()) {
       if (e.tenantId !== q.tenantId) continue
+      if (q.subjectId !== undefined && e.subjectId !== q.subjectId) continue
       if (q.afterSeq !== undefined && e.seq <= q.afterSeq) continue
       out.push(e)
       if (q.limit !== undefined && out.length >= q.limit) break

@@ -831,7 +831,7 @@ w.add('tenant_id = ?', query.tenantId)
     if (q.afterSeq !== undefined && q.afterSeq < prunedThrough) {
       throw new EventHistoryPrunedError(q.tenantId, q.afterSeq, prunedThrough)
     }
-    const w = new Where().add('tenant_id = ?', q.tenantId).add('seq > ?', q.afterSeq)
+    const w = new Where().add('tenant_id = ?', q.tenantId).add('subject_id = ?', q.subjectId).add('seq > ?', q.afterSeq)
     return this.all(`SELECT * FROM events${w} ORDER BY seq${w.limit(q.limit)}`, w.params).map(toEvent)
   }
 

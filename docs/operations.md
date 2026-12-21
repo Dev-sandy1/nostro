@@ -181,7 +181,7 @@ when clean and `1` when any error finding is present.
 | `disposition_unsupported`, `allocation_asset`, `allocation_over_movement`, `allocation_over_expectation`, `allocation_account_mismatch`, `allocation_direction_mismatch`, `expectation_status_mismatch`, `expectation_cancelled_with_allocations`, `supply_missing_issue`, `supply_short`, `muxed_id_duplicate` (I1) | Movement, allocation, or expectation state violates total disposition. | Inspect the reported `movementId` with `nostro show <id>` and open or resolve exceptions via `nostro exceptions` / `nostro resolve`. |
 | `balance_mismatch` (I2) | Recorded movements do not match the on-chain Horizon balance. | Re-run `nostro sync --account <G...>`; if history predates Horizon retention, backfill with `nostro import-history`. |
 | `journal_unbalanced`, `journal_posting_sequence`, `journal_asset`, `journal_cash_mismatch`, `journal_stale`, `manual_entry_touches_cash`, `accrual_mismatch` (I3) | Journal entries are missing, stale, or out of balance. | Run `nostro post` for `journal_stale`; inspect `entryId` with `nostro show <id>` for other I3 errors. |
-| `event_missing`, `event_chain_broken` (I4) | Event log sequence gap or hash chain mismatch. | Stop writers and inspect the database before resuming webhook delivery; restore from a clean backup if tampered. |
+| `event_missing`, `event_chain_broken` (I4) | A decided movement has no event, or its retained decision chain is broken. | Stop writers and inspect the database before resuming webhook delivery; restore from a clean backup if tampered. |
 
 ### Sync, API, and store errors
 

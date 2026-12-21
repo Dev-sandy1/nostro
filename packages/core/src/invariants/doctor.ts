@@ -10,11 +10,11 @@
  * It writes nothing, unless asked to attest balances (I2): that catches the
  * sources up first, which records new movements as `sync()` would.
  */
-import type { Disposition, JournalEntry, Movement } from '../model/index.js'
+import type { Allocation, Disposition, Expectation, JournalEntry, Movement } from '../model/index.js'
 import { Money } from '../money/index.js'
 import { isPoolAsset } from '../money/index.js'
 import type { AssetId } from '../money/index.js'
-import type { Store, StoreReader } from '../store/index.js'
+import type { OutboxEvent, Store, StoreReader } from '../store/index.js'
 import { sumAmounts } from '../store/index.js'
 import type { AttestOptions, BalanceCheck } from './balances.js'
 import { attestBalances } from './balances.js'
@@ -58,6 +58,11 @@ export interface DoctorReport {
   }
   /** One check per account and asset, or `null` when balances were not attested. */
   readonly balances: readonly BalanceCheck[] | null
+  /** Event history examined when `events` was requested; pruned movements are not checked. */
+  readonly events: {
+    readonly checked: number
+    readonly notChecked: number
+  }
 }
 
 async function recordsOf(reader: StoreReader, tenantId: string, movement: Movement): Promise<MovementRecords> {
@@ -77,6 +82,131 @@ async function recordsOf(reader: StoreReader, tenantId: string, movement: Moveme
     entries: await reader.listJournalEntries({ tenantId, movementId }),
     poolOperation: isPoolAsset(movement.amount.asset) || (movement.operationId !== null && (await reader.listMovements({tenantId, account: movement.account})).some(m => m.network === movement.network && m.operationId === movement.operationId && isPoolAsset(m.amount.asset))),
   }
+}
+
+function expectationFindings(
+  expectation: Expectation,
+  allocations: readonly Allocation[],
+  movements: ReadonlyMap<string, Movement>,
+): Finding[] {
+  const findings: Finding[] = []
+  const allocated = sumAmounts(allocations.map((allocation) => allocation.amount), expectation.amount)
+
+  if (allocated.compare(expectation.amount) > 0) {
+    findings.push({
+      invariant: 'I1',
+      severity: 'error',
+      code: 'allocation_over_expectation',
+      detail: `expectation ${expectation.id} (${expectation.reference}) is allocated ${allocated.toString()} of ${expectation.amount.toString()}`,
+      movementId: null,
+      entryId: null,
+      account: expectation.account,
+      asset: expectation.amount.asset,
+    })
+  }
+
+  const expectedStatus =
+    expectation.status === 'cancelled' ? 'cancelled'
+    : allocated.isZero() ? 'open'
+    : allocated.equals(expectation.amount) ? 'settled'
+    : 'partially_paid'
+  if (expectation.status !== expectedStatus) {
+    findings.push({
+      invariant: 'I1',
+      severity: 'error',
+      code: 'expectation_status_mismatch',
+      detail: `expectation ${expectation.id} (${expectation.reference}) is ${expectation.status} but its allocations total ${allocated.toString()} of ${expectation.amount.toString()} (${expectedStatus})`,
+      movementId: null,
+      entryId: null,
+      account: expectation.account,
+      asset: expectation.amount.asset,
+    })
+  }
+
+  if (expectation.status === 'cancelled' && !allocated.isZero()) {
+    findings.push({
+      invariant: 'I1',
+      severity: 'error',
+      code: 'expectation_cancelled_with_allocations',
+      detail: `expectation ${expectation.id} (${expectation.reference}) is cancelled but has ${allocated.toString()} allocated to it`,
+      movementId: null,
+      entryId: null,
+      account: expectation.account,
+      asset: expectation.amount.asset,
+    })
+  }
+
+  for (const allocation of allocations) {
+    const movement = movements.get(allocation.movementId)
+    if (movement === undefined) continue
+    if (movement.account !== expectation.account) {
+      findings.push({
+        invariant: 'I1',
+        severity: 'error',
+        code: 'allocation_account_mismatch',
+        detail: `allocation ${allocation.id} is on movement ${movement.id} (account ${movement.account}) but the expectation ${expectation.id} is on account ${expectation.account}`,
+        movementId: movement.id,
+        entryId: null,
+        account: expectation.account,
+        asset: expectation.amount.asset,
+      })
+    }
+    if (movement.direction !== expectation.direction) {
+      findings.push({
+        invariant: 'I1',
+        severity: 'error',
+        code: 'allocation_direction_mismatch',
+        detail: `allocation ${allocation.id} is on a ${movement.direction} movement but the expectation ${expectation.id} is a ${expectation.direction} expectation`,
+        movementId: movement.id,
+        entryId: null,
+        account: expectation.account,
+        asset: expectation.amount.asset,
+      })
+    }
+  }
+  return findings
+}
+
+function eventChainFinding(movement: Movement, chain: readonly OutboxEvent[], prunedPrefix: boolean): Finding | null {
+  let disposition: string | null = null
+  for (const event of chain) {
+    const payload = event.payload as {
+      previous?: string
+      movement?: { disposition?: string }
+    }
+    const previous = payload.previous ?? 'pending'
+    const current = payload.movement?.disposition ?? 'pending'
+    if (
+      (disposition === null && !prunedPrefix && previous !== 'pending') ||
+      (disposition !== null && disposition !== previous) ||
+      previous === current
+    ) {
+      return {
+        invariant: 'I4',
+        severity: 'error',
+        code: 'event_chain_broken',
+        detail: `movement ${movement.id} has a broken movement.decided chain at event ${event.seq}`,
+        movementId: movement.id,
+        entryId: null,
+        account: movement.account,
+        asset: movement.amount.asset,
+      }
+    }
+    disposition = current
+  }
+  if (disposition !== movement.disposition) {
+    return {
+      invariant: 'I4',
+      severity: 'error',
+      code: 'event_chain_broken',
+      detail: `movement ${movement.id} is ${movement.disposition} but the last event says ${disposition ?? 'nothing'}`,
+      movementId: movement.id,
+      entryId: null,
+      account: movement.account,
+      asset: movement.amount.asset,
+    }
+  }
+  return null
 }
 
 export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
@@ -324,54 +454,29 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
       }
 
       const allocs = allocationsByExpectation.get(e.id) ?? []
-      const allocated = sumAmounts(allocs.map((a) => a.amount), e.amount)
-
-      // Allocations must not exceed the expectation amount.
-      if (allocated.compare(e.amount) > 0) {
-        findings.push({
-          invariant: 'I1',
-          severity: 'error',
-          code: 'allocation_over_expectation',
-          detail: `expectation ${e.id} (${e.reference}) is allocated ${allocated.toString()} of ${e.amount.toString()}`,
-          movementId: null,
-          entryId: null,
-          account: e.account,
-          asset: e.amount.asset,
+      const relevantMovements = new Map(
+        allocs.flatMap((allocation) => {
+          const movement = movementMap.get(allocation.movementId)
+          return movement === undefined ? [] : [[movement.id, movement] as const]
+        }),
+      )
+      let suspect = expectationFindings(e, allocs, relevantMovements)
+      if (suspect.length > 0) {
+        suspect = await store.transaction(async (tx) => {
+          const current = await tx.getExpectation(tenantId, e.id, true)
+          if (current === null) return []
+          const currentAllocations = await tx.listAllocations({ tenantId, expectationId: current.id })
+          const currentMovements = new Map<string, Movement>()
+          for (const movement of await tx.listMovements({
+            tenantId,
+            ids: [...new Set(currentAllocations.map((allocation) => allocation.movementId))],
+          })) {
+            currentMovements.set(movement.id, movement)
+          }
+          return expectationFindings(current, currentAllocations, currentMovements)
         })
       }
-
-      // The expectation's status must agree with its allocations.
-      const expectedStatus: string =
-        e.status === 'cancelled' ? 'cancelled'
-        : allocated.isZero() ? 'open'
-        : allocated.equals(e.amount) ? 'settled'
-        : 'partially_paid'
-      if (e.status !== expectedStatus) {
-        findings.push({
-          invariant: 'I1',
-          severity: 'error',
-          code: 'expectation_status_mismatch',
-          detail: `expectation ${e.id} (${e.reference}) is ${e.status} but its allocations total ${allocated.toString()} of ${e.amount.toString()} (${expectedStatus})`,
-          movementId: null,
-          entryId: null,
-          account: e.account,
-          asset: e.amount.asset,
-        })
-      }
-
-      // A cancelled expectation must have no allocations.
-      if (e.status === 'cancelled' && !allocated.isZero()) {
-        findings.push({
-          invariant: 'I1',
-          severity: 'error',
-          code: 'expectation_cancelled_with_allocations',
-          detail: `expectation ${e.id} (${e.reference}) is cancelled but has ${allocated.toString()} allocated to it`,
-          movementId: null,
-          entryId: null,
-          account: e.account,
-          asset: e.amount.asset,
-        })
-      }
+      findings.push(...suspect)
 
       if (accrualMode) {
         const expectedRole = e.direction === 'credit' ? 'receivable' : 'payable'
@@ -394,42 +499,17 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
         }
       }
 
-      // Each allocation's movement must match the expectation's account and direction.
-      for (const a of allocs) {
-        const m = movementMap.get(a.movementId)
-        if (m === undefined) continue
-        if (m.account !== e.account) {
-          findings.push({
-            invariant: 'I1',
-            severity: 'error',
-            code: 'allocation_account_mismatch',
-            detail: `allocation ${a.id} is on movement ${m.id} (account ${m.account}) but the expectation ${e.id} is on account ${e.account}`,
-            movementId: m.id,
-            entryId: null,
-            account: e.account,
-            asset: e.amount.asset,
-          })
-        }
-        if (m.direction !== e.direction) {
-          findings.push({
-            invariant: 'I1',
-            severity: 'error',
-            code: 'allocation_direction_mismatch',
-            detail: `allocation ${a.id} is on a ${m.direction} movement but the expectation ${e.id} is a ${e.direction} expectation`,
-            movementId: m.id,
-            entryId: null,
-            account: e.account,
-            asset: e.amount.asset,
-          })
-        }
-      }
     }
     if (page.length < limit) break
   }
 
+  let eventsChecked = 0
+  let eventsNotChecked = 0
+
   // I4: event log integrity (opt-in). One event per decision, no more and no fewer.
   if (options.events === true) {
-    const movementsDecided = new Map<string, { previous: string; disposition: string }[]>()
+    const movementsDecided = new Map<string, OutboxEvent[]>()
+    const prunedThrough = await store.getEventsPrunedThrough(tenantId)
     for (let afterSeq: number | undefined; ; ) {
       if (options.signal?.aborted === true) break
       const page = await store.listEvents({
@@ -440,22 +520,16 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
       if (page.length === 0) break
       for (const ev of page) {
         if (ev.type !== 'movement.decided') continue
-        const payload = ev.payload as {
-          previous?: string
-          movement?: { disposition?: string }
-        }
         const chain = movementsDecided.get(ev.subjectId) ?? []
-        chain.push({
-          previous: payload.previous ?? 'pending',
-          disposition: payload.movement?.disposition ?? 'pending',
-        })
+        chain.push(ev)
         movementsDecided.set(ev.subjectId, chain)
       }
       if (page.length < limit) break
       afterSeq = page[page.length - 1]!.seq
     }
 
-    // Every decided movement must have at least one event, and the chain must end at the current disposition.
+    // Re-check findings while holding the movement lock so a concurrent decision
+    // and its event cannot be observed on opposite sides of the scan.
     for (let afterSeq: number | undefined; ; ) {
       if (options.signal?.aborted === true) break
       const page = await store.listMovements({
@@ -466,34 +540,47 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
       if (page.length === 0) break
       for (const m of page) {
         if (m.disposition === 'pending') continue
-        const chain = movementsDecided.get(m.id)
-        if (chain === undefined || chain.length === 0) {
-          findings.push({
-            invariant: 'I4',
-            severity: 'error',
-            code: 'event_missing',
-            detail: `movement ${m.id} is ${m.disposition} but has no movement.decided event`,
-            movementId: m.id,
-            entryId: null,
-            account: m.account,
-            asset: m.amount.asset,
-          })
-        } else {
-          // The last event's disposition must match the movement's current disposition.
-          const last = chain[chain.length - 1]!
-          if (last.disposition !== m.disposition) {
-            findings.push({
-              invariant: 'I4',
-              severity: 'error',
-              code: 'event_chain_broken',
-              detail: `movement ${m.id} is ${m.disposition} but the last event says ${last.disposition}`,
-              movementId: m.id,
-              entryId: null,
-              account: m.account,
-              asset: m.amount.asset,
-            })
+        const chain = movementsDecided.get(m.id) ?? []
+        const check = (movement: Movement, retained: readonly OutboxEvent[], pruned: number): {
+          readonly findings: Finding[]
+          readonly checked: boolean
+          readonly notChecked: boolean
+        } => {
+          if (retained.length === 0 && pruned > 0) return { findings: [], checked: false, notChecked: true }
+          if (retained.length === 0) {
+            return {
+              findings: [{
+                invariant: 'I4',
+                severity: 'error',
+                code: 'event_missing',
+                detail: `movement ${movement.id} is ${movement.disposition} but has no movement.decided event`,
+                movementId: movement.id,
+                entryId: null,
+                account: movement.account,
+                asset: movement.amount.asset,
+              }],
+              checked: true,
+              notChecked: false,
+            }
           }
+          const broken = eventChainFinding(movement, retained, pruned > 0)
+          return { findings: broken === null ? [] : [broken], checked: true, notChecked: false }
         }
+
+        let result = check(m, chain, prunedThrough)
+        if (result.findings.length > 0) {
+          result = await store.transaction(async (tx) => {
+            const current = await tx.getMovement(tenantId, m.id)
+            if (current === null || current.disposition === 'pending') {
+              return { findings: [], checked: false, notChecked: false }
+            }
+            const currentEvents = await tx.listEvents({ tenantId, subjectId: current.id })
+            return check(current, currentEvents.filter((event) => event.type === 'movement.decided'), await tx.getEventsPrunedThrough(tenantId))
+          })
+        }
+        eventsChecked += Number(result.checked)
+        eventsNotChecked += Number(result.notChecked)
+        findings.push(...result.findings)
       }
       if (page.length < limit) break
       afterSeq = page[page.length - 1]!.seq
@@ -513,6 +600,7 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
       })),
     },
     balances,
+    events: { checked: eventsChecked, notChecked: eventsNotChecked },
   }
 }
 

@@ -297,6 +297,27 @@ function tamperedExpectations(store: Store, edit: (expectations: Expectation[]) 
   })
 }
 
+function tamperedEvents(
+  store: Store,
+  edit: (events: Awaited<ReturnType<Store['listEvents']>>) => Awaited<ReturnType<Store['listEvents']>>,
+): Store {
+  const wrap = <S extends Store | StoreTx>(target: S): S =>
+    new Proxy(target, {
+      get(t, prop) {
+        if (prop === 'listEvents') {
+          return async (query: Parameters<Store['listEvents']>[0]) => edit(await t.listEvents(query))
+        }
+        if (prop === 'transaction') {
+          return <R,>(fn: (tx: StoreTx) => Promise<R>) =>
+            (t as Store).transaction((tx) => fn(wrap(tx)))
+        }
+        const value = Reflect.get(t, prop) as unknown
+        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(t) : value
+      },
+    })
+  return wrap(store)
+}
+
 async function reconciled() {
   const store = new MemoryStore()
   await store.transaction(async (tx) => {
@@ -516,6 +537,54 @@ describe('doctor', () => {
     // movement just before reconcile's entry committed.
     const racing = tampered(store, () => [], 'outside')
     expect((await doctor({ store: racing, tenantId: T })).findings).toEqual([])
+  })
+
+  it('re-reads expectation findings under their lock and drops a status mismatch from a stale read', async () => {
+    const store = await reconciled()
+    const stale = tamperedExpectations(store, (expectations) =>
+      expectations.map((expectation) => ({ ...expectation, status: 'open' as const })),
+    )
+    expect((await doctor({ store: stale, tenantId: T })).findings).toEqual([])
+  })
+
+  it('checks every link in a movement event chain', async () => {
+    const store = await reconciled()
+    const decided = (await store.listEvents({ tenantId: T })).find((event) => event.type === 'movement.decided')!
+    const invalid = tamperedEvents(store, (events) => {
+      if (!events.some((event) => event.id === decided.id)) return events
+      const payload = (disposition: string, previous: string) => ({
+        previous,
+        movement: { disposition },
+      })
+      const first = { ...decided, id: `${decided.id}-first`, payload: payload('exception', 'pending') }
+      const second = { ...decided, id: `${decided.id}-second`, seq: decided.seq + 1, payload: payload('allocated', 'partial') }
+      return [...events.filter((event) => event.id !== decided.id), first, second].sort((a, b) => a.seq - b.seq)
+    })
+    const report = await doctor({ store: invalid, tenantId: T, events: true })
+    expect(report.findings).toEqual([
+      expect.objectContaining({ invariant: 'I4', code: 'event_chain_broken', movementId: decided.subjectId }),
+    ])
+    expect(report.events.checked).toBeGreaterThan(0)
+  })
+
+  it('reports a missing event when no history has been pruned', async () => {
+    const store = await reconciled()
+    const first = (await store.listEvents({ tenantId: T })).find((event) => event.type === 'movement.decided')!
+    const missing = tamperedEvents(store, (events) => events.filter((event) => event.subjectId !== first.subjectId))
+    const report = await doctor({ store: missing, tenantId: T, events: true })
+    expect(report.findings).toContainEqual(
+      expect.objectContaining({ invariant: 'I4', code: 'event_missing', movementId: first.subjectId }),
+    )
+    expect(report.events.checked).toBeGreaterThan(0)
+  })
+
+  it('counts event chains removed by pruning as not checked', async () => {
+    const store = await reconciled()
+    await store.transaction((tx) => tx.pruneEventsBefore(T, new Date(Date.now() + 60_000)))
+    const report = await doctor({ store, tenantId: T, events: true })
+    expect(report.findings).toEqual([])
+    expect(report.events.checked).toBe(0)
+    expect(report.events.notChecked).toBeGreaterThan(0)
   })
 
   it('reports an entry that stopped balancing once, from either pass', async () => {
