@@ -162,6 +162,37 @@
       "usage": "[options]"
     },
     {
+      "name": "backup",
+      "options": {
+        "api": {
+          "type": "string"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        }
+      },
+      "summary": "Create or restore a safe SQLite database copy",
+      "supportsJson": true,
+      "supportsJsonl": false,
+      "usage": "<create|restore> <file> [options]"
+    },
+    {
       "name": "cancel",
       "options": {
         "api": {
@@ -1008,6 +1039,9 @@
           "type": "boolean"
         },
         "json": {
+          "type": "boolean"
+        },
+        "no-backup": {
           "type": "boolean"
         },
         "profile": {

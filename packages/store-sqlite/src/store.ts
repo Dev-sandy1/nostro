@@ -13,6 +13,8 @@
  * rather than `:memory:` (use `MemoryStore` for that).
  */
 import { randomUUID } from 'node:crypto'
+import { existsSync, renameSync, unlinkSync } from 'node:fs'
+import { resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import { EventHistoryPrunedError } from '@nostro-labs/nostro'
 import type {
@@ -177,6 +179,10 @@ export interface SqliteStoreOptions {
   readonly ids?: () => string
   /** Clock for `createdAt` and friends. Defaults to `new Date()`. */
   readonly now?: () => Date
+}
+
+export interface SqliteBackupStore {
+  backup(path: string): Promise<void>
 }
 
 type Row = Record<string, unknown>
@@ -2260,6 +2266,7 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
 
   private readonly writer: Database.Database
   private readonly reader: Database.Database
+  private readonly filename: string
   private tail: Promise<unknown> = Promise.resolve()
   private readonly ids: () => string
   private readonly now: () => Date
@@ -2293,8 +2300,31 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
     )
     this.writer = writer
     this.reader = reader
+    this.filename = resolve(filename)
     this.ids = options.ids ?? randomUUID
     this.now = options.now ?? (() => new Date())
+  }
+
+  /** Create an atomic, integrity-checked copy without overwriting an existing file. */
+  async backup(path: string): Promise<void> {
+    const destination = resolve(path)
+    if (destination === this.filename) throw new Error('backup destination must differ from the live database')
+    if (existsSync(destination)) throw new Error(`backup already exists: ${destination}`)
+    const temporary = `${destination}.tmp-${randomUUID()}`
+    try {
+      await this.writer.backup(temporary)
+      const check = new Database(temporary, { readonly: true })
+      try {
+        const result = check.pragma('integrity_check', { simple: true })
+        if (result !== 'ok') throw new Error(`backup integrity check failed: ${String(result)}`)
+      } finally {
+        check.close()
+      }
+      renameSync(temporary, destination)
+    } catch (err) {
+      if (existsSync(temporary)) unlinkSync(temporary)
+      throw err
+    }
   }
 
   /** Run `fn` inside `BEGIN IMMEDIATE`, one at a time in this process. */

@@ -1225,6 +1225,16 @@ PRIMARY KEY (tenant_id, destination)
     );
     CREATE INDEX IF NOT EXISTS idempotency_keys_expiry ON idempotency_keys (expires_at);
   `,
+  // Tenant-local sequence indexes keep every paginated list bounded by the tenant.
+  `
+    CREATE INDEX IF NOT EXISTS movements_tenant_seq ON movements (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS expectations_tenant_seq ON expectations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS allocations_tenant_seq ON allocations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS decisions_tenant_seq ON decisions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS exceptions_tenant_seq ON exceptions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS journal_entries_tenant_seq ON journal_entries (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS refund_links_tenant_seq ON refund_links (tenant_id, seq);
+  `,
 ]
 
 export const SCHEMA_LISTS = {
