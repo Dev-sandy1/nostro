@@ -50,6 +50,9 @@ import type {
   PaymentRequest,
   IncomeStatementParams,
   IncomeStatementReport,
+  GainsReport,
+  GainsReportParams,
+  TenantChart,
   IntercompanyParams,
   IntercompanyReport,
   JournalCsvParams,
@@ -183,6 +186,10 @@ export interface NostroClient {
   balanceSheet(params?: BalanceSheetParams): Promise<BalanceSheetReport>
   intercompanyReport(params?: IntercompanyParams): Promise<IntercompanyReport>
   incomeStatement(params?: IncomeStatementParams): Promise<IncomeStatementReport>
+  /** Realised gains and open lots for one asset (issue #211). */
+  gainsReport(params: GainsReportParams): Promise<GainsReport>
+  /** The tenant's stored chart of accounts and posting rules, or the default (issue #213). */
+  getChart(): Promise<TenantChart>
   moveAccount(body: MoveAccountBody): Promise<MoveAccountResult>
   listPeriods(): Promise<readonly JournalPeriodAction[]>
   checkPeriod(params: CheckPeriodParams): Promise<PeriodCheckReport>
@@ -535,6 +542,14 @@ class Client implements NostroClient {
 
   incomeStatement(params: IncomeStatementParams = {}): Promise<IncomeStatementReport> {
     return this.request({ method: 'GET', path: '/v1/reports/income', query: { ...params } })
+  }
+
+  gainsReport(params: GainsReportParams): Promise<GainsReport> {
+    return this.request({ method: 'GET', path: '/v1/reports/gains', query: { ...params } })
+  }
+
+  getChart(): Promise<TenantChart> {
+    return this.request({ method: 'GET', path: '/v1/chart' })
   }
 
   moveAccount(body: MoveAccountBody): Promise<MoveAccountResult> {

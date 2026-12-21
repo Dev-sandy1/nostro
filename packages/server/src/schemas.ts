@@ -11,6 +11,7 @@ import {
   EXPECTATION_STATUSES,
   JOURNAL_ENTRY_KINDS,
   LINE_ROLES,
+  CHART_ROLES,
   MOVEMENT_KINDS,
 } from '@nostro-labs/nostro'
 import type { ProblemCode } from './problem.js'
@@ -504,6 +505,8 @@ const PROBLEM_CODES: readonly ProblemCode[] = [
   'not_payable',
   'expectation_closed',
   'journal_already_reversed',
+  'chart_conflict',
+  'unclassified_account',
   'too_many_requests',
 ]
 
@@ -697,6 +700,10 @@ export const components = {
     dimensions: {
       description: "A copy of the linked expectation's metadata at posting time (issue #217).",
       anyOf: [{ type: 'object', additionalProperties: { type: 'string' } }, { type: 'null' }],
+    },
+    rule: {
+      description: 'The posting rule that chose the account: its label, or `#<index>` for a rule without one; null when the chart was used (issue #212).',
+      anyOf: [{ type: 'string' }, { type: 'null' }],
     },
   }),
   JournalEntry: record({
@@ -1098,6 +1105,29 @@ export const components = {
     updatedAt: time,
   }),
   WalletLimitList: record({ data: { type: 'array', items: ref('WalletLimit') } }),
+  PostingRule: record({ account_code: str }, {
+    label: str,
+    role: { enum: [...LINE_ROLES] },
+    asset: str,
+    account: str,
+    counterparty: str,
+    direction: { enum: ['credit', 'debit'] },
+    kind: str,
+    expectationRefPrefix: str,
+    metadataKey: str,
+    metadataValue: str,
+  }),
+  ChartOfAccounts: record({
+    cash: { type: 'string', description: 'The cash account template; {network} and {account} are filled in per wallet.' },
+    ...Object.fromEntries(CHART_ROLES.map((role) => [role, str])),
+    rules: { type: 'array', items: ref('PostingRule') },
+  }),
+  TenantChart: record({
+    version: { ...nullable(int), description: 'The stored version; null when the tenant has stored no chart and the default applies.' },
+    note: nullable(str),
+    createdAt: nullable(time),
+    chart: ref('ChartOfAccounts'),
+  }),
   RoundError: record({
     account: nullable(str),
     message: str,

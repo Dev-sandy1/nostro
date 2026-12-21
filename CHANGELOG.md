@@ -5,6 +5,64 @@ before 1.0, a minor version may change the API.
 
 ## Unreleased
 
+- **Reports state their units, show whose asset it is, and never drop an account (#210).**
+  _Breaking for JSON readers:_ every report amount in the HTTP API and the CLI's `--json` is now an
+  exact decimal string with the asset's full precision (`"100.0000000"`, not `"1000000000"`): the
+  trial balance (`totalDebits`, `totalCredits`, `netBalance`, `assetTotals[].net`), the ledger
+  (`openingBalance`, `closingBalance`, `runningBalance`), the balance sheet, the income statement,
+  consolidation `eliminations[].removed`, the intercompany report and `reportChanges`'s
+  `accountEffects`. The library keeps `bigint` with `decimals` (`TrialBalanceReport.assetTotals` and
+  `AccountLedgerReport` gain `decimals`). The shared wire shapes are exported as
+  `trialBalanceJson()`, `accountLedgerJson()`, `balanceSheetJson()`, `incomeStatementJson()` and
+  `reportChangesJson()`. Text tables show `USDC:GA5Z...KZVN`; CSV (the aging report included) and
+  JSON carry the full asset id. `balanceSheet()` and `incomeStatement()` no longer skip a code they
+  cannot classify: they throw `UnclassifiedAccountError`, listing every such code; the CLI exits 1 and
+  the API answers 422 `unclassified_account`. Kinds come from `nostro report --kinds <file.json>`,
+  `nostro serve --kinds <file.json>` and `createServer({ accountKinds })`
+  (`validateAccountKinds()`, `classifyAccounts()`). The chart's receivable and payable accounts move
+  to a `paymentsApplied` section of the balance sheet, with `paymentsAppliedNote`; they still count in
+  the balance check. `accountLedger()` reads only the entries on the account
+  (`JournalQuery.account`) and the movements in batches, and returns each line's real `txHash`
+  (`txHash` added to the ledger's JSON). `reportChanges()` entries gain `effects`, a list with each
+  asset's decimals. OpenAPI, `@nostro-labs/client` and the Python client describe the new shapes.
+- **Cost basis follows money between your own wallets (#211).** `costBasis()` treats an internal
+  transfer link with `sameEntity: true` as a move of lots, not a sale: the sending wallet's lots are
+  taken by the method and the receiving wallet gets the same slices with their original dates and
+  costs; the move is listed in `transfers` and realises no gain. A transfer between entities is still
+  a disposal and a new lot. Lots are computed from the tenant's full history of the asset, then
+  filtered to the wallet, entity and period. Wallet openings open a lot dated at the opening, of
+  unknown cost unless given in `openingCosts` (by wallet and asset), and are listed in
+  `unvaluedOpenings`. A lot of unknown cost is now listed in `openLots` with `costKnown: false`
+  (it used to be left out); `OpenLot` gains `openingId`, `account`, `entityId`, `transferredBy` and
+  `costKnown`, and `LotSlice.lotMovementId` may be `null` for an opening lot. An unknown method
+  throws `ValidationError` (it silently used FIFO); `nostro report gains --method hifo` is a usage
+  error (exit 2). `nostro report gains` takes `--opening-costs <file.json>` and
+  `--reporting-asset`, and lists own transfers and open lots. New route `GET /v1/reports/gains`
+  (scope `read`), `gainsReport()` in `@nostro-labs/client` and `gains_report()` in the Python client;
+  `costBasisJson()` is the shared wire shape. Valuations are read in batches: `ValuationQuery` gains
+  `movementIds`, in every store.
+- **Posting rules are recorded on each line (#212).** `JournalLine.rule` (and `rule` in the JSON and
+  `journal_lines.rule` in each SQL store, by migration) is the label of the rule that chose the
+  account, `#<index>` for a rule without a label, or `null` for the chart. Rules may carry a `label`;
+  `validateRules()` refuses an empty `account_code`, an empty or duplicate label, and a label that
+  looks like `#<index>`. Rules never apply to `cash` or `issued` lines, and a slot keeps the account
+  and rule it was first posted with. `postMovement`, `reconcile`, `reconcileUntilDone`,
+  `postUntilDone` and `decideException` all apply the rules. docs/journal.md's example is fixed.
+- **A tenant's chart is stored, in versions (#213).** `nostro chart set <file> [--note]`,
+  `nostro chart show [--version n]` and `nostro chart history`; `setTenantChart()`; `GET /v1/chart`
+  (scope `read`), `getChart()` in `@nostro-labs/client` and `get_chart()` in the Python client. Every
+  posting path (the library, the CLI and the server) reads the stored chart; passing a different
+  `chart` or `rules` once one is stored is refused with `ConstraintError` `chart_conflict` (HTTP 409).
+  `validateChart()` refuses unknown roles, empty codes, a cash template without `{account}`, and a
+  role code that could be a cash account. _Breaking:_ `ChartOfAccounts.cash` is now a template string,
+  `'assets:stellar:{network}:{account}'` by default, instead of a function; expand it with
+  `cashAccount(template, network, account)`, and turn an old function into a template with
+  `cashTemplate(fn)`. Store contract 1.1.0: `StoreReader` gains `getTenantChart()` and
+  `listTenantCharts()`, `StoreTx` gains `insertTenantChart()` (versions start at 1, concurrent writers
+  get distinct versions), `ConstraintName` gains `chart_conflict`; each SQL store adds an append-only
+  `tenant_charts` table by migration (PostgreSQL with row-level security), and dumps carry
+  `tenant_chart` records.
+
 - **Contract token registry, SAC identity and RPC balance attestation (#178).** Added
   `contractIdOf(asset, passphrase)` to derive Stellar Asset Contract ids, a `token_registrations`
   table across all stores fixing `decimals` and canonicalising registered SAC aliases to

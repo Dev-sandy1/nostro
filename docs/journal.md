@@ -6,31 +6,12 @@ or before the journal existed). Running either again posts nothing new.
 
 ## Accounts
 
-Every line has a role. The chart of accounts maps roles to account codes; pass your own to
-`reconcile({ chart })` or `postJournal({ chart })`.
+Every line has a role. The chart of accounts maps roles to account codes. A tenant stores its own
+chart (see [Storing a chart](#storing-a-chart-issue-213)); without one it posts with the default below.
 
-| Role                    | Default account                   | Posted when                                                |
-| ----------------------- | --------------------------------- | ---------------------------------------------------------- |
-| `cash`                  | `assets:stellar:<network>:<G...>` | every movement on a wallet, for its full amount            |
-| `issued`                | `liabilities:issued`              | instead of cash, when the watched account issues the asset |
-| `receivable`            | `assets:receivable`               | an incoming payment is applied to an expectation           |
-| `payable`               | `liabilities:payable`             | an outgoing payment is applied to a payout                 |
-| `customer_credit`       | `liabilities:customer-credit`     | overpaid, or paid twice: owed back to a known payer        |
-| `unapplied`             | `liabilities:unapplied-receipts`  | money in that nobody has explained yet                     |
-| `unexplained`           | `assets:suspense`                 | money out that nobody has explained yet                    |
-| `network_fees`          | `expenses:network-fees`           | transaction fees                                           |
-| `uncategorized_income`  | `income:uncategorized`            | an incoming movement deliberately ignored                  |
-| `uncategorized_expense` | `expenses:uncategorized`          | an outgoing movement deliberately ignored                  |
-| `deposit_clearing`      | `liabilities:deposits-received`   | a mint, against issued supply or wallet cash               |
-| `redemption_payable`    | `liabilities:redemptions-payable` | a burn, against issued supply or wallet cash               |
-| `clawback`              | `equity:clawback`                 | a clawback, against issued supply or wallet cash           |
-| `due_to`                | `liabilities:due-to`              | an intercompany receipt                                    |
-| `due_from`              | `assets:due-from`                 | an intercompany payment                                    |
-| `in_transit`            | `assets:in-transit`               | an internal transfer within one entity                     |
-| `opening_balance`       | `equity:opening-balances`         | an account's opening balance                               |
 | Role                    | Default account                   | Posted when                                                               |
 | ----------------------- | --------------------------------- | ------------------------------------------------------------------------- |
-| `cash`                  | `assets:stellar:<network>:<G...>` | every movement on a wallet, for its full amount                           |
+| `cash`                  | `assets:stellar:{network}:{account}` | every movement on a wallet, for its full amount (a template, below)    |
 | `issued`                | `liabilities:issued`              | instead of cash, when the watched account issues the asset                |
 | `receivable`            | `assets:receivable`               | an incoming payment is applied to an expectation                          |
 | `payable`               | `liabilities:payable`             | an outgoing payment is applied to a payout                                |
@@ -459,48 +440,43 @@ Horizon balance, that debits equal credits, and that running everything again po
 
 ## Posting rules
 
-Ordered posting rules let you map a line to an account based on facts known at posting time, without
-changing the chart for all roles. The chart remains the fallback; the first matching rule wins.
+Ordered posting rules map a line to an account from facts known at posting time, without changing
+the chart for every line. The chart remains the fallback; the first matching rule wins, so put the
+narrowest rule first.
 
 ```ts
 import { reconcile } from "@nostro-labs/nostro";
 import type { PostingRule } from "@nostro-labs/nostro";
 
 const rules: PostingRule[] = [
-  // USDC receipts go to a dedicated USDC receivable account
+  // 1. Invoices of the support department, whatever the asset.
   {
-    role: "receivable",
-    asset: "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
-    account_code: "assets:receivable-usdc",
-  },
-  // Payments from a known processor go to a clearing account
-  {
-    role: "unapplied",
-    counterparty: "GCLEAR...",
-    account_code: "liabilities:clearing",
-  },
-  // Expectations with metadata department=support go to a dedicated account
-  {
+    label: "support",
     role: "receivable",
     metadataKey: "department",
     metadataValue: "support",
     account_code: "assets:receivable-support",
   },
+  // 2. Every other USDC receipt applied to an invoice.
+  {
+    label: "usdc",
+    role: "receivable",
+    asset: "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+    account_code: "assets:receivable-usdc",
+  },
+  // 3. Unexplained money from a known payment processor (no label: recorded as "#2").
+  {
+    role: "unapplied",
+    counterparty: "GCLEAR...",
+    account_code: "liabilities:clearing",
+  },
 ];
-    role: 'receivable',
-    asset: 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
-    account_code: 'assets:receivable-usdc',
-    role: 'unapplied',
-    counterparty: 'GCLEAR...',
-    account_code: 'liabilities:clearing',
-    role: 'receivable',
-    metadataKey: 'department',
-    metadataValue: 'support',
-    account_code: 'assets:receivable-support',
-]
 
 await reconcile({ store, tenantId: "acme", rules });
 ```
+
+A support invoice paid in USDC matches both rule 1 and rule 2; rule 1 comes first, so it posts to
+`assets:receivable-support`.
 
 A rule can match on:
 
@@ -516,11 +492,50 @@ A rule can match on:
 | `metadataKey` + `metadataValue` | The expectation has this metadata entry             |
 
 All specified fields must match (AND semantics). An empty rule matches everything and returns
-`account_code` for every line — useful as an explicit fallback.
+`account_code` for every line — useful as an explicit fallback. Rules never apply to `cash` or
+`issued` lines: those follow the wallet.
+
+**Every line records its rule.** `JournalLine.rule` is the label of the rule that chose the
+account, or `#<index>` for a rule without a label, or `null` when the chart did. The HTTP API and
+`--json` carry it as `rule`. Labels must be unique, and may not look like `#<index>`.
 
 **Rules never move an existing balance.** `planPosting()` keeps every (role, asset, expectation) slot in
-the account it was first posted to. Adding or changing a rule after lines were posted does not re-post
-anything.
+the account it was first posted to, with the rule recorded then. Adding or changing a rule after lines
+were posted does not re-post anything; `moveAccount()` moves a balance on purpose.
+
+### Storing a chart (issue #213)
+
+A tenant's chart and rules are stored, in versions, so every way of posting — the library, `nostro`
+and the server — uses the same codes:
+
+```sh
+nostro chart set chart.json --note "our codes"   # stores version 1; applies to what is posted next
+nostro chart show                                # the latest (or --version <n>); the default if none
+nostro chart history                             # every version, with its note
+```
+
+```json
+{
+  "cash": "1000-bank:{network}:{account}",
+  "receivable": "1200-receivable",
+  "unapplied": "2100-unapplied",
+  "rules": [{ "label": "support", "expectationRefPrefix": "SUP-", "account_code": "4100-support" }]
+}
+```
+
+Roles left out keep their default code. A chart is refused when a role is unknown, a code is empty,
+the cash template lacks `{account}`, a role's code could be a cash account, or a rule is invalid.
+
+`cash` is a **template**: `{network}` and `{account}` are replaced by the movement's network and
+wallet. From the library: `setTenantChart({ store, tenantId, chart, note })`, read with
+`store.getTenantChart(tenantId, version?)` and `store.listTenantCharts(tenantId)`. Over HTTP:
+`GET /v1/chart` (scope `read`), with `version: null` when the default applies.
+
+Once a tenant has stored a chart, passing a different `chart` or `rules` to `reconcile()`,
+`postJournal()`, `openAccount()` or `decideException()` is refused with `ConstraintError`
+`chart_conflict` (HTTP 409) instead of posting with codes the other paths would not use. A new
+version applies from then on; earlier lines stay where they were posted (`nostro chart move` moves
+them).
 
 ## Moving account balances
 
@@ -620,10 +635,6 @@ const report = await trialBalance({
   asOf: new Date("2026-10-31T23:59:59Z"),
 });
 console.log(report.balanced); // true when every asset balances
-  tenantId: 'acme',
-  asOf: new Date('2026-10-31T23:59:59Z'),
-})
-console.log(report.balanced) // true when every asset balances
 for (const line of report.lines) {
   console.log(line.account, line.asset, line.netBalance);
 }
@@ -631,6 +642,14 @@ for (const line of report.lines) {
 
 Returns per-account, per-asset totals and net balances. `balanced` is `true` when the sum of all net
 balances is zero for every asset (I3).
+
+**Units and issuers (issue #210).** The library keeps each amount as a `bigint` with its `decimals`.
+The command line's `--json` and the HTTP API write every report amount as an exact decimal string with
+the asset's full precision — `"100.0000000"` for 100 USDC, never `"1000000000"` — through the shared
+`trialBalanceJson()`, `accountLedgerJson()`, `balanceSheetJson()`, `incomeStatementJson()`,
+`reportChangesJson()` and `intercompanyReportJson()`. Each line names its asset by full id
+(`USDC:GA5Z...KZVN` shortened in text tables, in full in CSV and JSON), so 10 real USDC and 999 USDC
+of another issuer are two rows that can be told apart.
 
 Amounts are computed with exact bigint arithmetic across all stores — including SQLite, where `SUM`
 cannot add amounts beyond 64 bits exactly, so the store and its triggers use registered aggregates.
@@ -660,8 +679,10 @@ for (const line of ledger.lines) {
 }
 ```
 
-Returns an opening balance before `from`, each line in the range with its entry and running balance,
-and a closing balance.
+Returns an opening balance before `from`, each line in the range with its entry, the transaction hash
+of its movement (`txHash`, `null` for a manual entry) and the running balance, and a closing balance.
+The ledger reads only the entries with a line on the account (`JournalQuery.account`), and the
+movements for their hashes in batches, so one account never scans the whole journal.
 
 **CLI:** `nostro report trial-balance [--known-at <date>]`, `nostro report ledger --account assets:receivable --asset native [--known-at <date>]`.
 **HTTP:** `GET /v1/reports/trial-balance`, `GET /v1/reports/ledger?account=...&asset=...`.
@@ -670,7 +691,13 @@ and a closing balance.
 
 Every account code belongs to one of five kinds: `asset`, `liability`, `equity`, `income`, `expense`.
 Codes with a standard prefix (`assets:`, `liabilities:`, `equity:`, `income:`, `expenses:`) inherit their
-kind automatically. Custom codes need an explicit entry in an `AccountKindMap`:
+kind automatically. Custom codes need an explicit entry in an `AccountKindMap`, from the library
+(`kindMap`), a kinds file for the command line (`nostro report balance-sheet --kinds kinds.json`) and
+the server (`nostro serve --kinds kinds.json`, or `createServer({ accountKinds })`):
+
+```json
+{ "1000-bank:public:GA...": "asset", "2100-unapplied": "liability", "6100-fees": "expense" }
+```
 
 ```ts
 import { resolveKind } from "@nostro-labs/nostro";
@@ -681,13 +708,11 @@ const kindMap: AccountKindMap = {
   "4000-income": "income",
 };
 resolveKind("1200-receivable", kindMap); // → 'asset'
-  '1200-receivable': 'asset',
-  '4000-income': 'income',
-}
-resolveKind('1200-receivable', kindMap) // → 'asset'
 ```
 
-A code with no recognisable prefix and no entry in the map throws a clear error.
+**An account is never dropped.** The balance sheet and the income statement refuse a code with no
+recognisable prefix and no kind: `UnclassifiedAccountError` lists every such code at once, so one
+kinds file fixes them all. The command line exits 1; the HTTP API answers 422 `unclassified_account`.
 
 ### Balance sheet
 
@@ -699,9 +724,6 @@ const bs = await balanceSheet({
   tenantId: "acme",
   asOf: new Date("2026-10-31T23:59:59Z"),
 });
-  tenantId: 'acme',
-  asOf: new Date('2026-10-31T23:59:59Z'),
-})
 for (const section of bs.sections) {
   console.log(section.kind, section.accounts);
 }
@@ -713,11 +735,12 @@ Groups accounts by kind (asset, liability, equity) and adds a `currentEarnings` 
 (income − expenses per asset). The sheet balances when assets = liabilities + equity + currentEarnings
 for every asset. nostro has no exchange rates, so there is one column per asset — no cross-asset totals.
 
-**`receivable` and `payable` caveat.** nostro books the payment side of your receivables.
-`receivable` normally runs a credit balance inside nostro. The balance sheet shows this correctly, but
-it looks "negative" if you expect debit-normal receivables. See the Accounts table above for the
-explanation. A separate "Payments applied" section with a note would avoid confusion; this can be
-added as a view over the data.
+**Payments applied.** nostro books the payment side of your receivables and payables, so
+`receivable` normally runs a credit balance and `payable` a debit balance. The balance sheet keeps the
+chart's receivable and payable accounts out of the sections and lists them in `paymentsApplied`, with
+the line that explains them (`paymentsAppliedNote`); the text report prints them under
+"PAYMENTS APPLIED". They still count in the balance check by their kind. The aging report shows what
+is still open.
 
 **Current earnings** is a computed line; nostro does not close income/expense to equity (closing entries
 are planned for a future issue, after period management).
@@ -826,7 +849,7 @@ await valueMovements({
 
 ## Cost basis and realised gains
 
-Track acquisition costs and compute capital gains or losses on asset disposals:
+Track acquisition costs and compute realised gains or losses on disposals:
 
 ```ts
 import { costBasis } from "@nostro-labs/nostro";
@@ -835,20 +858,42 @@ const report = await costBasis({
   store,
   tenantId: "acme",
   asset: NATIVE,
-  method: "fifo",
+  method: "fifo", // or "lifo"; anything else throws ValidationError
+  account: "GA...", // optional: one wallet
+  from: new Date("2026-01-01"), // optional period, inclusive
+  to: new Date("2027-01-01"), // exclusive; lots are as of this instant
+  openingCosts: { "GA...": { native: Money.parse("120", USD) } },
 });
-  tenantId: 'acme',
-  method: 'fifo',
-})
 ```
 
-- **Methods:** Supports FIFO (first-in, first-out) and LIFO (last-in, first-out).
-- Unknown acquisition costs remain listed in `unvaluedCredits`; affected disposals expose `missingCostAmount` and have no calculated gain. Lots are isolated by wallet. Internal transfers are currently reported as separate credit/debit legs, so select and reconcile transfers explicitly before using gains reports.
-- The chosen FIFO/LIFO method must be kept consistent by the caller; method policy is not persisted per tenant. Mixed reporting currencies are rejected.
-- **Proportional cost splitting:** Disposing of part of a lot divides cost with round-half-up integer arithmetic, preserving conservation of total cost without rounding residue.
-- **Notice:** This is internal bookkeeping and ledger reconciliation, **not tax advice**. Consult a qualified professional for statutory tax reporting.
+- **Lots.** Each credit opens a lot at its valuation (`nostro value`). A credit with no valuation opens
+  a lot of unknown cost (`costKnown: false`) and is listed in `unvaluedCredits`. Each debit, network
+  fees included, takes lots of its wallet by the method and is a disposal; a disposal that took a lot
+  of unknown cost reports `missingCostAmount` and no gain.
+- **Transfers between your own wallets are not sales (issue #211).** When an internal transfer link has
+  `sameEntity: true`, the sending wallet's lots are taken by the method and the receiving wallet gets
+  the same slices, with their original dates and costs. No gain is reported; the move is listed in
+  `transfers`. Buy 100 XLM at 0.10 in wallet A, move it to wallet B when XLM is 0.40, sell it from B for
+  50: the gain is 40, on a cost of 10. A transfer between two entities (`sameEntity: false`) stays a
+  disposal and a new lot: two legal entities traded.
+- **Full history, then the selection.** Lots are worked out from the tenant's whole history of the
+  asset, then filtered to the wallet, entity and period, so a transfer with only one leg in the
+  selection still carries its cost.
+- **Opening balances.** A wallet opened with `openAccount()` (`nostro open`) opens a lot per asset,
+  dated at the opening. Its cost is unknown unless given in `openingCosts`, keyed by wallet and asset;
+  each opening without one is listed in `unvaluedOpenings`. Nothing is stored.
+- **Exact.** Splitting a lot uses round-half-up integer arithmetic and the last slice takes the exact
+  remainder, so open lots plus disposals always equal openings plus credits, in amount and in cost.
+  Valuations are read in batches. Mixed reporting currencies are refused.
+- The method is not stored per tenant; use the same one each time.
+- **Notice:** This is internal bookkeeping, **not tax advice**. Consult a qualified professional for
+  statutory tax reporting.
 
-**CLI:** `nostro report gains --asset native [--method fifo|lifo]`
+**CLI:** `nostro report gains --asset native [--method fifo|lifo] [--account G...] [--from ...] [--to ...] [--opening-costs costs.json] [--json]`,
+where `costs.json` is `{"<wallet G...>": {"<asset id>": "<cost>"}}` in the reporting currency. An
+unknown `--method` is a usage error (exit 2).
+**HTTP:** `GET /v1/reports/gains?asset=native&method=lifo&account=...&from=...&to=...` (scope `read`;
+no opening costs). `costBasisJson()` gives the shared wire shape: every amount a decimal string.
 
 ## Aging reports
 

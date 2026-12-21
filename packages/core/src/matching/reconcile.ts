@@ -28,7 +28,7 @@ import { recogniseRefund } from './refunds.js'
 import type { ConfirmAboveRule, MovementConfirmer } from '../ingest/confirm.js'
 import { confirmPendingMovements, needsConfirmation } from '../ingest/confirm.js'
 import type { PostOptions } from '../journal/index.js'
-import { postMovement } from '../journal/index.js'
+import { chartForPosting, postMovement } from '../journal/index.js'
 import type { Direction, ExceptionCode, Expectation, Movement } from '../model/index.js'
 import { tradeLeg } from '../model/index.js'
 import { Money } from '../money/index.js'
@@ -546,6 +546,8 @@ async function decideOne(
 
 export async function reconcile(options: ReconcileOptions): Promise<ReconcileReport> {
   const { store, tenantId } = options
+  // A bad rule list or a chart that conflicts with the stored one is refused before anything is decided.
+  await chartForPosting(store, tenantId, options)
   const limit = options.limit ?? 100
   const confirmRules = options.confirmAbove ?? []
 

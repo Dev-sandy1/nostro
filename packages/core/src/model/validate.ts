@@ -493,6 +493,7 @@ export function assertValidNewJournalEntry(e: NewJournalEntry): void {
   e.lines.forEach((line, i) => {
     text(`lines[${i}].account`, line.account)
     if (line.entityId != null) text(`lines[${i}].entityId`, line.entityId, 100)
+    if (line.rule != null) text(`lines[${i}].rule`, line.rule, 200)
     if (line.dimensions != null) {
       if (
         typeof line.dimensions !== 'object' ||

@@ -243,6 +243,19 @@ export interface PostingPlanOptions {
    * slot in the account it was first posted to.
    */
   readonly rules?: readonly PostingRule[]
+  /**
+   * The reference and metadata of the expectations the movement's lines are
+   * tied to, by expectation id, as they are now. `postMovement()` loads them
+   * in its transaction; without them, reference and metadata rules cannot
+   * match.
+   */
+  readonly expectations?: ReadonlyMap<string, RuleExpectation>
+}
+
+/** What a posting rule may see of an expectation. */
+export interface RuleExpectation {
+  readonly reference: string
+  readonly metadata: Readonly<Record<string, string>> | null
 }
 
 /**
@@ -273,25 +286,18 @@ export function planPosting(
 
   const chart = options.chart ?? DEFAULT_CHART
   const rules = options.rules ?? []
-  const posted = new Map<string, string>()
-  for (const e of existing) for (const l of e.lines) posted.set(keyOf(l), l.account)
+  const expectations = options.expectations ?? new Map<string, RuleExpectation>()
+  const posted = new Map<string, { account: string; rule: string | null }>()
+  for (const e of existing) for (const l of e.lines) posted.set(keyOf(l), { account: l.account, rule: l.rule ?? null })
 
-  // Build a lookup of expectation refs / metadata for rule matching.
-  // We carry expectationId on each desired line; the caller passes allocations
-  // which we can use to find the expectation. For the metadata we need the
-  // allocations object — but planPosting receives allocations already. We
-  // build a simple id→allocation map so we can reach expectation refs.
-  const allocByExpectation = new Map<string, Allocation>()
-  for (const a of allocations) allocByExpectation.set(a.expectationId, a)
-
-  const pickAccount = (l: DesiredLine): string => {
-    // If this slot was already posted, keep its original account unchanged.
+  const pick = (l: DesiredLine): { account: string; rule: string | null } => {
+    // A slot keeps the account it was first posted to, and the rule that chose it.
     const prior = posted.get(keyOf(l))
     if (prior !== undefined) return prior
 
-    // Try posting rules first.
     if (rules.length > 0) {
-      const ctx = {
+      const expectation = l.expectationId === null ? undefined : expectations.get(l.expectationId)
+      const match = applyRules(rules, {
         role: l.role,
         asset: l.amount.asset,
         account: movement.account,
@@ -299,36 +305,28 @@ export function planPosting(
         direction: movement.direction,
         kind: movement.kind,
         counterparty: movement.counterparty,
-        // Expectation context — only available when the line is linked to one.
-        expectationRef: null as string | null,
-        expectationMetadata: null as Readonly<Record<string, string>> | null,
-      }
-      if (l.expectationId !== null) {
-        const alloc = allocByExpectation.get(l.expectationId)
-        if (alloc !== undefined) {
-          // We don't have the full expectation object here, so we surface what
-          // we can from the allocation. The expectation reference and metadata
-          // must be passed in via options when needed; for now we pass the
-          // expectationId as a ref so prefix rules can still match on it.
-          ctx.expectationRef = l.expectationId
-        }
-      }
-      const match = applyRules(rules, ctx)
-      if (match !== null) return match.account
+        expectationRef: expectation?.reference ?? null,
+        expectationMetadata: expectation?.metadata ?? null,
+      })
+      if (match !== null) return { account: match.account, rule: match.label }
     }
 
-    return accountFor(chart, l.role, movement.network, movement.account)
+    return { account: accountFor(chart, l.role, movement.network, movement.account), rule: null }
   }
 
-  const lines: NewJournalLine[] = delta.map((l) => ({
-    account: pickAccount(l),
-    entityId: movement.entityId ?? null,
-    role: l.role,
-    side: l.side,
-    amount: l.amount,
-    expectationId: l.expectationId,
-    exceptionId: l.exceptionId,
-  }))
+  const lines: NewJournalLine[] = delta.map((l) => {
+    const { account, rule } = pick(l)
+    return {
+      account,
+      rule,
+      entityId: movement.entityId ?? null,
+      role: l.role,
+      side: l.side,
+      amount: l.amount,
+      expectationId: l.expectationId,
+      exceptionId: l.exceptionId,
+    }
+  })
 
   const kind: JournalEntryKind =
     existing.length === 0

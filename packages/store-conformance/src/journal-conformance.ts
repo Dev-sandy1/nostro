@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { JournalQuery, Movement, NewJournalEntry, NewJournalLine, NewMovement, Store } from '@nostro-labs/nostro'
-import { agingReport, balanceSheet, costBasis, intercompanyReport, trialBalance, valueMovements, MapPriceSource, NATIVE, cursorAfterLedger, openAccount, reconcile, postManualEntry, Money, NotFoundError, ValidationError, asset, closePeriod, doctor, postMovement, reopenPeriod, checkPeriod } from '@nostro-labs/nostro'
+import { DEFAULT_CHART, agingReport, balanceSheet, costBasis, intercompanyReport, trialBalance, valueMovements, MapPriceSource, NATIVE, cursorAfterLedger, openAccount, reconcile, postManualEntry, Money, NotFoundError, ValidationError, asset, closePeriod, doctor, postMovement, reopenPeriod, checkPeriod } from '@nostro-labs/nostro'
 import type { ConformanceOptions } from './contract.js'
 import { assertContractVersion } from './contract.js'
 
@@ -18,6 +18,7 @@ const OTHER_ACCOUNT = `G${'C'.repeat(55)}`
 const USDC = asset('USDC', 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
 const usdc = (v: string) => Money.parse(v, USDC)
 const CASH = `assets:stellar:testnet:${ACCOUNT}`
+const DEFAULT_CHART_STORED = { ...DEFAULT_CHART, rules: [] }
 const constraint = (name: string) => ({
   name: 'ConstraintError',
   constraint: name,
@@ -1047,6 +1048,124 @@ export function describeJournalConformance(
         ])
         expect(await balanceSheet({ store, tenantId: T, consolidated: true })).toMatchObject({ balanced: true, consolidated: true })
         await expect(trialBalance({ store, tenantId: T, consolidated: true, entityId: 'alpha' })).rejects.toBeInstanceOf(ValidationError)
+      })
+    })
+
+    it('carries cost through an own transfer and an opening balance (issue #211)', async () => {
+      const B = `G${'B'.repeat(55)}`
+      const OUTSIDE = `G${'D'.repeat(55)}`
+      const USD = asset('USDC', 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
+      const usd = (v: string) => Money.parse(v, USD)
+      const at = (d: number) => new Date(Date.UTC(2026, 9, d))
+      const opening = await openAccount(store, { tenantId: T, network: 'testnet', account: OTHER_ACCOUNT, ledger: 10, occurredAt: at(1), balances: [{ amount: Money.parse('50', NATIVE), lastModifiedLedger: 9 }] })
+      const record = async (over: Partial<NewMovement>, value?: string) => {
+        const m = await movement(Money.parse('100', NATIVE), T, { txHash: `${counter + 1}`.padStart(64, '0'), ...over })
+        if (value !== undefined) {
+          await store.transaction((tx) => tx.insertValuations([{ movementId: m.id, tenantId: T, reportingAsset: USD, priceNumerator: 1n, priceDenominator: 1n, priceSource: 'test', priceTimestamp: m.occurredAt, value: usd(value) }]))
+        }
+        return m
+      }
+      await record({ occurredAt: at(2) }, '10')
+      const out = await record({ direction: 'debit', occurredAt: at(5), counterparty: B }, '40')
+      const into = await record({ account: B, occurredAt: at(5), counterparty: ACCOUNT }, '40')
+      await store.transaction((tx) => tx.linkInternalTransfer({ tenantId: T, network: 'testnet', txHash: out.txHash!, movementIds: [out.id, into.id], sameEntity: true }))
+      const sale = await record({ account: B, direction: 'debit', occurredAt: at(9), counterparty: OUTSIDE }, '50')
+      const spend = await record({ account: OTHER_ACCOUNT, direction: 'debit', amount: Money.parse('20', NATIVE), occurredAt: at(9), counterparty: OUTSIDE }, '8')
+
+      const report = await costBasis({ store, tenantId: T, asset: NATIVE, openingCosts: { [OTHER_ACCOUNT]: { native: usd('5') } } })
+      expect(report.transfers.map((t) => [t.debitMovementId, t.cost.toString()])).toEqual([[out.id, '10.0000000']])
+      expect(report.disposals.map((d) => [d.movementId, d.cost.toString(), d.gain?.toString()])).toEqual([
+        [sale.id, '10.0000000', '40.0000000'],
+        [spend.id, '2.0000000', '6.0000000'],
+      ])
+      expect(report.openLots.map((l) => [l.openingId, l.remainingAmount.toString(), l.remainingCost.toString()])).toEqual([[opening.id, '30.0000000', '3.0000000']])
+      expect(report.realizedGain!.toString()).toBe('46.0000000')
+      expect(report.unvaluedOpenings).toEqual([])
+    })
+
+    describe('tenant charts and posting rules (issues #212, #213)', () => {
+      const STORED = {
+        ...DEFAULT_CHART,
+        cash: '1000-wallet:{network}:{account}',
+        receivable: '1200-receivable',
+        unapplied: '2100-unapplied',
+        rules: [{ label: 'support', role: 'receivable' as const, metadataKey: 'department', metadataValue: 'support', account_code: '1210-receivable-support' }],
+      }
+
+      it('writes versions, reads the latest or a named one, and keeps each tenant to itself', async () => {
+        expect(await store.getTenantChart(T)).toBeNull()
+        expect(await store.listTenantCharts(T)).toEqual([])
+        const first = await store.transaction((tx) => tx.insertTenantChart({ tenantId: T, chart: STORED, note: 'first' }))
+        expect(first).toMatchObject({ tenantId: T, version: 1, note: 'first', chart: { receivable: '1200-receivable', cash: '1000-wallet:{network}:{account}' } })
+        expect(first.chart.rules).toEqual(STORED.rules)
+        const second = await store.transaction((tx) => tx.insertTenantChart({ tenantId: T, chart: { ...STORED, unapplied: '2110-unapplied' } }))
+        expect(second).toMatchObject({ version: 2, note: null })
+        await store.transaction((tx) => tx.insertTenantChart({ tenantId: T2, chart: DEFAULT_CHART_STORED }))
+
+        expect(await store.getTenantChart(T)).toMatchObject({ version: 2, chart: { unapplied: '2110-unapplied' } })
+        const v1 = await store.getTenantChart(T, 1)
+        expect(v1).toMatchObject({ version: 1, note: 'first', chart: { unapplied: '2100-unapplied' } })
+        expect(v1!.createdAt).toBeInstanceOf(Date)
+        expect(v1!.chart.rules).toEqual(STORED.rules)
+        expect(await store.getTenantChart(T, 3)).toBeNull()
+        expect((await store.listTenantCharts(T)).map((c) => c.version)).toEqual([1, 2])
+        expect((await store.listTenantCharts(T2)).map((c) => [c.tenantId, c.version])).toEqual([[T2, 1]])
+        expect(await store.getTenantChart('tenant-none')).toBeNull()
+      })
+
+      it('refuses an invalid chart and stores nothing', async () => {
+        await expect(store.transaction((tx) => tx.insertTenantChart({ tenantId: T, chart: { ...STORED, cash: 'assets:wallet' } }))).rejects.toBeInstanceOf(ValidationError)
+        expect(await store.listTenantCharts(T)).toEqual([])
+      })
+
+      it('rolls a chart back with its transaction', async () => {
+        await expect(store.transaction(async (tx) => {
+          await tx.insertTenantChart({ tenantId: T, chart: STORED })
+          throw new Error('abort')
+        })).rejects.toThrow('abort')
+        expect(await store.getTenantChart(T)).toBeNull()
+      })
+
+      it('gives two writers at once two versions, not a lost one', async () => {
+        const results = await Promise.all([
+          store.transaction((tx) => tx.insertTenantChart({ tenantId: T, chart: STORED, note: 'a' })),
+          store.transaction((tx) => tx.insertTenantChart({ tenantId: T, chart: STORED, note: 'b' })),
+        ])
+        expect(results.map((r) => r.version).sort()).toEqual([1, 2])
+        expect((await store.listTenantCharts(T)).map((c) => c.note).sort()).toEqual(['a', 'b'])
+      })
+
+      it('posts with the stored codes and records the rule that fired, read back exactly', async () => {
+        await store.transaction(async (tx) => {
+          await tx.insertTenantChart({ tenantId: T, chart: STORED })
+          await tx.insertExpectation({ tenantId: T, reference: 'INV-SUP', account: ACCOUNT, amount: usdc('10'), metadata: { department: 'support' } })
+          await tx.insertExpectation({ tenantId: T, reference: 'INV-OTHER', account: ACCOUNT, amount: usdc('10') })
+        })
+        await movement(usdc('10'), T, { memo: { type: 'text', value: 'INV-SUP' } })
+        await movement(usdc('10'), T, { memo: { type: 'text', value: 'INV-OTHER' } })
+        await movement(usdc('3'))
+        await reconcile({ store, tenantId: T })
+        const posted = (await store.listJournalEntries({ tenantId: T })).flatMap((e) => e.lines)
+        expect(posted.map((l) => [l.role, l.account, l.rule ?? null])).toEqual([
+          ['cash', `1000-wallet:testnet:${ACCOUNT}`, null],
+          ['receivable', '1210-receivable-support', 'support'],
+          ['cash', `1000-wallet:testnet:${ACCOUNT}`, null],
+          ['receivable', '1200-receivable', null],
+          ['cash', `1000-wallet:testnet:${ACCOUNT}`, null],
+          ['unapplied', '2100-unapplied', null],
+        ])
+        // A chart passed by the caller that gives other codes is refused, and nothing is posted.
+        await movement(usdc('1'))
+        await expect(reconcile({ store, tenantId: T, chart: DEFAULT_CHART })).rejects.toMatchObject(constraint('chart_conflict'))
+        expect((await store.listJournalEntries({ tenantId: T })).length).toBe(3)
+        expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+      })
+
+      it('opens an account with the stored opening codes', async () => {
+        await store.transaction((tx) => tx.insertTenantChart({ tenantId: T, chart: { ...STORED, opening_balance: '3000-opening' } }))
+        await openAccount(store, { tenantId: T, network: 'testnet', account: OTHER_ACCOUNT, ledger: 10, balances: [{ amount: usdc('5'), lastModifiedLedger: 9 }] })
+        const [entry] = await store.listJournalEntries({ tenantId: T })
+        expect(entry!.lines.map((l) => l.account)).toEqual([`1000-wallet:testnet:${OTHER_ACCOUNT}`, '3000-opening'])
       })
     })
   })

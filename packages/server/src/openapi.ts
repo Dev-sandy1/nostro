@@ -194,6 +194,13 @@ export function buildOpenApi() {
           responses: { '200': { description: 'OK', content: { 'application/json': { schema: { type: 'object' } } } } },
         },
       },
+      '/v1/chart': {
+        get: {
+          operationId: 'getChart',
+          summary: "The tenant's chart of accounts: the latest stored version, or the default with version null (issue #213). Change it with `nostro chart set`.",
+          responses: { '200': ok('TenantChart'), ...errors },
+        },
+      },
       '/v1/accounts': {
         get: {
           operationId: 'listAccounts',
@@ -674,7 +681,7 @@ export function buildOpenApi() {
         get: {
           operationId: 'accountLedger',
           summary: 'Account ledger with opening balance and running total',
-          description: 'Lists every line posted to an account for a given asset, with a running balance after each line.',
+          description: 'Lists every line posted to an account for a given asset, with a running balance after each line and the transaction hash of its movement. Amounts are exact decimal strings.',
           parameters: [
             { name: 'account', in: 'query', required: true, schema: { type: 'string' }, description: 'Account code.' },
             { name: 'asset', in: 'query', required: true, schema: { type: 'string' }, description: 'Asset id, e.g. "native" or "USDC:GA5Z...".' },
@@ -693,14 +700,19 @@ export function buildOpenApi() {
           description:
             'Groups accounts by kind and adds a computed current-earnings line. ' +
             'One column per asset — no cross-asset arithmetic. ' +
-            '`receivable` and `payable` normally run credit balances inside nostro; see docs/journal.md.',
+            'The receivable and payable accounts appear in their own `paymentsApplied` section, with a note: nostro books the payment side of them. ' +
+            'Amounts are exact decimal strings with the asset\'s full precision. A code with no standard prefix and no kind is refused with 422.',
           parameters: [
             { name: 'asOf', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Balance as of this instant; omit for all-time.' },
             { name: 'knownAt', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Only include entries posted at or before this instant.' },
             { name: 'entityId', in: 'query', required: false, schema: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Only lines belonging to this entity.' },
             { name: 'consolidated', in: 'query', required: false, schema: { type: 'string', enum: ['true', 'false'] }, description: 'Eliminate matched due-to/due-from amounts between entities of the tenant; cannot be combined with entityId.' },
           ],
-          responses: { '200': ok('BalanceSheetReport'), ...errors },
+          responses: {
+            '200': ok('BalanceSheetReport'),
+            '422': problem('An account code has no standard prefix and no kind (`unclassified_account`); every such code is listed. Start the server with `accountKinds` (`nostro serve --kinds <file.json>`).'),
+            ...errors,
+          },
         },
       },
       '/v1/reports/intercompany': {
@@ -729,7 +741,33 @@ export function buildOpenApi() {
             { name: 'knownAt', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Only include entries posted at or before this instant.' },
             { name: 'entityId', in: 'query', required: false, schema: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Only lines belonging to this entity.' },
           ],
-          responses: { '200': ok('IncomeStatementReport'), ...errors },
+          responses: {
+            '200': ok('IncomeStatementReport'),
+            '422': problem('An account code has no standard prefix and no kind (`unclassified_account`); every such code is listed. Start the server with `accountKinds` (`nostro serve --kinds <file.json>`).'),
+            ...errors,
+          },
+        },
+      },
+      '/v1/reports/gains': {
+        get: {
+          operationId: 'gainsReport',
+          summary: 'Realised gains and open lots for one asset',
+          description:
+            'Lots are worked out from the full history of the asset, then filtered to the wallet, entity and period asked for. ' +
+            'A transfer between two wallets of the same entity moves lots with their original dates and costs and realises no gain; ' +
+            'a transfer between entities is a disposal and a new lot. Each wallet opening opens a lot dated at the opening, of unknown cost ' +
+            '(listed in `unvaluedOpenings`); the command line takes opening costs with `--opening-costs`. ' +
+            'Amounts are exact decimal strings. Bookkeeping only, not tax advice.',
+          parameters: [
+            { name: 'asset', in: 'query', required: true, schema: { type: 'string' }, description: '`native` or `CODE:ISSUER`.' },
+            { name: 'account', in: 'query', required: false, schema: { type: 'string' }, description: 'Only this wallet.' },
+            { name: 'method', in: 'query', required: false, schema: { enum: ['fifo', 'lifo'] }, description: 'Lot matching method; default fifo. Anything else is refused with 400.' },
+            { name: 'from', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Period start (inclusive).' },
+            { name: 'to', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Period end (exclusive); lots are as of this instant.' },
+            { name: 'reportingAsset', in: 'query', required: false, schema: { type: 'string' }, description: 'Currency of the valuations; default: the valuations\' own.' },
+            { name: 'entityId', in: 'query', required: false, schema: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Only wallets belonging to this entity.' },
+          ],
+          responses: { '200': ok('GainsReport'), ...errors },
         },
       },
       '/v1/reports/aging': {
@@ -1003,9 +1041,9 @@ export function buildOpenApi() {
           properties: {
             account: { type: 'string' },
             asset: { type: 'string' },
-            totalDebits: { type: 'string', description: 'Decimal string.' },
-            totalCredits: { type: 'string', description: 'Decimal string.' },
-            netBalance: { type: 'string', description: 'Signed decimal string; positive = debit balance.' },
+            totalDebits: { type: 'string', description: 'Exact decimal string with the asset\'s full precision, e.g. "100.0000000".' },
+            totalCredits: { type: 'string', description: 'Exact decimal string with the asset\'s full precision, e.g. "100.0000000".' },
+            netBalance: { type: 'string', description: "Signed exact decimal string with the asset's full precision; positive = debit balance." },
           },
         },
         TrialBalanceReport: {
@@ -1020,7 +1058,7 @@ export function buildOpenApi() {
               items: {
                 type: 'object',
                 required: ['asset', 'net'],
-                properties: { asset: { type: 'string' }, net: { type: 'string' } },
+                properties: { asset: { type: 'string' }, net: { type: 'string', description: "Signed exact decimal string with the asset's full precision; positive = debit balance." } },
               },
             },
             lines: { type: 'array', items: { $ref: '#/components/schemas/TrialBalanceLine' } },
@@ -1028,7 +1066,7 @@ export function buildOpenApi() {
         },
         AccountLedgerLine: {
           type: 'object',
-          required: ['entryId', 'seq', 'kind', 'effectiveAt', 'postedAt', 'description', 'side', 'amount', 'asset', 'movementId', 'runningBalance'],
+          required: ['entryId', 'seq', 'kind', 'effectiveAt', 'postedAt', 'description', 'side', 'amount', 'asset', 'movementId', 'txHash', 'runningBalance'],
           properties: {
             entryId: { type: 'string' },
             seq: { type: 'integer' },
@@ -1040,7 +1078,8 @@ export function buildOpenApi() {
             amount: { type: 'string' },
             asset: { type: 'string' },
             movementId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-            runningBalance: { type: 'string', description: 'Signed decimal string; positive = debit balance.' },
+            txHash: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'The Stellar transaction of the movement the entry posts; null for a manual entry.' },
+            runningBalance: { type: 'string', description: "Signed exact decimal string with the asset's full precision; positive = debit balance." },
           },
         },
         AccountLedgerReport: {
@@ -1049,8 +1088,8 @@ export function buildOpenApi() {
           properties: {
             account: { type: 'string' },
             asset: { type: 'string' },
-            openingBalance: { type: 'string' },
-            closingBalance: { type: 'string' },
+            openingBalance: { type: 'string', description: "Signed exact decimal string with the asset's full precision; positive = debit balance." },
+            closingBalance: { type: 'string', description: "Signed exact decimal string with the asset's full precision; positive = debit balance." },
             lines: { type: 'array', items: { $ref: '#/components/schemas/AccountLedgerLine' } },
           },
         },
@@ -1064,14 +1103,36 @@ export function buildOpenApi() {
               items: {
                 type: 'object',
                 required: ['account', 'asset', 'balance'],
-                properties: { account: { type: 'string' }, asset: { type: 'string' }, balance: { type: 'string' } },
+                properties: { account: { type: 'string' }, asset: { type: 'string' }, balance: { type: 'string', description: "Signed exact decimal string with the asset's full precision; positive = debit balance." } },
+              },
+            },
+          },
+        },
+        PaymentsApplied: {
+          type: 'object',
+          required: ['note', 'accounts'],
+          description: 'The chart\'s receivable and payable accounts, kept out of the sections: nostro books the payment side of them.',
+          properties: {
+            note: { type: 'string', description: 'One line that explains the section, to print with it.' },
+            accounts: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['account', 'role', 'kind', 'asset', 'balance'],
+                properties: {
+                  account: { type: 'string' },
+                  role: { enum: ['receivable', 'payable'] },
+                  kind: { enum: ['asset', 'liability', 'equity'], description: 'Where the balance counts in the balance check.' },
+                  asset: { type: 'string' },
+                  balance: { type: 'string', description: "Signed exact decimal string with the asset's full precision; positive = debit balance." },
+                },
               },
             },
           },
         },
         BalanceSheetReport: {
           type: 'object',
-          required: ['asOf', 'balanced', 'consolidated', 'eliminations', 'currentEarnings', 'sections'],
+          required: ['asOf', 'balanced', 'consolidated', 'eliminations', 'currentEarnings', 'sections', 'paymentsApplied'],
           properties: {
             asOf: { anyOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] },
             balanced: { type: 'boolean' },
@@ -1086,6 +1147,7 @@ export function buildOpenApi() {
               },
             },
             sections: { type: 'array', items: { $ref: '#/components/schemas/BalanceSheetSection' } },
+            paymentsApplied: { $ref: '#/components/schemas/PaymentsApplied' },
           },
         },
         IncomeStatementLine: {
@@ -1096,6 +1158,102 @@ export function buildOpenApi() {
             kind: { enum: ['income', 'expense'] },
             asset: { type: 'string' },
             amount: { type: 'string', description: 'Positive = net income / net expense.' },
+          },
+        },
+        LotSlice: {
+          type: 'object',
+          required: ['lotMovementId', 'lotOpeningId', 'acquiredAt', 'amount', 'cost', 'costKnown'],
+          properties: {
+            lotMovementId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+            lotOpeningId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+            acquiredAt: { type: 'string', format: 'date-time' },
+            amount: { type: 'string' },
+            cost: { type: 'string' },
+            costKnown: { type: 'boolean' },
+          },
+        },
+        GainsReport: {
+          type: 'object',
+          required: ['tenantId', 'entityId', 'account', 'asset', 'reportingAsset', 'method', 'from', 'to', 'realizedGain', 'totalProceeds', 'totalCost', 'unvaluedCredits', 'unvaluedCreditIds', 'unvaluedOpenings', 'openLots', 'disposals', 'transfers'],
+          properties: {
+            tenantId: { type: 'string' },
+            entityId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+            account: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+            asset: { type: 'string' },
+            reportingAsset: { type: 'string' },
+            method: { enum: ['fifo', 'lifo'] },
+            from: { anyOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] },
+            to: { anyOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] },
+            realizedGain: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'Null when a disposal had no proceeds or took a lot of unknown cost.' },
+            totalProceeds: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+            totalCost: { type: 'string' },
+            unvaluedCredits: { type: 'integer', minimum: 0 },
+            unvaluedCreditIds: { type: 'array', items: { type: 'string' } },
+            unvaluedOpenings: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['openingId', 'account', 'network', 'occurredAt', 'amount'],
+                properties: { openingId: { type: 'string' }, account: { type: 'string' }, network: { type: 'string' }, occurredAt: { type: 'string', format: 'date-time' }, amount: { type: 'string' } },
+              },
+            },
+            openLots: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['movementId', 'openingId', 'transferredBy', 'occurredAt', 'account', 'entityId', 'originalAmount', 'remainingAmount', 'originalCost', 'remainingCost', 'costKnown'],
+                properties: {
+                  movementId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                  openingId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                  transferredBy: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'The credit of the own transfer that brought the lot to this wallet.' },
+                  occurredAt: { type: 'string', format: 'date-time', description: 'When the lot was first acquired.' },
+                  account: { type: 'string' },
+                  entityId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                  originalAmount: { type: 'string' },
+                  remainingAmount: { type: 'string' },
+                  originalCost: { type: 'string' },
+                  remainingCost: { type: 'string' },
+                  costKnown: { type: 'boolean' },
+                },
+              },
+            },
+            disposals: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['movementId', 'occurredAt', 'account', 'entityId', 'amount', 'proceeds', 'cost', 'gain', 'missingCostAmount', 'lotsUsed'],
+                properties: {
+                  movementId: { type: 'string' },
+                  occurredAt: { type: 'string', format: 'date-time' },
+                  account: { type: 'string' },
+                  entityId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                  amount: { type: 'string' },
+                  proceeds: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                  cost: { type: 'string' },
+                  gain: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                  missingCostAmount: { type: 'string' },
+                  lotsUsed: { type: 'array', items: { $ref: '#/components/schemas/LotSlice' } },
+                },
+              },
+            },
+            transfers: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['debitMovementId', 'creditMovementId', 'occurredAt', 'fromAccount', 'toAccount', 'amount', 'cost', 'missingCostAmount', 'lotsMoved'],
+                properties: {
+                  debitMovementId: { type: 'string' },
+                  creditMovementId: { type: 'string' },
+                  occurredAt: { type: 'string', format: 'date-time' },
+                  fromAccount: { type: 'string' },
+                  toAccount: { type: 'string' },
+                  amount: { type: 'string' },
+                  cost: { type: 'string' },
+                  missingCostAmount: { type: 'string' },
+                  lotsMoved: { type: 'array', items: { $ref: '#/components/schemas/LotSlice' } },
+                },
+              },
+            },
           },
         },
         IncomeStatementReport: {
@@ -1258,7 +1416,7 @@ export function buildOpenApi() {
               type: 'array',
               items: {
                 type: 'object',
-                required: ['id', 'seq', 'kind', 'postedAt', 'effectiveAt', 'description', 'movementId', 'accountEffects'],
+                required: ['id', 'seq', 'kind', 'postedAt', 'effectiveAt', 'description', 'movementId', 'accountEffects', 'effects'],
                 properties: {
                   id: { type: 'string' },
                   seq: { type: 'integer' },
@@ -1267,7 +1425,15 @@ export function buildOpenApi() {
                   effectiveAt: { type: 'string', format: 'date-time' },
                   description: { type: 'string' },
                   movementId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-                  accountEffects: { type: 'object', additionalProperties: { type: 'string', description: 'Signed bigint as a decimal string; positive = net debit.' } },
+                  accountEffects: { type: 'object', description: 'Keyed by account and asset joined with U+0000.', additionalProperties: { type: 'string', description: 'Signed exact decimal string with the asset\'s full precision; positive = net debit.' } },
+                  effects: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      required: ['account', 'asset', 'amount'],
+                      properties: { account: { type: 'string' }, asset: { type: 'string' }, amount: { type: 'string', description: 'Signed exact decimal string; positive = net debit.' } },
+                    },
+                  },
                 },
               },
             },

@@ -48,6 +48,17 @@
  * matching other side stays visible. Consolidation cannot be combined with an
  * entity filter; `intercompany.ts` shows the pair-by-pair detail.
  *
+ * ## Units, issuers and classification (issue #210)
+ *
+ * Library results keep `bigint` amounts with their `decimals`. The `*Json`
+ * functions here give the wire shape the CLI and the HTTP API share: every
+ * amount an exact decimal string with the asset's full precision, every asset
+ * its full id (`USDC:GA5Z…`), so two issuers of one code never merge.
+ *
+ * The balance sheet and the income statement refuse a code they cannot
+ * classify: `UnclassifiedAccountError` lists every such code. Pass
+ * `kindMap` (the CLI's `--kinds <file.json>`, the server's `accountKinds`).
+ *
  * ## Date semantics
  *
  * All reports work by `effectiveAt`. `correction` entries take the original
@@ -61,10 +72,72 @@
  */
 import type { JournalEntry, LineRole } from '../model/index.js'
 import { ValidationError } from '../model/index.js'
-import { Money } from '../money/index.js'
+import type { AssetId } from '../money/index.js'
+import { Money, STROOP_DECIMALS } from '../money/index.js'
 import type { Store } from '../store/index.js'
-import type { AccountKind, AccountKindMap } from './chart.js'
-import { resolveKind } from './chart.js'
+import type { AccountKind, AccountKindMap, ChartOfAccounts } from './chart.js'
+import { DEFAULT_CHART, kindFromPrefix } from './chart.js'
+
+/** An exact decimal string of a raw amount, with the asset's full precision. */
+export function decimalString(raw: bigint, decimals: number): string {
+  return Money.fromRaw(raw, 'native' as AssetId, decimals).toString()
+}
+
+/**
+ * A report met account codes it cannot place on the balance sheet or the
+ * income statement: no standard prefix (`assets:`, `liabilities:`, `equity:`,
+ * `income:`, `expenses:`) and no entry in the kind map. Every such code is
+ * listed, so one kinds file can fix them all.
+ */
+export class UnclassifiedAccountError extends Error {
+  readonly codes: readonly string[]
+  constructor(codes: readonly string[]) {
+    const sorted = [...new Set(codes)].sort()
+    super(
+      `${sorted.length === 1 ? 'Account code' : 'Account codes'} ${sorted.map((c) => JSON.stringify(c)).join(', ')} ` +
+        'cannot be classified: no standard prefix (assets:, liabilities:, equity:, income:, expenses:) and no kind given. ' +
+        'Give each one a kind (asset, liability, equity, income or expense) in a kinds file: ' +
+        '`nostro report --kinds <file.json>`, `nostro serve --kinds <file.json>` or `createServer({ accountKinds })`.',
+    )
+    this.name = 'UnclassifiedAccountError'
+    this.codes = Object.freeze(sorted)
+  }
+}
+
+/** The kind of every code, or `UnclassifiedAccountError` listing each one that has none. */
+export function classifyAccounts(codes: Iterable<string>, kindMap: AccountKindMap = {}): ReadonlyMap<string, AccountKind> {
+  const kinds = new Map<string, AccountKind>()
+  const missing: string[] = []
+  for (const code of codes) {
+    if (kinds.has(code)) continue
+    const kind = Object.prototype.hasOwnProperty.call(kindMap, code) ? kindMap[code]! : kindFromPrefix(code)
+    if (kind === null) missing.push(code)
+    else kinds.set(code, kind)
+  }
+  if (missing.length > 0) throw new UnclassifiedAccountError(missing)
+  return kinds
+}
+
+const ACCOUNT_KINDS: readonly AccountKind[] = ['asset', 'liability', 'equity', 'income', 'expense']
+
+/**
+ * Check a kinds file's content: `{"<account code>": "asset" | "liability" |
+ * "equity" | "income" | "expense"}`.
+ */
+export function validateAccountKinds(input: unknown): AccountKindMap {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new ValidationError('kinds', 'must be an object mapping account codes to kinds, e.g. {"2100-unapplied": "liability"}')
+  }
+  const out: Record<string, AccountKind> = {}
+  for (const [code, kind] of Object.entries(input as Record<string, unknown>)) {
+    if (code.trim() === '') throw new ValidationError('kinds', 'an account code cannot be empty')
+    if (typeof kind !== 'string' || !(ACCOUNT_KINDS as readonly string[]).includes(kind)) {
+      throw new ValidationError(`kinds.${code}`, `must be one of ${ACCOUNT_KINDS.join(', ')}`)
+    }
+    out[code] = kind as AccountKind
+  }
+  return Object.freeze(out)
+}
 
 /**
  * Refuse the combination the issue names: a consolidated report is by
@@ -140,7 +213,7 @@ export interface TrialBalanceReport {
    */
   readonly balanced: boolean
   /** The asset-level totals used in the balance check. */
-  readonly assetTotals: readonly { readonly asset: string; readonly net: bigint }[]
+  readonly assetTotals: readonly { readonly asset: string; readonly net: bigint; readonly decimals: number }[]
   /** Whether matching intercompany amounts were removed (issue #218). */
   readonly consolidated: boolean
   /** Intercompany amounts removed by consolidation; empty unless `consolidated`. */
@@ -182,12 +255,11 @@ export interface ConsolidationElimination {
 }
 
 /**
- * The wire shape of one elimination: exact decimal string, decimals kept out
- * because the caller already knows the asset's precision. The CLI, the HTTP
- * API and the client all agree on it.
+ * The wire shape of one elimination: an exact decimal string with the asset's
+ * full precision. The CLI, the HTTP API and the client all agree on it.
  */
 export const eliminationJson = (e: ConsolidationElimination): { account: string; asset: string; role: 'due_from' | 'due_to'; removed: string } =>
-  ({ account: e.account, asset: e.asset, role: e.role, removed: e.removed.toString() })
+  ({ account: e.account, asset: e.asset, role: e.role, removed: decimalString(e.removed, e.decimals) })
 
 
 export async function trialBalance(options: TrialBalanceOptions): Promise<TrialBalanceReport> {
@@ -290,7 +362,7 @@ export async function trialBalance(options: TrialBalanceOptions): Promise<TrialB
   }
 
   const lines: TrialBalanceLine[] = []
-  const assetNetMap = new Map<string, bigint>()
+  const assetNetMap = new Map<string, { net: bigint; decimals: number }>()
 
   for (const slot of slots.values()) {
     const netBalance = slot.totalDebits - slot.totalCredits
@@ -303,8 +375,9 @@ export async function trialBalance(options: TrialBalanceOptions): Promise<TrialB
       totalCredits: slot.totalCredits,
       netBalance,
     })
-    const assetKey = slot.asset
-    assetNetMap.set(assetKey, (assetNetMap.get(assetKey) ?? 0n) + netBalance)
+    const total = assetNetMap.get(slot.asset)
+    if (total === undefined) assetNetMap.set(slot.asset, { net: netBalance, decimals: slot.decimals })
+    else total.net += netBalance
   }
 
   lines.sort(
@@ -315,7 +388,7 @@ export async function trialBalance(options: TrialBalanceOptions): Promise<TrialB
   )
 
   const assetTotals = [...assetNetMap.entries()]
-    .map(([asset, net]) => ({ asset, net }))
+    .map(([asset, { net, decimals }]) => ({ asset, net, decimals }))
     .sort((a, b) => a.asset.localeCompare(b.asset))
 
   const balanced = assetTotals.every((t) => t.net === 0n)
@@ -344,6 +417,8 @@ export interface LedgerEntryLine {
 export interface AccountLedgerReport {
   readonly account: string
   readonly asset: string
+  /** The asset's decimals: from its lines, else Stellar's 7. */
+  readonly decimals: number
   /** Opening balance (debit-positive) before `from`. */
   readonly openingBalance: bigint
   readonly lines: readonly LedgerEntryLine[]
@@ -369,47 +444,95 @@ export interface AccountLedgerOptions {
   readonly knownAt?: Date
 }
 
+/** Every entry with a line on `account`, read from the store by account, paged. */
+async function* entriesOnAccount(
+  store: Store,
+  tenantId: string,
+  account: string,
+  range: { readonly effectiveFrom?: Date; readonly effectiveBefore?: Date; readonly postedBefore?: Date; readonly entityId?: string },
+): AsyncGenerator<JournalEntry> {
+  let afterSeq: number | undefined
+  for (;;) {
+    const page = await store.listJournalEntries({
+      tenantId,
+      account,
+      limit: PAGE,
+      ...(range.entityId === undefined ? {} : { entityId: range.entityId }),
+      ...(range.effectiveFrom === undefined ? {} : { effectiveFrom: range.effectiveFrom }),
+      ...(range.effectiveBefore === undefined ? {} : { effectiveBefore: range.effectiveBefore }),
+      ...(range.postedBefore === undefined ? {} : { postedBefore: range.postedBefore }),
+      ...(afterSeq === undefined ? {} : { afterSeq }),
+    })
+    for (const e of page) yield e
+    if (page.length < PAGE) return
+    afterSeq = page[page.length - 1]!.seq
+  }
+}
+
 export async function accountLedger(options: AccountLedgerOptions): Promise<AccountLedgerReport> {
   const { store, tenantId, entityId, account, asset } = options
   const postedBefore = options.knownAt !== undefined ? new Date(options.knownAt.getTime() + 1) : undefined
+  const scope = {
+    ...(entityId === undefined ? {} : { entityId }),
+    ...(postedBefore === undefined ? {} : { postedBefore }),
+  }
+  let decimals: number | null = null
 
   // --- Opening balance: sum everything before `from` ---
   let openingBalance = 0n
   if (options.from !== undefined) {
-    for await (const entry of scanEntries(store, tenantId, options.from, entityId, postedBefore)) {
+    for await (const entry of entriesOnAccount(store, tenantId, account, { ...scope, effectiveBefore: options.from })) {
       for (const line of linesFor(entry, entityId)) {
         if (line.account !== account || line.amount.asset !== asset) continue
+        decimals ??= line.amount.decimals
         openingBalance += signedRaw(line.side, line.amount.raw)
       }
     }
   }
 
   // --- Lines within the range ---
-  const ledgerLines: LedgerEntryLine[] = []
-  let runningBalance = openingBalance
-
-  for await (const entry of scanEntries(store, tenantId, options.to, entityId, postedBefore)) {
-    if (options.from !== undefined && entry.effectiveAt.getTime() < options.from.getTime()) continue
+  const found: { entry: JournalEntry; line: JournalEntry['lines'][number] }[] = []
+  const range = {
+    ...scope,
+    ...(options.from === undefined ? {} : { effectiveFrom: options.from }),
+    ...(options.to === undefined ? {} : { effectiveBefore: options.to }),
+  }
+  for await (const entry of entriesOnAccount(store, tenantId, account, range)) {
     for (const line of linesFor(entry, entityId)) {
       if (line.account !== account || line.amount.asset !== asset) continue
-      runningBalance += signedRaw(line.side, line.amount.raw)
-      ledgerLines.push({
-        entryId: entry.id,
-        seq: entry.seq,
-        kind: entry.kind,
-        effectiveAt: entry.effectiveAt,
-        postedAt: entry.postedAt,
-        description: entry.description,
-        side: line.side,
-        amount: line.amount,
-        movementId: entry.movementId,
-        txHash: null, // txHash lives on movement; not on the entry
-        runningBalance,
-      })
+      found.push({ entry, line })
     }
   }
 
-  return { account, asset, openingBalance, lines: ledgerLines, closingBalance: runningBalance }
+  // --- Transaction hashes: the movements, read in batches ---
+  const txHashes = new Map<string, string | null>()
+  const movementIds = [...new Set(found.map((f) => f.entry.movementId).filter((id): id is string => id !== null))]
+  for (let i = 0; i < movementIds.length; i += PAGE) {
+    const ids = movementIds.slice(i, i + PAGE)
+    for (const m of await store.listMovements({ tenantId, ids, limit: ids.length })) txHashes.set(m.id, m.txHash ?? null)
+  }
+
+  const ledgerLines: LedgerEntryLine[] = []
+  let runningBalance = openingBalance
+  for (const { entry, line } of found) {
+    decimals ??= line.amount.decimals
+    runningBalance += signedRaw(line.side, line.amount.raw)
+    ledgerLines.push({
+      entryId: entry.id,
+      seq: entry.seq,
+      kind: entry.kind,
+      effectiveAt: entry.effectiveAt,
+      postedAt: entry.postedAt,
+      description: entry.description,
+      side: line.side,
+      amount: line.amount,
+      movementId: entry.movementId,
+      txHash: entry.movementId === null ? null : (txHashes.get(entry.movementId) ?? null),
+      runningBalance,
+    })
+  }
+
+  return { account, asset, decimals: decimals ?? STROOP_DECIMALS, openingBalance, lines: ledgerLines, closingBalance: runningBalance }
 }
 
 // ---------------------------------------------------------------------------
@@ -422,9 +545,30 @@ export interface BalanceSheetSection {
   readonly accounts: readonly { readonly account: string; readonly asset: string; readonly balance: bigint; readonly decimals: number }[]
 }
 
+/** One receivable or payable balance, shown apart from the sections (issue #210). */
+export interface PaymentsAppliedLine {
+  readonly account: string
+  readonly role: 'receivable' | 'payable'
+  /** Where the line counts in the balance check. */
+  readonly kind: AccountKind
+  readonly asset: string
+  readonly balance: bigint
+  readonly decimals: number
+}
+
+/** The line printed with the "Payments applied" section. */
+export const PAYMENTS_APPLIED_NOTE =
+  'nostro books the payment side of receivables and payables: a receivable shows the payments received ' +
+  'against invoices (a credit balance), a payable the payments made (a debit balance). They are not the ' +
+  'amounts still open; the aging report shows those.'
+
 export interface BalanceSheetReport {
   readonly asOf: Date | null
+  /** Asset, liability and equity accounts, without the receivable and payable accounts. */
   readonly sections: readonly BalanceSheetSection[]
+  /** The chart's receivable and payable accounts, kept apart with `paymentsAppliedNote`. */
+  readonly paymentsApplied: readonly PaymentsAppliedLine[]
+  readonly paymentsAppliedNote: string
   /**
    * Current earnings per asset (income − expenses, positive = profit).
    * This is a computed line, not from an equity account, since nostro does
@@ -461,9 +605,11 @@ export interface BalanceSheetOptions {
   /**
    * Explicit kind map for account codes without a standard prefix.
    * Codes that have a standard prefix (assets:, liabilities:, etc.) do not
-   * need an entry here.
+   * need an entry here. Any other code is refused with `UnclassifiedAccountError`.
    */
   readonly kindMap?: AccountKindMap
+  /** Which codes are the receivable and payable accounts; default: the tenant's stored chart, else the default chart. */
+  readonly chart?: Pick<ChartOfAccounts, 'receivable' | 'payable'>
 }
 
 export async function balanceSheet(options: BalanceSheetOptions): Promise<BalanceSheetReport> {
@@ -477,17 +623,22 @@ export async function balanceSheet(options: BalanceSheetOptions): Promise<Balanc
     ...(options.consolidated === undefined ? {} : { consolidated: options.consolidated }),
   })
 
+  const kinds = classifyAccounts(tb.lines.map((l) => l.account), kindMap)
+  const chart = options.chart ?? (await store.getTenantChart(tenantId))?.chart ?? DEFAULT_CHART
+  const paymentRole = (code: string): 'receivable' | 'payable' | null =>
+    code === chart.receivable ? 'receivable' : code === chart.payable ? 'payable' : null
+
   // Group by kind
   interface AccountAssetBalance { account: string; asset: string; balance: bigint; decimals: number }
   const byKind = new Map<AccountKind, AccountAssetBalance[]>()
   const incomeNet = new Map<string, { amount: bigint; decimals: number }>() // asset → net
+  const paymentsApplied: PaymentsAppliedLine[] = []
 
   for (const line of tb.lines) {
-    let kind: AccountKind
-    try {
-      kind = resolveKind(line.account, kindMap)
-    } catch {
-      // Skip accounts we can't classify — caller should provide a kindMap for customs.
+    const kind = kinds.get(line.account)!
+    const role = paymentRole(line.account)
+    if (role !== null && kind !== 'income' && kind !== 'expense') {
+      paymentsApplied.push({ account: line.account, role, kind, asset: line.asset, balance: line.netBalance, decimals: line.decimals })
       continue
     }
 
@@ -524,6 +675,10 @@ export async function balanceSheet(options: BalanceSheetOptions): Promise<Balanc
   // Balance check: total assets = total liabilities + equity + currentEarnings (per asset)
   const assetSums = new Map<string, bigint>()
   const liabEquitySums = new Map<string, bigint>()
+  for (const row of paymentsApplied) {
+    const sums = row.kind === 'asset' ? assetSums : liabEquitySums
+    sums.set(row.asset, (sums.get(row.asset) ?? 0n) + row.balance)
+  }
   for (const section of sections) {
     for (const row of section.accounts) {
       if (section.kind === 'asset') {
@@ -548,7 +703,16 @@ export async function balanceSheet(options: BalanceSheetOptions): Promise<Balanc
     if (a + l !== 0n) { balanced = false; break }
   }
 
-  return { asOf: options.asOf ?? null, sections, currentEarnings, balanced, consolidated: tb.consolidated, eliminations: tb.eliminations }
+  return {
+    asOf: options.asOf ?? null,
+    sections,
+    paymentsApplied,
+    paymentsAppliedNote: PAYMENTS_APPLIED_NOTE,
+    currentEarnings,
+    balanced,
+    consolidated: tb.consolidated,
+    eliminations: tb.eliminations,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -628,13 +792,9 @@ export async function incomeStatement(options: IncomeStatementOptions): Promise<
   const statLines: IncomeStatementLine[] = []
   const netResultMap = new Map<string, { amount: bigint; decimals: number }>()
 
+  const kinds = classifyAccounts([...tb.lines, ...(tbBefore?.lines ?? [])].map((l) => l.account), kindMap)
   for (const line of tb.lines) {
-    let kind: AccountKind
-    try {
-      kind = resolveKind(line.account, kindMap)
-    } catch {
-      continue
-    }
+    const kind = kinds.get(line.account)!
     if (kind !== 'income' && kind !== 'expense') continue
 
     const beforeNet = beforeMap.get(`${line.account}\0${line.asset}`) ?? 0n
@@ -682,6 +842,8 @@ export interface ReportChangeEntry {
   readonly movementId: string | null
   /** Net per-account effect (account + '\0' + asset → signed bigint, debit-positive). */
   readonly accountEffects: Readonly<Record<string, bigint>>
+  /** The same effects as a list, each with its asset's decimals. */
+  readonly effects: readonly { readonly account: string; readonly asset: string; readonly decimals: number; readonly amount: bigint }[]
 }
 
 export interface ReportChangesReport {
@@ -735,9 +897,14 @@ export async function reportChanges(options: ReportChangesOptions): Promise<Repo
       if (options.knownAtBefore !== undefined && entry.postedAt.getTime() <= options.knownAtBefore.getTime()) continue
 
       const accountEffects: Record<string, bigint> = {}
+      const effects = new Map<string, { account: string; asset: string; decimals: number; amount: bigint }>()
       for (const line of entityId === undefined ? entry.lines : entry.lines.filter((l) => l.entityId === entityId)) {
         const key = `${line.account}\0${line.amount.asset}`
-        accountEffects[key] = (accountEffects[key] ?? 0n) + signedRaw(line.side, line.amount.raw)
+        const signed = signedRaw(line.side, line.amount.raw)
+        accountEffects[key] = (accountEffects[key] ?? 0n) + signed
+        const effect = effects.get(key)
+        if (effect === undefined) effects.set(key, { account: line.account, asset: line.amount.asset, decimals: line.amount.decimals, amount: signed })
+        else effect.amount += signed
       }
 
       changeEntries.push({
@@ -749,6 +916,7 @@ export async function reportChanges(options: ReportChangesOptions): Promise<Repo
         description: entry.description,
         movementId: entry.movementId,
         accountEffects: Object.freeze(accountEffects),
+        effects: Object.freeze([...effects.values()].map((e) => Object.freeze(e))),
       })
     }
     if (page.length < PAGE) break
@@ -761,5 +929,99 @@ export async function reportChanges(options: ReportChangesOptions): Promise<Repo
     knownAtBefore: options.knownAtBefore ?? null,
     knownAt: options.knownAt,
     entries: Object.freeze(changeEntries),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wire shapes (issue #210): shared by the CLI's --json and the HTTP API
+// ---------------------------------------------------------------------------
+
+/** Trial balance JSON: every amount a decimal string with the asset's full precision. */
+export function trialBalanceJson(report: TrialBalanceReport, options: { readonly by?: string } = {}) {
+  return {
+    balanced: report.balanced,
+    consolidated: report.consolidated,
+    eliminations: report.eliminations.map(eliminationJson),
+    assetTotals: report.assetTotals.map((t) => ({ asset: t.asset, net: decimalString(t.net, t.decimals) })),
+    lines: report.lines.map((l) => ({
+      account: l.account,
+      ...(options.by === undefined ? {} : { dimension: l.dimension ?? '' }),
+      asset: l.asset,
+      totalDebits: decimalString(l.totalDebits, l.decimals),
+      totalCredits: decimalString(l.totalCredits, l.decimals),
+      netBalance: decimalString(l.netBalance, l.decimals),
+    })),
+  }
+}
+
+/** Account ledger JSON, with each line's transaction hash. */
+export function accountLedgerJson(ledger: AccountLedgerReport) {
+  return {
+    account: ledger.account,
+    asset: ledger.asset,
+    openingBalance: decimalString(ledger.openingBalance, ledger.decimals),
+    closingBalance: decimalString(ledger.closingBalance, ledger.decimals),
+    lines: ledger.lines.map((l) => ({
+      entryId: l.entryId,
+      seq: l.seq,
+      kind: l.kind,
+      effectiveAt: l.effectiveAt.toISOString(),
+      postedAt: l.postedAt.toISOString(),
+      description: l.description,
+      side: l.side,
+      amount: l.amount.toString(),
+      asset: l.amount.asset,
+      movementId: l.movementId,
+      txHash: l.txHash,
+      runningBalance: decimalString(l.runningBalance, l.amount.decimals),
+    })),
+  }
+}
+
+/** Balance sheet JSON, with the "Payments applied" section and its note. */
+export function balanceSheetJson(bs: BalanceSheetReport) {
+  return {
+    asOf: bs.asOf?.toISOString() ?? null,
+    balanced: bs.balanced,
+    consolidated: bs.consolidated,
+    eliminations: bs.eliminations.map(eliminationJson),
+    currentEarnings: bs.currentEarnings.map((e) => ({ asset: e.asset, amount: decimalString(e.amount, e.decimals) })),
+    sections: bs.sections.map((s) => ({
+      kind: s.kind,
+      accounts: s.accounts.map((a) => ({ account: a.account, asset: a.asset, balance: decimalString(a.balance, a.decimals) })),
+    })),
+    paymentsApplied: {
+      note: bs.paymentsAppliedNote,
+      accounts: bs.paymentsApplied.map((a) => ({ account: a.account, role: a.role, kind: a.kind, asset: a.asset, balance: decimalString(a.balance, a.decimals) })),
+    },
+  }
+}
+
+/** Income statement JSON. */
+export function incomeStatementJson(stmt: IncomeStatementReport) {
+  return {
+    from: stmt.from?.toISOString() ?? null,
+    to: stmt.to?.toISOString() ?? null,
+    netResult: stmt.netResult.map((r) => ({ asset: r.asset, amount: decimalString(r.amount, r.decimals) })),
+    lines: stmt.lines.map((l) => ({ account: l.account, kind: l.kind, asset: l.asset, amount: decimalString(l.amount, l.decimals) })),
+  }
+}
+
+/** Report changes JSON: `accountEffects` keyed `account\u0000asset`, plus the same as a list. */
+export function reportChangesJson(result: ReportChangesReport) {
+  return {
+    knownAtBefore: result.knownAtBefore?.toISOString() ?? null,
+    knownAt: result.knownAt.toISOString(),
+    entries: result.entries.map((e) => ({
+      id: e.id,
+      seq: e.seq,
+      kind: e.kind,
+      postedAt: e.postedAt.toISOString(),
+      effectiveAt: e.effectiveAt.toISOString(),
+      description: e.description,
+      movementId: e.movementId,
+      accountEffects: Object.fromEntries(e.effects.map((x) => [`${x.account}\0${x.asset}`, decimalString(x.amount, x.decimals)])),
+      effects: e.effects.map((x) => ({ account: x.account, asset: x.asset, amount: decimalString(x.amount, x.decimals) })),
+    })),
   }
 }

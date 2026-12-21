@@ -559,15 +559,46 @@ export interface ConsolidationElimination {
   readonly role: 'due_from' | 'due_to'
   readonly removed: string
 }
+/**
+ * Report amounts (issue #210): every one an exact decimal string with the
+ * asset's full precision, e.g. "100.0000000"; every asset its full id, e.g.
+ * "USDC:GA5Z...", so two issuers of one code never share a row.
+ */
+export interface TrialBalanceLine {
+  readonly account: string
+  /** Present when the report is split with `by`. */
+  readonly dimension?: string
+  readonly asset: string
+  readonly totalDebits: string
+  readonly totalCredits: string
+  /** Signed; positive = debit balance. */
+  readonly netBalance: string
+}
 export interface TrialBalanceReport {
   readonly balanced: boolean
   readonly consolidated?: boolean
   readonly eliminations?: readonly ConsolidationElimination[]
+  readonly assetTotals: readonly { readonly asset: string; readonly net: string }[]
+  readonly lines: readonly TrialBalanceLine[]
+}
+export interface BalanceSheetAccount {
+  readonly account: string
+  readonly asset: string
+  /** Signed; positive = debit balance. */
+  readonly balance: string
 }
 export interface BalanceSheetReport {
+  readonly asOf: string | null
   readonly balanced: boolean
   readonly consolidated?: boolean
   readonly eliminations?: readonly ConsolidationElimination[]
+  readonly currentEarnings: readonly { readonly asset: string; readonly amount: string }[]
+  readonly sections: readonly { readonly kind: 'asset' | 'liability' | 'equity'; readonly accounts: readonly BalanceSheetAccount[] }[]
+  /** The receivable and payable accounts, with the line that explains them. */
+  readonly paymentsApplied: {
+    readonly note: string
+    readonly accounts: readonly (BalanceSheetAccount & { readonly role: 'receivable' | 'payable'; readonly kind: 'asset' | 'liability' | 'equity' })[]
+  }
 }
 export interface IntercompanyPairRow {
   readonly entityA: string
@@ -586,11 +617,125 @@ export interface IntercompanyReport {
   readonly agreed: boolean
   readonly rows: readonly IntercompanyPairRow[]
 }
+export interface AccountLedgerLine {
+  readonly entryId: string
+  readonly seq: number
+  readonly kind: string
+  readonly effectiveAt: string
+  readonly postedAt: string
+  readonly description: string
+  readonly side: 'debit' | 'credit'
+  readonly amount: string
+  readonly asset: string
+  readonly movementId: string | null
+  /** The Stellar transaction of the movement; null for a manual entry. */
+  readonly txHash: string | null
+  readonly runningBalance: string
+}
 export interface AccountLedgerReport {
-  readonly lines: readonly JsonObject[]
+  readonly account: string
+  readonly asset: string
+  readonly openingBalance: string
+  readonly closingBalance: string
+  readonly lines: readonly AccountLedgerLine[]
 }
 export interface IncomeStatementReport {
-  readonly lines: readonly JsonObject[]
+  readonly from: string | null
+  readonly to: string | null
+  readonly netResult: readonly { readonly asset: string; readonly amount: string }[]
+  readonly lines: readonly { readonly account: string; readonly kind: 'income' | 'expense'; readonly asset: string; readonly amount: string }[]
+}
+export type AccountKind = 'asset' | 'liability' | 'equity' | 'income' | 'expense'
+export interface LotSlice {
+  readonly lotMovementId: string | null
+  readonly lotOpeningId: string | null
+  readonly acquiredAt: string
+  readonly amount: string
+  readonly cost: string
+  readonly costKnown: boolean
+}
+/** GET /v1/reports/gains (issue #211). */
+export interface GainsReportParams {
+  readonly asset: string
+  readonly account?: string
+  readonly method?: 'fifo' | 'lifo'
+  readonly from?: string
+  readonly to?: string
+  readonly reportingAsset?: string
+  readonly entityId?: string
+}
+export interface GainsReport {
+  readonly tenantId: string
+  readonly entityId: string | null
+  readonly account: string | null
+  readonly asset: string
+  readonly reportingAsset: string
+  readonly method: 'fifo' | 'lifo'
+  readonly from: string | null
+  readonly to: string | null
+  readonly realizedGain: string | null
+  readonly totalProceeds: string | null
+  readonly totalCost: string
+  readonly unvaluedCredits: number
+  readonly unvaluedCreditIds: readonly string[]
+  readonly unvaluedOpenings: readonly { readonly openingId: string; readonly account: string; readonly network: string; readonly occurredAt: string; readonly amount: string }[]
+  readonly openLots: readonly {
+    readonly movementId: string | null
+    readonly openingId: string | null
+    readonly transferredBy: string | null
+    readonly occurredAt: string
+    readonly account: string
+    readonly entityId: string | null
+    readonly originalAmount: string
+    readonly remainingAmount: string
+    readonly originalCost: string
+    readonly remainingCost: string
+    readonly costKnown: boolean
+  }[]
+  readonly disposals: readonly {
+    readonly movementId: string
+    readonly occurredAt: string
+    readonly account: string
+    readonly entityId: string | null
+    readonly amount: string
+    readonly proceeds: string | null
+    readonly cost: string
+    readonly gain: string | null
+    readonly missingCostAmount: string
+    readonly lotsUsed: readonly LotSlice[]
+  }[]
+  readonly transfers: readonly {
+    readonly debitMovementId: string
+    readonly creditMovementId: string
+    readonly occurredAt: string
+    readonly fromAccount: string
+    readonly toAccount: string
+    readonly amount: string
+    readonly cost: string
+    readonly missingCostAmount: string
+    readonly lotsMoved: readonly LotSlice[]
+  }[]
+}
+/** A posting rule of a stored chart (issue #212). */
+export interface PostingRule {
+  readonly label?: string
+  readonly role?: string
+  readonly asset?: string
+  readonly account?: string
+  readonly counterparty?: string
+  readonly direction?: 'credit' | 'debit'
+  readonly kind?: string
+  readonly expectationRefPrefix?: string
+  readonly metadataKey?: string
+  readonly metadataValue?: string
+  readonly account_code: string
+}
+/** GET /v1/chart (issue #213): the tenant's stored chart, or the default when `version` is null. */
+export interface TenantChart {
+  readonly version: number | null
+  readonly note: string | null
+  readonly createdAt: string | null
+  readonly chart: Readonly<Record<string, string>> & { readonly cash: string; readonly rules: readonly PostingRule[] }
 }
 export interface MoveAccountResult {
   readonly moved: number
@@ -642,6 +787,7 @@ export interface ReportChangesResult {
     readonly description: string
     readonly movementId: string | null
     readonly accountEffects: Readonly<Record<string, string>>
+    readonly effects: readonly { readonly account: string; readonly asset: string; readonly amount: string }[]
   }[]
 }
 

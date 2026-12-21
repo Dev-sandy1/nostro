@@ -37,6 +37,8 @@ export type ProblemCode =
   | 'expectation_closed'
   | 'journal_already_reversed'
   | 'too_many_requests'
+  | 'chart_conflict'
+  | 'unclassified_account'
 
 export interface Problem {
   readonly type: 'about:blank'

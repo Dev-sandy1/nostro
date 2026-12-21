@@ -52,11 +52,13 @@ export async function postAccrual(
     effectiveAt = new Date(firstOpenInstant)
   }
 
+  // The tenant's stored chart, when it has one (issue #213).
+  const chart = (await tx.getTenantChart(tenantId))?.chart ?? DEFAULT_CHART
   const first = expectation.direction === 'credit'
   const firstRole = first ? 'receivable' : 'uncategorized_expense'
   const secondRole = first ? 'uncategorized_income' : 'payable'
-  const firstAccount = first ? DEFAULT_CHART.receivable : DEFAULT_CHART.uncategorized_expense
-  const secondAccount = first ? DEFAULT_CHART.uncategorized_income : DEFAULT_CHART.payable
+  const firstAccount = first ? chart.receivable : chart.uncategorized_expense
+  const secondAccount = first ? chart.uncategorized_income : chart.payable
   const firstSide = first ? receivableSide : increasing ? 'debit' : 'credit'
   const secondSide = first ? expenseSide : increasing ? 'credit' : 'debit'
 

@@ -144,6 +144,8 @@ export interface JournalLineJson {
   readonly exceptionId: string | null
   /** The linked expectation's metadata at posting time (issue #217). */
   readonly dimensions?: Readonly<Record<string, string>> | null
+  /** The posting rule that chose the account, or `null` for the chart (issue #212). */
+  readonly rule?: string | null
 }
 
 export interface JournalEntryJson {
@@ -277,6 +279,7 @@ export function journalEntryJson(j: JournalEntry): JournalEntryJson {
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
       ...(l.dimensions === undefined ? {} : { dimensions: l.dimensions }),
+      rule: l.rule ?? null,
     })),
   }
 }
@@ -458,6 +461,7 @@ export function journalEntryFromJson(j: JournalEntryJson, tenantId = ''): Journa
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
       ...(l.dimensions === undefined ? {} : { dimensions: l.dimensions }),
+      rule: l.rule ?? null,
     })),
   }
 }

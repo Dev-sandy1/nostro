@@ -60,6 +60,9 @@ import type {
   WebhookRetryState,
 } from './store.js'
 
+import type { TenantChart } from '../journal/chart.js'
+import { tenantChartJson, validateChart } from '../journal/chart.js'
+
 export const DUMP_FORMAT_VERSION = 1
 
 export const DUMP_RECORD_TYPES = [
@@ -89,6 +92,7 @@ export const DUMP_RECORD_TYPES = [
   'rewind',
   'webhook_retry_state',
   'parked_event',
+  'tenant_chart',
 ] as const
 
 export type DumpRecordType = (typeof DUMP_RECORD_TYPES)[number]
@@ -120,6 +124,7 @@ export type DumpRecord =
   | { readonly kind: 'rewind'; readonly data: Rewind }
   | { readonly kind: 'webhook_retry_state'; readonly data: WebhookRetryState }
   | { readonly kind: 'parked_event'; readonly data: ParkedEvent }
+  | { readonly kind: 'tenant_chart'; readonly data: TenantChart }
 
 export interface LoadSummary {
   readonly tenantId: string
@@ -148,6 +153,8 @@ export interface LoadTenantOptions {
 
 function serializeRecord(record: DumpRecord): unknown {
   switch (record.kind) {
+    case 'tenant_chart':
+      return tenantChartJson(record.data)
     case 'entity':
       return { id: record.data.id, name: record.data.name, createdAt: record.data.createdAt.toISOString() }
     case 'account_entity':
@@ -311,6 +318,8 @@ function serializeRecord(record: DumpRecord): unknown {
 
 function deserializeRecord(kind: DumpRecordType, raw: any, tenantId: string): DumpRecord {
   switch (kind) {
+    case 'tenant_chart':
+      return { kind, data: { tenantId, version: raw.version, chart: validateChart(raw.chart), note: raw.note ?? null, createdAt: new Date(raw.createdAt) } }
     case 'entity':
       return { kind, data: { id: raw.id, tenantId, name: raw.name, createdAt: new Date(raw.createdAt) } }
     case 'account_entity':
@@ -551,6 +560,7 @@ export async function* dumpTenant(options: DumpTenantOptions): AsyncIterable<str
   for (const data of await store.listEntities({ tenantId })) yield emitRecord({ kind: 'entity', data })
   for (const data of await store.listAccountEntities({ tenantId })) yield emitRecord({ kind: 'account_entity', data })
   for (const data of await store.listAccountOpenings({ tenantId })) yield emitRecord({ kind: 'account_opening', data })
+  for (const data of await store.listTenantCharts(tenantId)) yield emitRecord({ kind: 'tenant_chart', data })
   for (const data of await store.listWatchedAccounts(tenantId)) yield emitRecord({ kind: 'watched_account', data })
 
   const syncStates = await store.listSyncState(tenantId)

@@ -141,7 +141,7 @@ describe('knownAt report routes (issue #219)', () => {
       url: `/v1/reports/ledger?account=assets:cash&asset=native&knownAt=${cutoff.toISOString()}`,
       headers,
     })).json()
-    expect(earlyLedger.closingBalance).toBe(cashKnownAt.toString())
+    expect(earlyLedger.closingBalance).toBe(Money.fromRaw(cashKnownAt, NATIVE).toString())
 
     const changes = (await server.inject({
       method: 'GET',

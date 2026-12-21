@@ -4,7 +4,7 @@
  * when the command line itself was wrong.
  */
 import { readFileSync } from 'node:fs'
-import { HorizonError } from '@nostro-labs/nostro'
+import { HorizonError, UnclassifiedAccountError } from '@nostro-labs/nostro'
 import { CliError, UsageError, parse, string } from './args.js'
 import type { ErrorCode } from './args.js'
 import { loadConfig } from './config.js'
@@ -131,6 +131,7 @@ function errorCode(error: Error): ErrorCode {
   if (error instanceof UsageError) return 'usage'
   if (error instanceof CliError) return error.code
   if (error instanceof HorizonError) return 'horizon'
+  if (error instanceof UnclassifiedAccountError) return 'unclassified_account'
   return 'internal'
 }
 

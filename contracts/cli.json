@@ -262,12 +262,15 @@
         },
         "to": {
           "type": "string"
+        },
+        "version": {
+          "type": "string"
         }
       },
-      "summary": "Manage the chart of accounts",
+      "summary": "Show, set and version the chart of accounts, and move balances",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<move> [options]"
+      "usage": "<show|set|history|move> [options]"
     },
     {
       "name": "config",
@@ -1531,6 +1534,9 @@
         "json": {
           "type": "boolean"
         },
+        "kinds": {
+          "type": "string"
+        },
         "known-at": {
           "type": "string"
         },
@@ -1540,7 +1546,13 @@
         "method": {
           "type": "string"
         },
+        "opening-costs": {
+          "type": "string"
+        },
         "profile": {
+          "type": "string"
+        },
+        "reporting-asset": {
           "type": "string"
         },
         "tenant": {
@@ -1788,6 +1800,9 @@
           "type": "boolean"
         },
         "keys-file": {
+          "type": "string"
+        },
+        "kinds": {
           "type": "string"
         },
         "network": {

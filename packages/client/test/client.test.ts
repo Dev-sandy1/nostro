@@ -197,19 +197,29 @@ describe('createClient', () => {
     expect((await client.accountLedger({ account: 'expenses:test', asset: 'native' })).lines.length).toBeGreaterThan(0)
     expect((await client.balanceSheet()).balanced).toBe(true)
     expect((await client.incomeStatement()).lines.length).toBeGreaterThan(0)
+    // Every report amount is a decimal string with the asset's full precision (issue #210).
+    const tb = await client.trialBalance()
+    expect(tb.lines.find((l) => l.account === 'expenses:test')).toMatchObject({ asset: 'native', netBalance: '1.0000000' })
+    expect((await client.balanceSheet()).paymentsApplied.note).toContain('payment side')
+    const ledger = await client.accountLedger({ account: 'expenses:test', asset: 'native' })
+    expect(ledger.lines[0]).toMatchObject({ amount: '1.0000000', runningBalance: '1.0000000', txHash: null })
+    // Gains (issue #211) and the stored chart (issue #213).
+    expect(await client.gainsReport({ asset: 'native', method: 'lifo' })).toMatchObject({ method: 'lifo', asset: 'native', transfers: [] })
+    await expect(client.gainsReport({ asset: 'native', method: 'hifo' as never })).rejects.toMatchObject({ status: 400 })
+    expect(await client.getChart()).toMatchObject({ version: null, chart: { cash: 'assets:stellar:{network}:{account}', rules: [] } })
 
     const intercompany = await client.intercompanyReport()
     expect(intercompany.agreed).toBe(true)
     expect(intercompany.rows).toEqual([{
       entityA: 'alpha', entityB: 'beta', nameA: 'Alpha', nameB: 'Beta', asset: 'native',
-      paidAToB: '50000000', paidBToA: '0', net: '50000000', owedBy: 'beta', agreed: true,
+      paidAToB: '5.0000000', paidBToA: '0.0000000', net: '5.0000000', owedBy: 'beta', agreed: true,
     }])
     const consolidated = await client.trialBalance({ consolidated: 'true' })
     expect(consolidated.consolidated).toBe(true)
     expect(consolidated.balanced).toBe(true)
     expect(consolidated.eliminations?.map((e) => [e.account, e.role, e.removed])).toEqual([
-      ['assets:due-from', 'due_from', '50000000'],
-      ['liabilities:due-to', 'due_to', '50000000'],
+      ['assets:due-from', 'due_from', '5.0000000'],
+      ['liabilities:due-to', 'due_to', '5.0000000'],
     ])
     expect((await client.balanceSheet({ consolidated: 'true' })).eliminations).toHaveLength(2)
     await expect(client.trialBalance({ consolidated: 'true', entityId: 'alpha' })).rejects.toMatchObject({ status: 400 })

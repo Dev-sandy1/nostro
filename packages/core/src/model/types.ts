@@ -556,6 +556,11 @@ export interface JournalLine {
   readonly entityId?: string | null
   /** A copy of the linked expectation's metadata at posting time (issue #217). */
   readonly dimensions?: Readonly<Record<string, string>> | null
+  /**
+   * The posting rule that chose this line's account: its `label`, or
+   * `#<index>` when it has none. `null` when the chart was used (issue #212).
+   */
+  readonly rule?: string | null
   readonly role: LineRole
   readonly side: Side
   /** Always positive; the direction lives in `side`. */
@@ -595,6 +600,8 @@ export interface NewJournalLine {
   readonly entityId?: string | null
   /** Copied from the linked expectation at posting time; stores may fill it in. */
   readonly dimensions?: Readonly<Record<string, string>> | null
+  /** The posting rule that chose the account; `null` or absent when the chart was used. */
+  readonly rule?: string | null
   readonly role: LineRole
   readonly side: Side
   readonly amount: Money
@@ -811,6 +818,8 @@ export interface NewMovementValuation {
 export interface ValuationQuery {
   readonly tenantId: string
   readonly movementId?: string
+  /** Restrict to these movements, for reading a batch at once; an empty list matches nothing. */
+  readonly movementIds?: readonly string[]
   readonly reportingAsset?: AssetId
 }
 

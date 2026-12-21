@@ -95,6 +95,7 @@ export const TENANT_TABLES = [
   'webhook_retry_states',
   'webhook_parked_events',
   'idempotency_keys',
+  'tenant_charts',
 ] as const
 
 export const RLS_TENANT_SETTING = 'nostro.tenant'
@@ -1165,6 +1166,33 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     CREATE UNIQUE INDEX IF NOT EXISTS expectations_fingerprint
       ON ${s}.expectations (tenant_id, account, asset, fingerprint_suffix)
       WHERE status IN ('open', 'partially_paid') AND fingerprint_suffix IS NOT NULL;
+  `,
+  // The rule that chose a line's account, and every version of a tenant's chart (issues #212, #213).
+  (s) => `
+    ALTER TABLE ${s}.journal_lines ADD COLUMN IF NOT EXISTS rule text;
+    CREATE TABLE IF NOT EXISTS ${s}.tenant_charts (
+      tenant_id  text NOT NULL,
+      version    integer NOT NULL CHECK (version >= 1),
+      chart      jsonb NOT NULL,
+      note       text,
+      created_at timestamptz NOT NULL,
+      PRIMARY KEY (tenant_id, version)
+    );
+    CREATE OR REPLACE FUNCTION ${s}.tenant_charts_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF TG_OP = 'DELETE' AND TG_LEVEL = 'ROW'
+         AND NULLIF(current_setting('nostro.tenant_removal', true), '') = OLD.tenant_id THEN
+        RETURN OLD;
+      END IF;
+      RAISE EXCEPTION 'tenant charts are append-only' USING ERRCODE = 'check_violation';
+    END $$;
+    DROP TRIGGER IF EXISTS tenant_charts_append_only ON ${s}.tenant_charts;
+    CREATE TRIGGER tenant_charts_append_only BEFORE UPDATE OR DELETE ON ${s}.tenant_charts
+      FOR EACH ROW EXECUTE FUNCTION ${s}.tenant_charts_append_only();
+    DROP TRIGGER IF EXISTS tenant_charts_no_truncate ON ${s}.tenant_charts;
+    CREATE TRIGGER tenant_charts_no_truncate BEFORE TRUNCATE ON ${s}.tenant_charts
+      FOR EACH STATEMENT EXECUTE FUNCTION ${s}.tenant_charts_append_only();
+    ${rlsPolicySql(s, RLS_TENANT_SETTING, ['tenant_charts'])}
   `,
 ]
 

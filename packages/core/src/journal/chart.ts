@@ -21,13 +21,13 @@
  * it was usually exchanged for something (a DEX trade, a bill booked
  * elsewhere), and netting it against unexplained receipts would hide both.
  *
- * ## Posting rules (issue #54)
+ * ## Posting rules (issues #54 and #212)
  *
  * Ordered rules are checked before the chart. The first rule whose predicate
  * matches wins and returns the account code; the chart is the fallback.
- * Rules are pure and deterministic: the same movement and rule list always
- * give the same account. A rule never re-posts history: `planPosting` keeps
- * every slot in the account it was first posted to.
+ * Rules are pure and deterministic: the same movement, expectation and rule
+ * list always give the same account. A rule never re-posts history:
+ * `planPosting` keeps every slot in the account it was first posted to.
  *
  * A rule may match on:
  *   - `role`         — the line role
@@ -36,23 +36,36 @@
  *   - `counterparty` — the other side of the payment
  *   - `direction`    — "credit" or "debit"
  *   - `kind`         — movement kind (transfer, fee, …)
- *   - `expectationRef` — the expectation's reference prefix (lines with an
- *                        expectation only)
+ *   - `expectationRefPrefix` — the start of the expectation's reference
+ *                        (lines with an expectation only)
  *   - `metadataKey` + `metadataValue` — an exact metadata entry on the
  *                        expectation (lines with an expectation only)
  *
- * All specified fields must match (AND semantics). An empty rule matches
- * everything.
+ * The expectation's reference and metadata are read as they are when the
+ * line is posted; amending the invoice later moves nothing.
  *
- * The optional `rule` field on a posted line records which rule index (0-based)
- * chose the account, or `null` when the chart was the fallback. This lets you
- * audit which rule fired.
+ * All specified fields must match (AND semantics). An empty rule matches
+ * everything. A rule never changes a `cash` or `issued` line: such a match is
+ * ignored, so cash accounts still read like the chain.
+ *
+ * Every posted line has a `rule` field: the label of the rule that chose its
+ * account, `#<index>` (0-based) for a rule without a label, or `null` when the
+ * chart was the fallback. Labels must be unique in a rule list and
+ * `account_code` must not be empty; `validateRules` checks both before
+ * anything is posted.
  */
 import type { Direction, LineRole, MovementKind } from '../model/index.js'
+import { ValidationError } from '../model/index.js'
 import type { AssetId } from '../money/index.js'
 
 export interface ChartOfAccounts {
-  readonly cash: (network: string, account: string) => string
+  /**
+   * The cash account of a wallet, as a template: `{network}` and `{account}`
+   * are replaced by the movement's network label and wallet, e.g.
+   * `assets:stellar:{network}:{account}`. Until 0.2 this was a function; use
+   * `cashTemplate()` to turn one into a template.
+   */
+  readonly cash: string
   readonly issued: string
   readonly receivable: string
   readonly payable: string
@@ -74,8 +87,35 @@ export interface ChartOfAccounts {
   readonly uncategorized_expense: string
 }
 
+/** Every role of the chart except `cash`, which is a template. */
+export type ChartRole = Exclude<keyof ChartOfAccounts, 'cash'>
+
+export const CHART_ROLES: readonly ChartRole[] = [
+  'issued',
+  'receivable',
+  'payable',
+  'customer_credit',
+  'unapplied',
+  'unexplained',
+  'network_fees',
+  'uncategorized_income',
+  'uncategorized_expense',
+  'conversion',
+  'refund_clearing',
+  'deposit_clearing',
+  'redemption_payable',
+  'clawback',
+  'due_to',
+  'due_from',
+  'in_transit',
+  'opening_balance',
+  'other',
+]
+
+export const DEFAULT_CASH_TEMPLATE = 'assets:stellar:{network}:{account}'
+
 export const DEFAULT_CHART: ChartOfAccounts = {
-  cash: (network, account) => `assets:stellar:${network}:${account}`,
+  cash: DEFAULT_CASH_TEMPLATE,
   issued: 'liabilities:issued',
   receivable: 'assets:receivable',
   payable: 'liabilities:payable',
@@ -97,9 +137,142 @@ export const DEFAULT_CHART: ChartOfAccounts = {
   opening_balance: 'equity:opening-balances',
 }
 
+/** The cash account of `account` on `network` under a cash template. */
+export function cashAccount(template: string, network: string, account: string): string {
+  return template.split('{network}').join(network).split('{account}').join(account)
+}
+
+/**
+ * Turn the function form of `cash` used before 0.2 into a template, by
+ * calling it with the placeholders: `cashTemplate((n, a) => "1000:" + a)`
+ * gives `1000:{account}`. The function must build the code from its
+ * arguments alone.
+ */
+export function cashTemplate(cash: (network: string, account: string) => string): string {
+  return cash('{network}', '{account}')
+}
+
 /** The account a role posts to for a movement on `account` in `network`. */
 export function accountFor(chart: ChartOfAccounts, role: LineRole, network: string, account: string): string {
-  return role === 'cash' ? chart.cash(network, account) : chart[role]
+  return role === 'cash' ? cashAccount(chart.cash, network, account) : chart[role]
+}
+
+// ---------------------------------------------------------------------------
+// Stored charts (issue #213)
+// ---------------------------------------------------------------------------
+
+/**
+ * A tenant's chart as stored: one code per role, the cash template and the
+ * posting rules. This is the JSON `nostro chart set` reads and
+ * `GET /v1/chart` returns.
+ */
+export interface StoredChart extends ChartOfAccounts {
+  readonly rules: readonly PostingRule[]
+}
+
+/** One version of a tenant's chart. Versions are never changed. */
+export interface TenantChart {
+  readonly tenantId: string
+  /** 1 for the first chart a tenant sets, then 2, 3, ... */
+  readonly version: number
+  readonly chart: StoredChart
+  readonly note: string | null
+  readonly createdAt: Date
+}
+
+export interface NewTenantChart {
+  readonly tenantId: string
+  readonly chart: StoredChart
+  readonly note?: string | null
+}
+
+const RULE_FIELDS: ReadonlySet<string> = new Set([
+  'label', 'role', 'asset', 'account', 'counterparty', 'direction', 'kind',
+  'expectationRefPrefix', 'metadataKey', 'metadataValue', 'account_code',
+])
+
+/**
+ * Check a chart before it is stored and return it in canonical form: every
+ * role in a fixed order, then the rules. Refuses an empty code, a cash
+ * template without `{account}`, a missing or unknown role, and a cash code
+ * that another role uses (two other roles may share a code). Rules are
+ * checked as `validateRules` does.
+ */
+export function validateChart(input: unknown): StoredChart {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new ValidationError('chart', 'must be an object with one code per role, a cash template and rules')
+  }
+  const raw = input as Record<string, unknown>
+  for (const key of Object.keys(raw)) {
+    if (key !== 'cash' && key !== 'rules' && !(CHART_ROLES as readonly string[]).includes(key)) {
+      throw new ValidationError(`chart.${key}`, 'is not a role of the chart')
+    }
+  }
+  const code = (field: string): string => {
+    const value = raw[field]
+    if (value === undefined) throw new ValidationError(`chart.${field}`, 'is missing: every role needs a code')
+    if (typeof value !== 'string' || value.trim() === '') throw new ValidationError(`chart.${field}`, 'must be a non-empty account code')
+    if (value.length > 200) throw new ValidationError(`chart.${field}`, 'must be at most 200 characters')
+    return value
+  }
+  const cash = code('cash')
+  if (!cash.includes('{account}')) {
+    throw new ValidationError('chart.cash', 'must contain {account}, or every wallet would share one cash account')
+  }
+  const roles = {} as Record<ChartRole, string>
+  for (const role of CHART_ROLES) roles[role] = code(role)
+  const cashPattern = new RegExp(
+    `^${cash.split(/(\{network\}|\{account\})/).map((part) => (part === '{network}' || part === '{account}' ? '.+' : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).join('')}$`,
+  )
+  for (const role of CHART_ROLES) {
+    if (roles[role] === cash || cashPattern.test(roles[role])) {
+      throw new ValidationError(`chart.${role}`, `"${roles[role]}" is a cash account under the cash template; cash must not share a code with another role`)
+    }
+  }
+  const rulesRaw = raw.rules ?? []
+  if (!Array.isArray(rulesRaw)) throw new ValidationError('chart.rules', 'must be an array of posting rules')
+  const rules = rulesRaw.map((rule: unknown, i: number): PostingRule => {
+    if (rule === null || typeof rule !== 'object' || Array.isArray(rule)) throw new ValidationError(`rules[${i}]`, 'must be an object')
+    for (const [key, value] of Object.entries(rule)) {
+      if (!RULE_FIELDS.has(key)) throw new ValidationError(`rules[${i}].${key}`, 'is not a field of a posting rule')
+      if (typeof value !== 'string') throw new ValidationError(`rules[${i}].${key}`, 'must be a string')
+    }
+    return { ...(rule as PostingRule) }
+  })
+  validateRules(rules)
+  return Object.freeze({ cash, ...roles, rules: Object.freeze(rules.map((r) => Object.freeze(r))) })
+}
+
+/** The chart's codes and rules as plain JSON, in canonical order. */
+export function chartJson(chart: StoredChart): StoredChart {
+  const roles = {} as Record<ChartRole, string>
+  for (const role of CHART_ROLES) roles[role] = chart[role]
+  return { cash: chart.cash, ...roles, rules: chart.rules.map((r) => ({ ...r })) }
+}
+
+/** The default chart, with no rules, in stored form. */
+export const DEFAULT_STORED_CHART: StoredChart = Object.freeze({ ...DEFAULT_CHART, rules: Object.freeze([]) })
+
+/** Whether two charts give every role the same code. */
+export function sameCodes(a: ChartOfAccounts, b: ChartOfAccounts): boolean {
+  return a.cash === b.cash && CHART_ROLES.every((role) => a[role] === b[role])
+}
+
+const canonicalRule = (rule: PostingRule): string =>
+  JSON.stringify(Object.keys(rule).sort().map((k) => [k, (rule as unknown as Record<string, unknown>)[k]]).filter(([, v]) => v !== undefined))
+
+/** Whether two rule lists are the same rules in the same order. */
+export function sameRules(a: readonly PostingRule[], b: readonly PostingRule[]): boolean {
+  return a.length === b.length && a.every((rule, i) => canonicalRule(rule) === canonicalRule(b[i]!))
+}
+
+export function tenantChartJson(chart: TenantChart) {
+  return {
+    version: chart.version,
+    note: chart.note,
+    createdAt: chart.createdAt.toISOString(),
+    chart: chartJson(chart.chart),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -188,18 +361,55 @@ export function ruleMatches(rule: PostingRule, ctx: PostingRuleContext): boolean
   return true
 }
 
+/** Roles a rule can never change: they must read like the chain. */
+const RULE_PROOF_ROLES: ReadonlySet<LineRole> = new Set<LineRole>(['cash', 'issued'])
+
+/** What a posted line records for the rule at `index`: its label, or `#<index>`. */
+export function ruleLabel(rule: PostingRule, index: number): string {
+  return rule.label ?? `#${index}`
+}
+
+/**
+ * Refuse a rule list that could not be audited or would post to nowhere:
+ * every `account_code` must be a non-empty string and every label unique.
+ * Throws a `ValidationError` naming the first offending rule.
+ */
+export function validateRules(rules: readonly PostingRule[]): void {
+  if (!Array.isArray(rules)) throw new ValidationError('rules', 'must be an array of posting rules')
+  const seen = new Map<string, number>()
+  rules.forEach((rule, i) => {
+    if (rule === null || typeof rule !== 'object') throw new ValidationError(`rules[${i}]`, 'must be an object')
+    if (typeof rule.account_code !== 'string' || rule.account_code.trim() === '') {
+      throw new ValidationError(`rules[${i}].account_code`, 'must be a non-empty account code')
+    }
+    if (rule.label !== undefined) {
+      if (typeof rule.label !== 'string' || rule.label.trim() === '') {
+        throw new ValidationError(`rules[${i}].label`, 'must be a non-empty string when given')
+      }
+    }
+    const label = ruleLabel(rule, i)
+    const earlier = seen.get(label)
+    if (earlier !== undefined) {
+      throw new ValidationError(`rules[${i}].label`, `"${label}" is already used by rules[${earlier}]; labels must be unique`)
+    }
+    seen.set(label, i)
+  })
+}
+
 /**
  * Find the first rule in `rules` that matches `ctx`.
- * Returns `{ account, ruleIndex }` or `null` if no rule matched.
+ * Returns `{ account, ruleIndex, label }` or `null` if no rule matched. A
+ * `cash` or `issued` line is never matched.
  */
 export function applyRules(
   rules: readonly PostingRule[],
   ctx: PostingRuleContext,
-): { account: string; ruleIndex: number } | null {
+): { account: string; ruleIndex: number; label: string } | null {
+  if (RULE_PROOF_ROLES.has(ctx.role)) return null
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i]!
     if (ruleMatches(rule, ctx)) {
-      return { account: rule.account_code, ruleIndex: i }
+      return { account: rule.account_code, ruleIndex: i, label: ruleLabel(rule, i) }
     }
   }
   return null

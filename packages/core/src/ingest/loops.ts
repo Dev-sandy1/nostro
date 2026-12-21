@@ -15,7 +15,7 @@ import { sync } from './sync.js'
 import { reconcile } from '../matching/reconcile.js'
 import { sweepExpectations } from '../matching/sweep.js'
 import type { AccountSyncReport } from './sync.js'
-import { postJournal } from '../journal/index.js'
+import { chartForPosting, postJournal, postOptions } from '../journal/index.js'
 import type { PostOptions } from '../journal/index.js'
 import { deliverWebhooks } from '../webhooks/index.js'
 import type { DeliverOptions } from '../webhooks/index.js'
@@ -130,7 +130,7 @@ export interface ReconcileTotals {
   readonly errors: Map<string, string>
 }
 
-export interface ReconcileUntilDoneOptions {
+export interface ReconcileUntilDoneOptions extends PostOptions {
   readonly store: Store
   readonly tenantId: string
   /** Movements per round. Default 100. */
@@ -161,6 +161,7 @@ export async function reconcileUntilDone(options: ReconcileUntilDoneOptions): Pr
     exceptions: {},
     errors: new Map(),
   }
+  await chartForPosting(store, tenantId, options)
   await sweepExpectations({ store, tenantId })
   let firstRound = true
   for (;;) {
@@ -174,6 +175,7 @@ export async function reconcileUntilDone(options: ReconcileUntilDoneOptions): Pr
       ...(firstRound && options.confirmer !== undefined ? { confirmer: options.confirmer } : {}),
       ...(options.confirmAbove !== undefined ? { confirmAbove: options.confirmAbove } : {}),
       ...(options.network !== undefined ? { network: options.network } : {}),
+      ...postOptions(options),
     })
     firstRound = false
     totals.decided += report.processed
@@ -218,6 +220,7 @@ export interface PostUntilDoneReport {
 /** Post to the journal until every decision is reflected, or the signal fires. */
 export async function postUntilDone(options: PostUntilDoneOptions): Promise<PostUntilDoneReport> {
   const { store, tenantId } = options
+  await chartForPosting(store, tenantId, options)
   const posted: Record<JournalEntryKind, number> = {
     initial: 0,
     reclass: 0,
@@ -244,6 +247,7 @@ export async function postUntilDone(options: PostUntilDoneOptions): Promise<Post
     const report = await postJournal({
       store,
       tenantId,
+      ...postOptions(options),
       ...(afterSeq === undefined ? {} : { afterSeq }),
       ...(options.limit === undefined ? {} : { limit: options.limit }),
     })

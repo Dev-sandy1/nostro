@@ -712,32 +712,32 @@ describe('reports and account moves', () => {
 
     const tb = await get('/v1/reports/trial-balance')
     expect(tb.balanced).toBe(true)
-    expect(tb.assetTotals).toEqual([{ asset: 'native', net: '0' }])
+    expect(tb.assetTotals).toEqual([{ asset: 'native', net: '0.0000000' }])
     expect(tb.lines.find((l: { account: string }) => l.account === CASH)).toMatchObject({
-      totalDebits: '250000000',
-      totalCredits: '50000100',
-      netBalance: '199999900',
+      totalDebits: '25.0000000',
+      totalCredits: '5.0000100',
+      netBalance: '19.9999900',
     })
     expect((await get('/v1/reports/trial-balance?asOf=2026-01-01T00:00:00Z')).lines).toEqual([])
 
     const bs = await get('/v1/reports/balance-sheet')
-    expect(bs).toMatchObject({ asOf: null, balanced: true, currentEarnings: [{ asset: 'native', amount: '-100' }] })
+    expect(bs).toMatchObject({ asOf: null, balanced: true, currentEarnings: [{ asset: 'native', amount: '-0.0000100' }] })
     expect(bs.sections.map((s: { kind: string }) => s.kind)).toEqual(['asset', 'liability', 'equity'])
     expect((await get('/v1/reports/balance-sheet?asOf=2026-01-01T00:00:00Z')).asOf).toBe('2026-01-01T00:00:00.000Z')
 
     const income = await get('/v1/reports/income?to=2027-01-01T00:00:00Z')
-    expect(income.netResult).toEqual([{ asset: 'native', amount: '-100' }])
-    expect(income.lines).toEqual([{ account: 'expenses:network-fees', kind: 'expense', asset: 'native', amount: '100' }])
+    expect(income.netResult).toEqual([{ asset: 'native', amount: '-0.0000100' }])
+    expect(income.lines).toEqual([{ account: 'expenses:network-fees', kind: 'expense', asset: 'native', amount: '0.0000100' }])
 
     const ledger = await get(`/v1/reports/ledger?account=${CASH}&asset=native`)
-    expect(ledger).toMatchObject({ openingBalance: '0', closingBalance: '199999900' })
+    expect(ledger).toMatchObject({ openingBalance: '0.0000000', closingBalance: '19.9999900' })
     expect(ledger.lines.map((l: { side: string; runningBalance: string }) => `${l.side} ${l.runningBalance}`)).toEqual([
-      'debit 250000000',
-      'credit 200000000',
-      'credit 199999900',
+      'debit 25.0000000',
+      'credit 20.0000000',
+      'credit 19.9999900',
     ])
     const later = await get(`/v1/reports/ledger?account=${CASH}&asset=native&from=2027-01-01T00:00:00Z`)
-    expect(later).toMatchObject({ openingBalance: '199999900', lines: [] })
+    expect(later).toMatchObject({ openingBalance: '19.9999900', lines: [] })
 
     expect((await app.inject({ url: '/v1/reports/ledger?account=x', headers: auth() })).statusCode).toBe(400)
   })
@@ -774,8 +774,8 @@ describe('reports and account moves', () => {
     }
 
     const plain = await get('/v1/reports/trial-balance')
-    expect(plain.lines.find((l: { account: string }) => l.account === 'assets:due-from')).toMatchObject({ netBalance: '50000000' })
-    expect(plain.lines.find((l: { account: string }) => l.account === 'liabilities:due-to')).toMatchObject({ netBalance: '-50000000' })
+    expect(plain.lines.find((l: { account: string }) => l.account === 'assets:due-from')).toMatchObject({ netBalance: '5.0000000' })
+    expect(plain.lines.find((l: { account: string }) => l.account === 'liabilities:due-to')).toMatchObject({ netBalance: '-5.0000000' })
 
     const report = await get('/v1/reports/intercompany')
     expect(report).toEqual({
@@ -783,7 +783,7 @@ describe('reports and account moves', () => {
       agreed: true,
       rows: [{
         entityA: 'alpha', entityB: 'beta', nameA: 'Alpha', nameB: 'Beta', asset: 'native',
-        paidAToB: '50000000', paidBToA: '0', net: '50000000', owedBy: 'beta', agreed: true,
+        paidAToB: '5.0000000', paidBToA: '0.0000000', net: '5.0000000', owedBy: 'beta', agreed: true,
       }],
     })
     expect((await get('/v1/reports/intercompany?asOf=2026-10-01T00:00:00Z')).rows).toEqual([])
@@ -793,16 +793,16 @@ describe('reports and account moves', () => {
       expect(consolidated.consolidated).toBe(true)
       expect(consolidated.balanced).toBe(true)
       expect(consolidated.eliminations).toEqual([
-        { account: 'assets:due-from', asset: 'native', role: 'due_from', removed: '50000000' },
-        { account: 'liabilities:due-to', asset: 'native', role: 'due_to', removed: '50000000' },
+        { account: 'assets:due-from', asset: 'native', role: 'due_from', removed: '5.0000000' },
+        { account: 'liabilities:due-to', asset: 'native', role: 'due_to', removed: '5.0000000' },
       ])
       const refused = await app.inject({ url: `/v1/reports/${kind}?consolidated=true&entityId=alpha`, headers: auth() })
       expect(refused.statusCode).toBe(400)
       expect(refused.json()).toMatchObject({ code: 'invalid_request', detail: expect.stringMatching(/consolidated/) })
     }
     const tb = await get('/v1/reports/trial-balance?consolidated=true')
-    expect(tb.lines.find((l: { account: string }) => l.account === 'assets:due-from')).toMatchObject({ netBalance: '0' })
-    expect(tb.lines.find((l: { account: string }) => l.account === 'liabilities:due-to')).toMatchObject({ netBalance: '0' })
+    expect(tb.lines.find((l: { account: string }) => l.account === 'assets:due-from')).toMatchObject({ netBalance: '0.0000000' })
+    expect(tb.lines.find((l: { account: string }) => l.account === 'liabilities:due-to')).toMatchObject({ netBalance: '0.0000000' })
   })
 
   it('moves an account balance, and refuses to move a cash account', async () => {
@@ -814,8 +814,8 @@ describe('reports and account moves', () => {
     expect(moved.json()).toEqual({ moved: 1, assets: ['native'] })
     const lines = (await app.inject({ url: '/v1/reports/income', headers: auth() })).json().lines
     expect(lines).toEqual([
-      { account: 'expenses:fees', kind: 'expense', asset: 'native', amount: '100' },
-      { account: 'expenses:network-fees', kind: 'expense', asset: 'native', amount: '0' },
+      { account: 'expenses:fees', kind: 'expense', asset: 'native', amount: '0.0000100' },
+      { account: 'expenses:network-fees', kind: 'expense', asset: 'native', amount: '0.0000000' },
     ])
 
     const cash = await move({ from: CASH, to: 'assets:other' })

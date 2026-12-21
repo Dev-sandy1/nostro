@@ -896,7 +896,11 @@ class Client:
     # ---- reports and chart -------------------------------------------------
 
     def trial_balance(self, *, asOf: str | None = None, entityId: str | None = None) -> dict[str, Any]:
-        """GET /v1/reports/trial-balance."""
+        """GET /v1/reports/trial-balance.
+
+        Every amount is a decimal string with the asset's full precision, e.g.
+        ``"100.0000000"``; every asset its full id (``"USDC:GA5Z..."``).
+        """
         return self._request("GET", "/v1/reports/trial-balance", params={"asOf": asOf, "entityId": entityId})
 
     def intercompany_report(self, *, asOf: str | None = None) -> dict[str, Any]:
@@ -912,7 +916,10 @@ class Client:
         to_: str | None = None,
         entityId: str | None = None,
     ) -> dict[str, Any]:
-        """GET /v1/reports/ledger -- running balance for one account and asset."""
+        """GET /v1/reports/ledger -- running balance for one account and asset.
+
+        Each line carries the ``txHash`` of its movement (``None`` for a manual entry).
+        """
         return self._request(
             "GET",
             "/v1/reports/ledger",
@@ -920,7 +927,12 @@ class Client:
         )
 
     def balance_sheet(self, *, asOf: str | None = None, entityId: str | None = None) -> dict[str, Any]:
-        """GET /v1/reports/balance-sheet."""
+        """GET /v1/reports/balance-sheet.
+
+        The receivable and payable accounts come in ``paymentsApplied``, with a
+        ``note``. A code with no standard prefix and no kind is refused with 422
+        ``unclassified_account`` (start the server with ``--kinds``).
+        """
         return self._request("GET", "/v1/reports/balance-sheet", params={"asOf": asOf, "entityId": entityId})
 
     def income_statement(
@@ -930,6 +942,45 @@ class Client:
         return self._request(
             "GET", "/v1/reports/income", params={"from": from_, "to": to_, "entityId": entityId}
         )
+
+    def gains_report(
+        self,
+        *,
+        asset: str,
+        account: str | None = None,
+        method: str | None = None,
+        from_: str | None = None,
+        to_: str | None = None,
+        reportingAsset: str | None = None,
+        entityId: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /v1/reports/gains -- realised gains and open lots for one asset.
+
+        ``method`` is ``"fifo"`` (default) or ``"lifo"``; anything else is refused
+        with 400. A transfer between two wallets of one entity moves lots with their
+        original dates and costs and realises no gain. Amounts are decimal strings.
+        """
+        return self._request(
+            "GET",
+            "/v1/reports/gains",
+            params={
+                "asset": asset,
+                "account": account,
+                "method": method,
+                "from": from_,
+                "to": to_,
+                "reportingAsset": reportingAsset,
+                "entityId": entityId,
+            },
+        )
+
+    def get_chart(self) -> dict[str, Any]:
+        """GET /v1/chart -- the tenant's stored chart and posting rules.
+
+        ``version`` is ``None`` when the tenant has stored none and the default
+        chart applies.
+        """
+        return self._request("GET", "/v1/chart")
 
     def move_account(self, *, from_: str, to_: str, note: str | None = None, effectiveAt: str | None = None) -> dict[str, Any]:
         """POST /v1/chart/move -- move all balances from one code to another.

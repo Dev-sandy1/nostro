@@ -130,6 +130,8 @@ import { Money } from '../money/index.js'
 import type { AssetId } from '../money/index.js'
 import { refundParts, refundCoverage } from './refunds.js'
 import { postAccrual } from './accrual.js'
+import type { NewTenantChart, TenantChart } from '../journal/chart.js'
+import { validateChart } from '../journal/chart.js'
 import { ConstraintError, NotFoundError, TransactionClosedError, movementOrder } from './store.js'
 import type {
   ApiKeyRow,
@@ -173,6 +175,8 @@ interface State {
   readonly accountEntities: Map<string, AccountEntity>
   readonly internalTransferLinks: Map<string, InternalTransferLink>
   readonly accountOpenings: Map<string, AccountOpening>
+  /** Every version of each tenant's chart, oldest first (issue #213). */
+  readonly tenantCharts: Map<string, readonly TenantChart[]>
   readonly movements: Map<string, Movement>
   readonly sourceRecords: Map<string, SourceRecord>
   readonly networks: Map<string, NetworkPin>
@@ -252,6 +256,7 @@ function emptyState(): State {
     accountEntities: new Map(),
     internalTransferLinks: new Map(),
     accountOpenings: new Map(),
+    tenantCharts: new Map(),
     movements: new Map(),
     sourceRecords: new Map(),
     networks: new Map(),
@@ -306,6 +311,7 @@ function cloneState(s: State): State {
     accountEntities: new Map(s.accountEntities),
     internalTransferLinks: new Map(s.internalTransferLinks),
     accountOpenings: new Map(s.accountOpenings),
+    tenantCharts: new Map(s.tenantCharts),
     movements: new Map(s.movements),
     sourceRecords: new Map(s.sourceRecords),
     networks: new Map(s.networks),
@@ -892,6 +898,18 @@ abstract class MemoryReader implements StoreReader {
     return this.snapshot().accountOpenings.get(openingKey({ tenantId, network, account })) ?? null
   }
 
+  async getTenantChart(tenantId: string, version?: number): Promise<TenantChart | null> {
+    this.check()
+    const versions = this.snapshot().tenantCharts.get(tenantId) ?? []
+    if (version === undefined) return versions[versions.length - 1] ?? null
+    return versions.find((c) => c.version === version) ?? null
+  }
+
+  async listTenantCharts(tenantId: string): Promise<TenantChart[]> {
+    this.check()
+    return [...(this.snapshot().tenantCharts.get(tenantId) ?? [])]
+  }
+
   async listAccountOpenings(q: AccountOpeningQuery): Promise<AccountOpening[]> {
     this.check()
     const out = [...this.snapshot().accountOpenings.values()].filter((o) =>
@@ -1055,9 +1073,11 @@ abstract class MemoryReader implements StoreReader {
   async listValuations(q: ValuationQuery): Promise<MovementValuation[]> {
     this.check()
     const out: MovementValuation[] = []
+    const ids = q.movementIds === undefined ? null : new Set(q.movementIds)
     for (const v of this.snapshot().valuations.values()) {
       if (v.tenantId !== q.tenantId) continue
       if (q.movementId !== undefined && v.movementId !== q.movementId) continue
+      if (ids !== null && !ids.has(v.movementId)) continue
       if (q.reportingAsset !== undefined && v.reportingAsset !== q.reportingAsset) continue
       out.push(v)
     }
@@ -1263,6 +1283,22 @@ class MemoryTx extends MemoryReader implements StoreTx {
       createdAt: this.now(),
     })
     this.draft.internalTransferLinks.set(record.id, record)
+    return record
+  }
+
+  async insertTenantChart(input: NewTenantChart): Promise<TenantChart> {
+    this.check()
+    if (typeof input.tenantId !== 'string' || input.tenantId === '') throw new ValidationError('tenantId', 'must be a non-empty string')
+    const chart = validateChart(input.chart)
+    const versions = this.draft.tenantCharts.get(input.tenantId) ?? []
+    const record: TenantChart = Object.freeze({
+      tenantId: input.tenantId,
+      version: (versions[versions.length - 1]?.version ?? 0) + 1,
+      chart,
+      note: input.note ?? null,
+      createdAt: this.now(),
+    })
+    this.draft.tenantCharts.set(input.tenantId, Object.freeze([...versions, record]))
     return record
   }
 
@@ -2150,6 +2186,7 @@ class MemoryTx extends MemoryReader implements StoreTx {
             account: l.account,
             entityId: l.entityId ?? movement?.entityId ?? null,
             dimensions: dimensions === null ? null : Object.freeze({ ...dimensions }),
+            rule: l.rule ?? null,
             role: l.role,
             side: l.side,
             amount: l.amount,
@@ -2476,6 +2513,11 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
               Object.freeze({ ...rec.data, tenantId }),
             )
             break
+          case 'tenant_chart': {
+            const versions = draft.tenantCharts.get(tenantId) ?? []
+            draft.tenantCharts.set(tenantId, Object.freeze([...versions, Object.freeze({ ...rec.data, tenantId, chart: validateChart(rec.data.chart) })]))
+            break
+          }
           case 'watched_account':
             draft.watched.set(
               key(tenantId, rec.data.account),
@@ -2666,6 +2708,7 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
     for (const r of s.entities.values()) touch(r.tenantId, r.createdAt)
     for (const r of s.accountEntities.values()) touch(r.tenantId, r.createdAt)
     for (const r of s.accountOpenings.values()) touch(r.tenantId, r.createdAt)
+    for (const versions of s.tenantCharts.values()) for (const r of versions) touch(r.tenantId, r.createdAt)
     for (const r of s.internalTransferLinks.values()) touch(r.tenantId, r.createdAt)
     for (const r of s.refunds.values()) touch(r.tenantId, r.createdAt)
     for (const r of s.valuations.values()) touch(r.tenantId, r.valuedAt)
@@ -2787,6 +2830,8 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
       dropMapValues('account_entities', draft.accountEntities)
       dropMapValues('entities', draft.entities)
       dropMapValues('account_openings', draft.accountOpenings)
+      addCount('tenant_charts', draft.tenantCharts.get(tenantId)?.length ?? 0)
+      draft.tenantCharts.delete(tenantId)
       dropMapValues('events', draft.events)
       const hadPrune = draft.eventPrunedThrough.delete(tenantId)
       addCount('event_prune_state', hadPrune ? 1 : 0)
