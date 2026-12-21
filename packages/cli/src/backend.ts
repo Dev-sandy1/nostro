@@ -21,10 +21,14 @@ import {
   NotFoundError,
   PrecisionError,
   ValidationError,
+  allocationJson,
   decideException,
   decideExceptions,
+  exceptionJson,
   journalCsvRows,
+  journalEntryJson,
   movementDetail,
+  movementJson,
   parseAsset,
   sumAmounts,
 } from '@nostro-labs/nostro'
@@ -163,6 +167,7 @@ export interface ImportReport {
 export const REMOTE_COMMANDS = new Set(['expectations', 'expect', 'exceptions', 'resolve', 'export', 'audit', 'movements', 'show', 'review', 'cancel', 'amend', 'import'])
 
 const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\]|::1)$/i
+const MAX_PAGE = 500
 
 export interface Remote {
   readonly url: string
@@ -331,7 +336,15 @@ class LocalBackend implements Backend {
   async getMovement(tenantId: string, id: string): Promise<MovementDetailResult | null> {
     const movement = await this.store.getMovement(tenantId, id)
     if (movement === null) return null
-    return await movementDetail({ store: this.store, tenantId, movement }) as unknown as MovementDetailResult
+    const detail = await movementDetail({ store: this.store, tenantId, movement }) as any
+    return {
+      ...detail,
+      movement: movementJson(detail.movement),
+      allocations: (detail.allocations ?? []).map((a: any) => allocationJson(a)),
+      exceptions: (detail.exceptions ?? []).map((x: any) => exceptionJson(x)),
+      refunds: (detail.refunds ?? []).map((m: any) => movementJson(m)),
+      journal: (detail.journal ?? []).map((e: any) => journalEntryJson(e)),
+    } as unknown as MovementDetailResult
   }
 
   async listSourceRecords(tenantId: string, movementId: string): Promise<readonly unknown[]> {
@@ -443,7 +456,7 @@ class ApiBackend implements Backend {
 
   async listExpectations(filter: ExpectationFilter): Promise<readonly Expectation[]> {
     const query = {
-      limit: filter.limit,
+      limit: Math.min(filter.limit, MAX_PAGE),
       ...(filter.afterSeq === undefined ? {} : { after: filter.afterSeq }),
       ...(filter.order === undefined ? {} : { order: filter.order }),
       ...(filter.status === undefined ? {} : { status: filter.status.join(',') }),
@@ -557,10 +570,11 @@ class ApiBackend implements Backend {
   }
 
   async listMovements(filter: MovementFilter): Promise<readonly Movement[]> {
+    const newest = filter.order === 'newest'
     const query = {
-      limit: filter.limit,
+      limit: Math.min(filter.limit, MAX_PAGE),
       ...(filter.afterSeq === undefined ? {} : { after: filter.afterSeq }),
-      ...(filter.order === undefined ? {} : { order: filter.order }),
+      ...(filter.order === undefined ? {} : { order: newest ? 'asc' : filter.order }),
       ...(filter.disposition === undefined ? {} : { disposition: filter.disposition }),
       ...(filter.account === undefined ? {} : { account: filter.account }),
       ...(filter.asset === undefined ? {} : { asset: filter.asset }),
@@ -579,15 +593,17 @@ class ApiBackend implements Backend {
       ...(filter.toLedger === undefined ? {} : { toLedger: filter.toLedger }),
     }
     const first = await this.client.listMovements(query as never).page()
-    const rows = await this.collect(first, filter.limit, (after) => this.client.listMovements({ ...(query as object), after } as never).page())
-    return rows.map((m) => movementFromJson(m as never))
+    const rowsJson = await this.collect(first, newest ? Number.MAX_SAFE_INTEGER : filter.limit, (after) => this.client.listMovements({ ...(query as object), after } as never).page())
+    const rows = rowsJson.map((m) => movementFromJson(m as never))
+    if (!newest) return rows
+    return [...rows].sort((a, b) => b.ledger - a.ledger || b.seq - a.seq).slice(0, filter.limit)
   }
 
   async getMovement(tenantId: string, id: string): Promise<MovementDetailResult | null> {
     void tenantId
     try {
-      const detail = await this.client.getMovement(id) as unknown as MovementDetailResult & { movement: unknown }
-      return { ...detail, movement: movementFromJson(detail.movement as never), refunds: ((detail.refunds ?? []) as unknown[]).map((m) => movementFromJson(m as never)), allocations: ((detail.allocations ?? []) as unknown[]).map((a) => allocationFromJson(a as never)), exceptions: ((detail.exceptions ?? []) as unknown[]).map((x) => exceptionFromJson(x as never)) } as MovementDetailResult
+      const detail = await this.client.getMovement(id) as unknown as MovementDetailResult
+      return detail
     } catch (err) {
       if (typeof err === 'object' && err !== null && (err as { status?: number }).status === 404) return null
       throw problemError(err)
@@ -646,15 +662,16 @@ class ApiBackend implements Backend {
   }
 
   async listExceptions(filter: ExceptionFilter): Promise<readonly ExceptionRecord[]> {
-    const first = await this.client.listExceptions({
-      limit: filter.limit,
+    const query = {
+      limit: Math.min(filter.limit, MAX_PAGE),
       ...(filter.afterSeq === undefined ? {} : { after: filter.afterSeq }),
       ...(filter.status === undefined || filter.status === 'all'
         ? {}
         : { status: filter.status as 'open' | 'resolved' | 'dismissed' }),
       ...(filter.code === undefined ? {} : { code: filter.code }),
-    }).page()
-    const rows = await this.collect(first, filter.limit, (after) => this.client.listExceptions({ limit: filter.limit, after }).page())
+    }
+    const first = await this.client.listExceptions(query).page()
+    const rows = await this.collect(first, filter.limit, (after) => this.client.listExceptions({ ...query, after }).page())
     return rows.map((e) => exceptionFromJson(e))
   }
 

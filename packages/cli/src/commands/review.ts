@@ -281,17 +281,13 @@ ${COMMON_HELP}`,
                 await write(io.stdout, `Refused: ${clean(err.message)} Nothing was changed.\n`)
                 continue
               }
-              const errObj = err as { code?: string; status?: number; message?: string; name?: string }
-              const current = await backend.getException(tenantId, x.id).catch(() => null)
-              const conflictCodes = new Set(['disposition_unsupported','movement_not_open','movement_already_decided','exception_not_open','allocation_over_movement','allocation_over_expectation','allocation_asset','allocation_currency_mismatch','expectation_reference_not_found'])
-              const isConflict = errObj.status === 409 || (typeof errObj.code === 'string' && conflictCodes.has(errObj.code)) || errObj.name === 'ConstraintError'
-              if (isConflict || current === null || current.exception.status !== 'open') {
+              const current = await backend.getException(tenantId, x.id).catch(() => undefined)
+              if (current === null || (current !== undefined && current.exception.status !== 'open')) {
                 await write(io.stdout, `Not applied: ${refusalMessage(err)} Someone else changed it; moving on.\n`)
                 settled = true
                 break
               }
               await write(io.stdout, `Refused: ${refusalMessage(err)} Nothing was changed.\n`)
-              // ask again
             }
           }
         }

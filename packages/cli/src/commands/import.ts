@@ -265,8 +265,8 @@ ${COMMON_HELP}`,
         }
       }
 
-      const conflicts = outcomes.filter((o) => o.kind === 'conflict')
-      const toCreate = outcomes.filter((o) => o.kind === 'create')
+      const conflicts: { line: number; reference: string; kind: 'conflict'; reason: string }[] = outcomes.filter((o): o is { line: number; reference: string; kind: 'conflict'; reason: string } => o.kind === 'conflict')
+      const toCreate = outcomes.filter((o) => o.kind === 'create') as { line: number; reference: string; kind: 'create'; expectation: NewExpectation }[]
       const skipped = outcomes.filter((o) => o.kind === 'skip').length
 
       if (backend.kind === 'remote') {
@@ -278,18 +278,22 @@ ${COMMON_HELP}`,
         for (let i = 0; i < toCreate.length; i += 100) {
           const chunk = toCreate.slice(i, i + 100)
           try {
-            const res = await backend.importExpectations(tenantId, chunk.map((c) => c.expectation!), false)
+            const res = await backend.importExpectations(tenantId, chunk.map((c) => c.expectation), false)
             created += res.created
-            for (const c of res.conflicts) conflicts.push({ line: chunk[c.line - 1]?.line ?? c.line, reference: c.reference, reason: c.reason })
+            for (const c of res.conflicts) conflicts.push({ line: chunk[c.line - 1]?.line ?? c.line, reference: c.reference, kind: 'conflict', reason: c.reason })
             for (const r of res.refused) refused.push({ line: chunk[r.line - 1]?.line ?? r.line, error: r.error })
             if (res.refused.length > 0 || res.conflicts.length > 0) {
               return { dryRun: false, created, wouldCreate: toCreate.length, skipped, conflicts, refused }
             }
           } catch (err) {
+            const status = (err as { status?: number }).status
+            if (status === 401 || status === 403) throw err
             // Request may have partially committed on the server; count what exists now.
-            let recorded = created
-            for (const row of chunk) {
-              const existing = await backend.getExpectationByReference(tenantId, row.reference)
+            let recorded = 0
+            for (const row of outcomes) {
+              if (row.kind === 'skip') { recorded++; continue }
+              if (row.kind !== 'create') continue
+              const existing = await backend.getExpectationByReference(tenantId, row.reference).catch(() => null)
               if (existing !== null) recorded++
             }
             const e = err as { message?: string; detail?: string }
