@@ -107,16 +107,17 @@ entry. Removals or narrowing of an existing public API/webhook/CLI contract must
 
 ## Releasing
 
-All seven published packages (`core`, `store-conformance`, `store-sqlite`, `store-postgres`,
-`store-mysql`, `server` and `cli`) share one version. To release:
+All public packages (listed by `node scripts/release-packages.mjs`, in dependency order) share one
+version. To release:
 
 1. Set the version in each published `packages/*/package.json` (`nostro-testkit` is never published)
    and run `pnpm install` so the lockfile agrees.
 2. Give the release a date in `CHANGELOG.md`: `## 0.1.0 (2026-10-25)`.
 3. Run `pnpm build && pnpm contracts:check && node scripts/check-packages.mjs` locally. The build
    emits `packages/store-conformance/dist`; contract check confirms committed public API reports;
-   the package check packs all seven tarballs, installs them into an empty project and uses them,
-   including running the published conformance suites, as a user would.
+   the package check packs the public tarballs from `scripts/release-packages.mjs`, installs them
+   into an empty project and uses them, including running the published conformance suites, as a
+   user would.
 4. Merge to `main`, then run **Actions → Release** with the version. It refuses unless the version
    matches every package and the changelog entry is dated. It runs the whole test suite and the
    package check, publishes to npm with provenance, then tags `v<version>` and creates the GitHub
