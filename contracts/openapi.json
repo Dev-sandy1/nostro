@@ -2518,6 +2518,16 @@
               "format": "date-time",
               "type": "string"
             },
+            "expectationId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "id": {
               "type": "string"
             },
@@ -2562,6 +2572,16 @@
                 }
               ]
             },
+            "reversesEntryId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "seq": {
               "type": "integer"
             }
@@ -2570,6 +2590,8 @@
             "id",
             "seq",
             "movementId",
+            "expectationId",
+            "reversesEntryId",
             "postingNo",
             "kind",
             "effectiveAt",
@@ -2617,6 +2639,20 @@
             },
             "asset": {
               "type": "string"
+            },
+            "dimensions": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A copy of the linked expectation's metadata at posting time (issue #217)."
             },
             "entityId": {
               "anyOf": [
@@ -3542,6 +3578,7 @@
                 "not_supported",
                 "not_payable",
                 "expectation_closed",
+                "journal_already_reversed",
                 "too_many_requests"
               ]
             },
