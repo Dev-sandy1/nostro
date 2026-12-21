@@ -11,6 +11,7 @@ import { loadConfig } from './config.js'
 import { REMOTE_COMMANDS, problemError, remote } from './backend.js'
 import type { Command } from './command.js'
 import { chart } from './commands/chart.js'
+import { accrual } from './commands/accrual.js'
 import { configCommand } from './commands/config.js'
 import { doctor } from './commands/doctor.js'
 import { entity } from './commands/entity.js'
@@ -52,6 +53,7 @@ import { clean, write } from './io.js'
 
 export const COMMANDS: readonly Command[] = [
   migrate,
+  accrual,
   keys,
   sync,
   reingest,

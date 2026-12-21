@@ -53,7 +53,12 @@ async function setup() {
   let clock = OCCURRED
   const store = new MemoryStore({ now: () => clock })
   const invoice = await store.transaction((tx) =>
-    tx.insertExpectation({ tenantId: T, reference: 'INV-2', account: ACCOUNT, amount: usdc('25') }),
+    tx.insertExpectation({
+      tenantId: T,
+      reference: 'INV-2',
+      account: ACCOUNT,
+      amount: usdc('25'),
+    }),
   )
   clock = LATER
   return { store, invoice }
@@ -66,7 +71,11 @@ describe('reconcile posts the journal', () => {
       tx.insertMovements([
         payment({ amount: usdc('30'), memo: { type: 'text', value: 'INV 2' } }),
         payment({ amount: usdc('7') }),
-        payment({ kind: 'fee', direction: 'debit', amount: Money.fromRaw(100n, NATIVE) }),
+        payment({
+          kind: 'fee',
+          direction: 'debit',
+          amount: Money.fromRaw(100n, NATIVE),
+        }),
       ]),
     )
     const report = await reconcile({ store, tenantId: T })
@@ -106,14 +115,26 @@ describe('reconcile posts the journal', () => {
     await reconcile({ store, tenantId: T })
     const before = (await store.listJournalEntries({ tenantId: T })).length
     expect((await reconcile({ store, tenantId: T })).journalEntries).toBe(0)
-    expect((await postJournal({ store, tenantId: T })).posted).toEqual({ initial: 0, reclass: 0, correction: 0, conversion: 0, manual: 0, opening: 0 })
+    expect((await postJournal({ store, tenantId: T })).posted).toEqual({
+      initial: 0,
+      reclass: 0,
+      correction: 0,
+      conversion: 0,
+      manual: 0,
+      opening: 0,
+      accrual: 0,
+    })
     expect(await store.listJournalEntries({ tenantId: T })).toHaveLength(before)
   })
 
   it('posts with a custom chart of accounts', async () => {
     const { store } = await setup()
     await store.transaction((tx) => tx.insertMovements([payment({ memo: { type: 'text', value: 'INV-2' } })]))
-    const chart = { ...DEFAULT_CHART, cash: () => 'Assets:Bank:Stellar', receivable: 'Assets:AR' }
+    const chart = {
+      ...DEFAULT_CHART,
+      cash: () => 'Assets:Bank:Stellar',
+      receivable: 'Assets:AR',
+    }
     await reconcile({ store, tenantId: T, chart })
     const [entry] = await store.listJournalEntries({ tenantId: T })
     expect(entry!.lines.map((l) => l.account)).toEqual(['Assets:Bank:Stellar', 'Assets:AR'])
@@ -124,15 +145,30 @@ describe('postJournal', () => {
   it('backfills movements decided before the journal existed, at the date the money moved', async () => {
     const { store } = await setup()
     const { inserted } = await store.transaction((tx) =>
-      tx.insertMovements([payment({ kind: 'fee', direction: 'debit', amount: Money.fromRaw(100n, NATIVE) }), payment()]),
+      tx.insertMovements([
+        payment({
+          kind: 'fee',
+          direction: 'debit',
+          amount: Money.fromRaw(100n, NATIVE),
+        }),
+        payment(),
+      ]),
     )
     // Decided by hand, without reconcile, so nothing was posted.
     await store.transaction((tx) => tx.setDisposition(T, inserted[0]!.id, 'ignored', 'fee'))
     const report = await postJournal({ store, tenantId: T })
-    expect(report).toMatchObject({ examined: 2, posted: { initial: 1, reclass: 0, correction: 0 }, errors: [] })
+    expect(report).toMatchObject({
+      examined: 2,
+      posted: { initial: 1, reclass: 0, correction: 0 },
+      errors: [],
+    })
     expect(report.lastSeq).toBe(inserted[1]!.seq)
     const [entry] = await store.listJournalEntries({ tenantId: T })
-    expect(entry).toMatchObject({ movementId: inserted[0]!.id, kind: 'initial', effectiveAt: OCCURRED })
+    expect(entry).toMatchObject({
+      movementId: inserted[0]!.id,
+      kind: 'initial',
+      effectiveAt: OCCURRED,
+    })
   })
 
   it('pages with afterSeq and limit', async () => {
@@ -141,7 +177,11 @@ describe('postJournal', () => {
     for (const m of inserted) await store.transaction((tx) => tx.setDisposition(T, m.id, 'ignored', 'test'))
     const first = await postJournal({ store, tenantId: T, limit: 2 })
     expect(first.posted.initial).toBe(2)
-    const rest = await postJournal({ store, tenantId: T, afterSeq: first.lastSeq! })
+    const rest = await postJournal({
+      store,
+      tenantId: T,
+      afterSeq: first.lastSeq!,
+    })
     expect(rest).toMatchObject({ examined: 1, posted: { initial: 1 } })
   })
 
@@ -174,10 +214,17 @@ describe('a decision made later by a person', () => {
     const entry = await store.transaction(async (tx) => {
       await tx.allocate({ tenantId: T, movementId: m!.id, expectationId: invoice.id, amount: usdc('25'), strategy: 'manual' })
       await tx.setDisposition(T, m!.id, 'allocated')
-      await tx.resolveException(T, x!.id, { status: 'resolved', note: 'confirmed by the customer' })
+      await tx.resolveException(T, x!.id, {
+        status: 'resolved',
+        note: 'confirmed by the customer',
+      })
       return postMovement(tx, T, m!.id)
     })
-    expect(entry).toMatchObject({ kind: 'reclass', postingNo: 2, effectiveAt: LATER })
+    expect(entry).toMatchObject({
+      kind: 'reclass',
+      postingNo: 2,
+      effectiveAt: LATER,
+    })
     expect(entry!.lines.map((l) => [l.side, l.account, l.amount.toString(), l.expectationId])).toEqual([
       ['credit', 'assets:receivable', '25.0000000', invoice.id],
       ['debit', 'liabilities:unapplied-receipts', '25.0000000', null],

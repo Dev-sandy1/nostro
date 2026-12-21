@@ -266,9 +266,15 @@ function memoOf(r: Row): Memo | null {
     case 'text':
       return Object.freeze({ type: 'text', value: ((r.memo_text as Buffer | null) ?? Buffer.alloc(0)).toString('utf8') })
     case 'id':
-      return Object.freeze({ type: 'id', value: BigInt(r.memo_value as string) })
+      return Object.freeze({
+        type: 'id',
+        value: BigInt(r.memo_value as string),
+      })
     default:
-      return Object.freeze({ type: r.memo_type as 'hash' | 'return', value: r.memo_value as string })
+      return Object.freeze({
+        type: r.memo_type as 'hash' | 'return',
+        value: r.memo_value as string,
+      })
   }
 }
 
@@ -487,6 +493,8 @@ const toJournalEntry = (r: Row, lines: readonly Row[]): JournalEntry =>
     tenantId: r.tenant_id as string,
     seq: r.seq as number,
     movementId: r.movement_id as string | null,
+    expectationId: r.expectation_id as string | null,
+    reversesEntryId: (r.reverses_entry_id as string | null) ?? null,
     postingNo: r.posting_no as number | null,
     kind: r.kind as JournalEntry['kind'],
     effectiveAt: date(r.effective_at)!,
@@ -497,6 +505,7 @@ const toJournalEntry = (r: Row, lines: readonly Row[]): JournalEntry =>
         Object.freeze({
           account: l.account as string,
           entityId: (l.entity_id as string | null) ?? null,
+          dimensions: l.dimensions === null || l.dimensions === undefined ? null : JSON.parse(l.dimensions as string),
           role: l.role as JournalEntry['lines'][number]['role'],
           side: l.side as JournalEntry['lines'][number]['side'],
           amount: money(l.amount, l.asset, l.decimals),
@@ -715,6 +724,7 @@ w.add('tenant_id = ?', query.tenantId)
       .add('tenant_id = ?', q.tenantId)
       .add('id = ?', q.id)
       .add('movement_id = ?', q.movementId)
+      .add('expectation_id = ?', q.expectationId)
       .in('movement_id', q.movementIds)
       .add('expectation_id = ?', q.expectationId)
       .in('expectation_id', q.expectationIds)
@@ -892,6 +902,8 @@ w.add('tenant_id = ?', query.tenantId)
     const w = new Where()
       .add('tenant_id = ?', q.tenantId)
       .add('movement_id = ?', q.movementId)
+      .add('expectation_id = ?', q.expectationId)
+      .add('reverses_entry_id = ?', q.reversesEntryId)
       .in('movement_id', q.movementIds)
       .add(desc ? 'seq < ?' : 'seq > ?', q.afterSeq)
       .add('effective_at >= ?', q.effectiveFrom?.getTime())
@@ -1164,6 +1176,13 @@ class SqliteTx extends SqliteReader implements StoreTx {
     statement(this.db, sql).run(...params)
   }
 
+  async accrualSetMode(tenantId: string, active: boolean): Promise<void> {
+    this.exec(
+      'INSERT INTO accrual_modes (tenant_id, active) VALUES (?, ?) ON CONFLICT (tenant_id) DO UPDATE SET active = excluded.active',
+      [tenantId, active ? 1 : 0],
+    )
+  }
+
   /** Append to the event log, in this transaction. */
   private emit(event: NewOutboxEvent | null): void {
     if (event === null) return
@@ -1404,7 +1423,10 @@ class SqliteTx extends SqliteReader implements StoreTx {
     if (await this.getEntity(n.tenantId, n.entityId) === null) {
       throw new ConstraintError('entity_unknown', `entity ${n.entityId} does not exist in this tenant`)
     }
-    const record: AccountEntity = Object.freeze({ ...n, createdAt: this.now() })
+    const record: AccountEntity = Object.freeze({
+      ...n,
+      createdAt: this.now(),
+    })
     this.exec(
       `INSERT INTO account_entities (tenant_id, network, account, entity_id, created_at)
        VALUES (?, ?, ?, ?, ?)
@@ -1425,7 +1447,10 @@ class SqliteTx extends SqliteReader implements StoreTx {
     if (sameEntity !== n.sameEntity) {
       throw new ConstraintError('internal_transfer_invalid', 'sameEntity disagrees with the linked movements')
     }
-    const existingLinks = await this.listInternalTransferLinks({ tenantId: n.tenantId, movementIds: n.movementIds })
+    const existingLinks = await this.listInternalTransferLinks({
+      tenantId: n.tenantId,
+      movementIds: n.movementIds,
+    })
     if (existingLinks.length > 0) {
       throw new ConstraintError('internal_transfer_duplicate', 'a movement is already part of another internal transfer')
     }
@@ -1747,6 +1772,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
     for (const values of referenceIndexRows(id, n.tenantId, n.reference, n.memo ?? null)) index.run(...values)
     const exp = toExpectation(row)
     this.emit(expectationCreated(exp))
+    if (await this.accrualGetMode(n.tenantId)) {
+      await this.postAccrualExpectation(exp.id, n.tenantId, exp.direction, exp.amount, exp.reference)
+    }
     return exp
   }
 
@@ -1761,12 +1789,18 @@ class SqliteTx extends SqliteReader implements StoreTx {
     )
     this.emit(expectationChanged(next, null))
     await closeExpiry(this, e, next.status)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(next.id, tenantId, next.direction, next.amount, next.reference)
+    }
     return next
   }
 
   async amendExpectation(tenantId: string, id: string, changes: ExpectationChanges, reason: string): Promise<Expectation> {
     const e = this.expectation(tenantId, id)
-    const allocations = await this.listAllocations({ tenantId, expectationId: id })
+    const allocations = await this.listAllocations({
+      tenantId,
+      expectationId: id,
+    })
     let muxedIdTaken = false
     if (changes.muxedId !== undefined && changes.muxedId !== e.muxedId && changes.muxedId !== null) {
       const taken = this.one('SELECT id FROM expectations WHERE tenant_id = ? AND account = ? AND muxed_id = ? AND id != ?', [tenantId, e.account, changes.muxedId.toString(), id])
@@ -1804,6 +1838,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
     for (const values of referenceIndexRows(saved.id, saved.tenantId, saved.reference, saved.memo)) index.run(...values)
     this.emit(expectationAmended(saved, e, reason))
     await closeExpiry(this, e, saved.status, saved.expiresAt)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(saved.id, tenantId, saved.direction, saved.amount, saved.reference)
+    }
     return saved
   }
 
@@ -1830,7 +1867,13 @@ class SqliteTx extends SqliteReader implements StoreTx {
       e,
       await this.listAllocations({ tenantId: n.tenantId, movementId: m.id }),
       await this.listAllocations({ tenantId: n.tenantId, expectationId: e.id }),
-      refundCoverage(m,await this.listRefundLinks({tenantId:n.tenantId,movementIds:[m.id]})),
+      refundCoverage(
+        m,
+        await this.listRefundLinks({
+          tenantId: n.tenantId,
+          movementIds: [m.id],
+        }),
+      ),
     )
     const now = this.now().getTime()
     const row = this.one(
@@ -1875,7 +1918,36 @@ class SqliteTx extends SqliteReader implements StoreTx {
     const period = await this.lockJournalPeriod(n.tenantId)
     // Transactions are serialised, so no other poster can append between this read and the insert.
     const movement = n.movementId == null ? null : this.movement(n.tenantId, n.movementId)
-    const existing = movement === null ? [] : await this.listJournalEntries({ tenantId: n.tenantId, movementId: movement.id })
+    if (n.reversesEntryId != null) {
+      const [target] = await this.listJournalEntries({
+        tenantId: n.tenantId,
+        entryId: n.reversesEntryId,
+      })
+      if (target === undefined) throw new NotFoundError('journal_entry', n.reversesEntryId)
+      if (target.kind !== 'manual' || target.reversesEntryId !== null)
+        throw new ValidationError('reversesEntryId', 'only unreversed manual entries can be reversed')
+      if (
+        (
+          await this.listJournalEntries({
+            tenantId: n.tenantId,
+            reversesEntryId: n.reversesEntryId,
+          })
+        ).length > 0
+      )
+        throw new ConstraintError('journal_already_reversed', `journal entry ${target.id} has already been reversed`)
+    }
+    const existing =
+      movement !== null
+        ? await this.listJournalEntries({
+            tenantId: n.tenantId,
+            movementId: movement.id,
+          })
+        : n.expectationId == null
+          ? []
+          : await this.listJournalEntries({
+              tenantId: n.tenantId,
+              expectationId: n.expectationId,
+            })
     const now = this.now()
     const entryToPost = { ...n, effectiveAt: n.effectiveAt ?? now }
     checkJournalEntry(entryToPost, movement, existing, period?.through ?? null)
@@ -1885,34 +1957,51 @@ class SqliteTx extends SqliteReader implements StoreTx {
         throw new NotFoundError('exception', line.exceptionId)
       }
     }
+    if (n.expectationId != null && (await this.getExpectation(n.tenantId, n.expectationId)) === null) {
+      throw new NotFoundError('expectation', n.expectationId)
+    }
     const nowMs = now.getTime()
     const entryId = this.ids()
     const lines = n.lines.map(
       (l, i) =>
         this.one(
           `INSERT INTO journal_lines (
-             entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-          [
-            entryId,
-            i + 1,
-             n.tenantId,
-             l.account,
-             l.entityId ?? movement?.entityId ?? null,
-             l.role,
-            l.side,
-            l.amount.asset,
-            l.amount.decimals,
-            l.amount.raw.toString(),
-            l.expectationId ?? null,
-            l.exceptionId ?? null,
-          ],
-        )!,
+             entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        [
+          entryId,
+          i + 1,
+          n.tenantId,
+          l.account,
+          l.entityId ?? movement?.entityId ?? null,
+          l.role,
+          l.side,
+          l.amount.asset,
+          l.amount.decimals,
+          l.amount.raw.toString(),
+          l.expectationId ?? null,
+          l.exceptionId ?? null,
+          JSON.stringify(
+            l.dimensions ?? (l.expectationId == null ? null : this.expectation(n.tenantId, l.expectationId).metadata),
+          ),
+        ],
+      )!,
     )
     const entry = this.one(
-      `INSERT INTO journal_entries (id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-      [entryId, n.tenantId, movement?.id ?? null, n.postingNo ?? null, n.kind, entryToPost.effectiveAt.getTime(), nowMs, n.description],
+      `INSERT INTO journal_entries (id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description, reverses_entry_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      [
+        entryId,
+        n.tenantId,
+        movement?.id ?? null,
+        n.expectationId ?? null,
+        n.postingNo ?? null,
+        n.kind,
+        entryToPost.effectiveAt.getTime(),
+        nowMs,
+        n.description,
+        n.reversesEntryId ?? null,
+      ],
     )!
     const created = toJournalEntry(entry, lines)
     this.emit(journalPosted(created))
@@ -1970,7 +2059,10 @@ class SqliteTx extends SqliteReader implements StoreTx {
   }
 
   async linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink> {
-    const [existing]=await this.listRefundLinks({tenantId,refundMovementId})
+    const [existing] = await this.listRefundLinks({
+      tenantId,
+      refundMovementId,
+    })
     if (existing) {
       if (existing.creditMovementId !== creditMovementId) throw new ConstraintError('refund_invalid','refund already linked to another credit')
       return existing
@@ -2135,7 +2227,12 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
     )
     for (const row of rows) {
       const memo: Memo | null =
-        row.memo_type === 'text' ? { type: 'text', value: (row.memo_text ?? Buffer.alloc(0)).toString('utf8') } : null
+        row.memo_type === 'text'
+          ? {
+              type: 'text',
+              value: (row.memo_text ?? Buffer.alloc(0)).toString('utf8'),
+            }
+          : null
       for (const normalized of expectationReferenceKeys(row.reference, memo)) {
         insert.run(row.tenant_id, normalized, row.id)
       }
@@ -2145,7 +2242,10 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
   private verifyJournalRules(): void {
     const offenders = new Set<string>()
     const collect = (sql: string) => {
-      for (const row of this.writer.prepare(sql).all() as { entry_id: string }[]) offenders.add(row.entry_id)
+      for (const row of this.writer.prepare(sql).all() as {
+        entry_id: string
+      }[])
+        offenders.add(row.entry_id)
     }
     collect(`SELECT l.entry_id AS entry_id
                FROM journal_lines l
@@ -2237,7 +2337,9 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
 
   /** The database's `user_version`, and the version `migrate()` brings it to. */
   schemaVersion(): Promise<SchemaVersion> {
-    const current = this.reader.pragma('user_version', { simple: true }) as number
+    const current = this.reader.pragma('user_version', {
+      simple: true,
+    }) as number
     return Promise.resolve({ current, latest: MIGRATIONS.length })
   }
 

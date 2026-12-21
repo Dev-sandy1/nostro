@@ -14,6 +14,7 @@ nostro migrate --db mysql://localhost/nostro         # or a MySQL 8 database nam
 nostro sync --account G...                           # ingest every effect and fee Horizon keeps
 nostro sync --account G... --rpc https://soroban-testnet.stellar.org --token C...:7
 nostro expect INV-1042 --account G... --amount 25    # record what you are owed
+nostro accrual on --backfill                         # accrue open expectations for the tenant
 nostro reconcile                                     # decide every pending movement, and post it
 nostro exceptions                                    # what needs a person, and why
 nostro resolve <id> --apply INV-1042 --note "..."    # that payment was for this invoice
@@ -27,6 +28,7 @@ nostro export --output journal.csv                   # the journal, a row per li
 | `migrate` | Creates the database, or applies the migrations it is missing. The only command that changes the schema; every other one refuses a database that is not exactly at the version it expects. |
 | `sync` | Ingests effects and fees for each `--account`, plus SEP-41 token events when `--rpc` and `--token` are given, until caught up (or one round with `--once`). |
 | `expect` | Records an expectation: a reference, an account, an amount, and optionally a muxed id, a memo, payers, due and expiry dates. Never rounds an amount. |
+| `accrual` | Turns tenant accrual mode on, off, or reports its status; `on --backfill` posts accruals for open expectations already stored. Turning off does not reverse existing entries. |
 | `import` | Records many expectations from a CSV or JSON Lines file, all or nothing, with `--dry-run` to check first. Re-running is safe. See [Importing expectations](#importing-expectations). |
 | `expectations` | Lists expectations with what has been allocated to each. |
 | `payment-request` | Prints what a customer needs to pay an expectation: the account, the `M...` address if there is one, the memo, the amount still owed and a SEP-7 `web+stellar:pay` link. `--network public\|testnet` is required. See [docs/matching.md](../../docs/matching.md#telling-the-payer-what-to-send). |
@@ -37,7 +39,7 @@ nostro export --output journal.csv                   # the journal, a row per li
 | `review` | Walks through open exceptions one at a time in a terminal: shows the payment and the candidate invoices, then applies, ignores, closes or skips each, with a note. Needs a terminal; scripts use `resolve`. |
 | `resolve` | Answers an exception: `--apply <reference[=amount]>` (this payment was for that invoice), `--ignore` (not something to reconcile) or `--close`, with a required `--note`. Moves the movement, its exceptions and the journal together. |
 | `post` | Posts to the journal any decision it does not reflect yet, such as one made outside `reconcile`. Idempotent. |
-| `doctor` | Checks invariants I1 and I3 over every record, and with `--attest` I2: each account's recorded movements against its on-chain balance in every asset. Exits 1 if any does not hold. |
+| `doctor` | Checks invariants I1 and I3 over every record, including accrual balances when accrual mode is on, and with `--attest` I2: each account's recorded movements against its on-chain balance in every asset. Exits 1 if any does not hold. |
 | `export` | Writes the journal as CSV (RFC 4180), OFX 2.2, QuickBooks, Xero or Beancount, or, with `movements`, `expectations`, `exceptions` or `allocations`, those records as CSV. Supports a date range; to stdout, or to `--output`, which it will not overwrite without `--force` and never leaves half-written. See [Journal exports](#journal-exports). |
 | `keys` | Creates (`keys create --tenant <id> --label <text> --scopes <list>`, printing the key once), lists (`keys list`, never keys) and revokes (`keys revoke <id>`) the API keys `serve` accepts from the store. A revoked key is refused on its next request, with no restart. |
 | `serve` | Runs the HTTP API ([@nostro-labs/server](../server/README.md)). With `--account`s to watch, syncs and reconciles them every `--interval` seconds; with `--webhook-url`, delivers each decision there, signed ([docs/webhooks.md](../../docs/webhooks.md)). Stops cleanly on Ctrl-C or SIGTERM. |
@@ -105,12 +107,12 @@ for expectations and allocations, and `opened_at` for exceptions. Journal-only o
 exports. Amounts are exact `Money.toString()` strings; `asset` applies to `amount`, `amount_paid`
 and `amount_outstanding` on expectations.
 
-| Export | Columns |
-|---|---|
-| `movements` | `id, seq, external_id, revision, network, source, account, entity_id, direction, kind, amount, asset, counterparty, muxed_id, memo_type, ledger, tx_hash, operation_id, occurred_at, disposition, ignored_reason, created_at`, plus `memo_value` with `--include-memo` |
-| `expectations` | `id, seq, reference, account, direction, amount, asset, amount_paid, amount_outstanding, muxed_id, payers, due_at, expires_at, status, cancel_reason, fingerprint_suffix, metadata, created_at, updated_at` |
-| `exceptions` | `id, seq, code, status, movement_id, expectation_id, account, amount, asset, detail, resolution_note, opened_at, resolved_at` |
-| `allocations` | `id, movement_id, expectation_id, amount, asset, strategy, score, created_at` |
+| Export         | Columns                                                                                                                                                                                                                                                                |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `movements`    | `id, seq, external_id, revision, network, source, account, entity_id, direction, kind, amount, asset, counterparty, muxed_id, memo_type, ledger, tx_hash, operation_id, occurred_at, disposition, ignored_reason, created_at`, plus `memo_value` with `--include-memo` |
+| `expectations` | `id, seq, reference, account, direction, amount, asset, amount_paid, amount_outstanding, muxed_id, payers, due_at, expires_at, status, cancel_reason, fingerprint_suffix, metadata, created_at, updated_at`                                                            |
+| `exceptions`   | `id, seq, code, status, movement_id, expectation_id, account, amount, asset, detail, resolution_note, opened_at, resolved_at`                                                                                                                                          |
+| `allocations`  | `id, movement_id, expectation_id, amount, asset, strategy, score, created_at`                                                                                                                                                                                          |
 
 `payers` and `metadata` are JSON arrays/objects in one cell. Memo text is omitted by default;
 `--include-memo` adds the formula-guarded `memo_value` column, with non-printing control characters
@@ -246,7 +248,7 @@ With `--json`, a command prints JSON on stdout and nothing else. A failure print
 stderr instead of text:
 
 ```json
-{"error":{"code":"schema_mismatch","message":"..."}}
+{ "error": { "code": "schema_mismatch", "message": "..." } }
 ```
 
 Codes: `usage` (exit 2), `no_database`, `schema_mismatch`, `horizon`, `failed` and `internal` (exit 1).
@@ -300,7 +302,12 @@ INV-1043,GABC...,10,,,
 JSON Lines, one object per line with the same names:
 
 ```json
-{"reference":"INV-1042","account":"GABC...","amount":"25","memo_text":"INV-1042"}
+{
+  "reference": "INV-1042",
+  "account": "GABC...",
+  "amount": "25",
+  "memo_text": "INV-1042"
+}
 ```
 
 Re-running a file is safe. A row whose reference is already recorded with the same fields is skipped. A

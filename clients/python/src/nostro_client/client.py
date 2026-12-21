@@ -869,6 +869,22 @@ class Client:
             ),
         )
 
+    def reverse_manual_journal_entry(
+        self,
+        id: str,
+        *,
+        reason: str,
+        note: str | None = None,
+        postedBy: str | None = None,
+        effectiveAt: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /v1/journal/{id}/reverse -- reverse a manual entry exactly once."""
+        return self._request(
+            "POST",
+            f"/v1/journal/{urllib.parse.quote(id, safe='')}/reverse",
+            body=_body(reason=reason, note=note, postedBy=postedBy, effectiveAt=effectiveAt),
+        )
+
     def export_journal(
         self, *, from_: str | None = None, to_: str | None = None, entityId: str | None = None
     ) -> str:

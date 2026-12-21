@@ -33,6 +33,7 @@ export type FindingCode =
   | 'journal_cash_mismatch'
   | 'journal_stale'
   | 'manual_entry_touches_cash'
+  | 'accrual_mismatch'
   // I4 — event log integrity
   | 'event_missing'
   | 'event_chain_broken'

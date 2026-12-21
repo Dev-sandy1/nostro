@@ -84,6 +84,7 @@ export interface JournalFilter {
   readonly from?: Date
   readonly to?: Date
   readonly entityId?: string
+  readonly dimensions?: readonly string[]
 }
 
 export interface Backend {
@@ -182,11 +183,7 @@ class LocalBackend implements Backend {
   async createExpectation(input: NewExpectation): Promise<Expectation> {
     return this.store.transaction(async (tx) => {
       try {
-        const e = await tx.insertExpectation(input)
-        if (await tx.accrualGetMode(input.tenantId)) {
-          await tx.postAccrualExpectation(e.id, input.tenantId, e.direction, e.amount, e.reference)
-        }
-        return e
+        return await tx.insertExpectation(input)
       } catch (err) {
         if (err instanceof ValidationError) throw new UsageError(err.message)
         if (err instanceof ConstraintError && err.constraint === 'expectation_reference_unique') {
@@ -212,7 +209,12 @@ class LocalBackend implements Backend {
 
   async resolveException(tenantId: string, exceptionId: string, decision: ExceptionDecision): Promise<ResolutionReport> {
     try {
-      return await decideException({ store: this.store, tenantId, exceptionId, decision })
+      return await decideException({
+        store: this.store,
+        tenantId,
+        exceptionId,
+        decision,
+      })
     } catch (err) {
       if (err instanceof NotFoundError) throw new CliError(`No ${err.entity} ${err.id}.`)
       if (err instanceof ConstraintError) throw new CliError(err.message)
@@ -223,7 +225,12 @@ class LocalBackend implements Backend {
 
   async resolveExceptions(tenantId: string, decisions: readonly { exceptionId: string; decision: ExceptionDecision }[], mode: 'atomic' | 'row'): Promise<BatchReport> {
     try {
-      return await decideExceptions({ store: this.store as Store, tenantId, decisions: [...decisions], mode })
+      return await decideExceptions({
+        store: this.store as Store,
+        tenantId,
+        decisions: [...decisions],
+        mode,
+      })
     } catch (err) {
       if (err instanceof ValidationError || err instanceof PrecisionError) throw new UsageError(err.message)
       throw err
@@ -238,6 +245,7 @@ class LocalBackend implements Backend {
       ...(filter.from === undefined ? {} : { from: filter.from }),
       ...(filter.to === undefined ? {} : { to: filter.to }),
       ...(filter.entityId === undefined ? {} : { entityId: filter.entityId }),
+      ...(filter.dimensions === undefined ? {} : { dimensions: filter.dimensions }),
     })) {
       text += row
     }
@@ -253,7 +261,10 @@ class ApiBackend implements Backend {
   readonly kind = 'remote' as const
   private readonly client: ReturnType<typeof createClient>
   constructor(remoteConfig: Remote) {
-    this.client = createClient({ baseUrl: remoteConfig.url, apiKey: remoteConfig.key })
+    this.client = createClient({
+      baseUrl: remoteConfig.url,
+      apiKey: remoteConfig.key,
+    })
   }
 
   /** Collect up to `limit` rows, following `next` when a page is short. */
@@ -307,10 +318,17 @@ class ApiBackend implements Backend {
       direction: input.direction ?? 'credit',
       ...(input.muxedId === undefined || input.muxedId === null
         ? {}
-        : { muxedId: input.muxedId === 'issue' ? 'issue' : input.muxedId.toString() }),
+        : {
+            muxedId: input.muxedId === 'issue' ? 'issue' : input.muxedId.toString(),
+          }),
       ...(input.memo === undefined || input.memo === null
         ? {}
-        : { memo: { type: input.memo.type as 'text' | 'id' | 'hash', value: String(input.memo.value) } }),
+        : {
+            memo: {
+              type: input.memo.type as 'text' | 'id' | 'hash',
+              value: String(input.memo.value),
+            },
+          }),
       ...(input.payers === undefined || input.payers.length === 0 ? {} : { payers: [...input.payers] }),
       ...(input.dueAt === undefined || input.dueAt === null ? {} : { dueAt: input.dueAt.toISOString() }),
       ...(input.expiresAt === undefined || input.expiresAt === null ? {} : { expiresAt: input.expiresAt.toISOString() }),
@@ -344,7 +362,10 @@ class ApiBackend implements Backend {
     void tenantId
     const report = await this.client.resolveExceptions({
       mode,
-      decisions: decisions.map((d) => ({ exceptionId: d.exceptionId, decision: d.decision })),
+      decisions: decisions.map((d) => ({
+        exceptionId: d.exceptionId,
+        decision: d.decision,
+      })),
     })
     const r = report as {
       applied: number
@@ -368,6 +389,7 @@ class ApiBackend implements Backend {
       ...(filter.from === undefined ? {} : { from: filter.from.toISOString() }),
       ...(filter.to === undefined ? {} : { to: filter.to.toISOString() }),
       ...(filter.entityId === undefined ? {} : { entityId: filter.entityId }),
+      ...(filter.dimensions === undefined ? {} : { dimension: filter.dimensions }),
     })
   }
 

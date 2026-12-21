@@ -102,8 +102,18 @@ describe('issuer journal postings from real records', () => {
       effectiveAt: recorded.occurredAt,
       description: 'Sent 399981.68 USDC',
       lines: [
-        { account: `assets:stellar:public:${recorded.account}`, role: 'cash', side: 'credit', amount: recorded.amount },
-        { account: 'assets:suspense', role: 'unexplained', side: 'debit', amount: recorded.amount },
+        {
+          account: `assets:stellar:public:${recorded.account}`,
+          role: 'cash',
+          side: 'credit',
+          amount: recorded.amount,
+        },
+        {
+          account: 'assets:suspense',
+          role: 'unexplained',
+          side: 'debit',
+          amount: recorded.amount,
+        },
       ],
     }
     await store.transaction((tx) => tx.postJournalEntry(old))
@@ -111,8 +121,14 @@ describe('issuer journal postings from real records', () => {
     expect(first.posted.reclass).toBe(1)
     const second = await postJournal({ store, tenantId: T })
     expect(second.posted.reclass).toBe(0)
-    const entries = await store.listJournalEntries({ tenantId: T, movementId: recorded.id })
-    expect(roles(entries[1]!)).toEqual([['redemption_payable', 'debit'], ['unexplained', 'credit']])
+    const entries = await store.listJournalEntries({
+      tenantId: T,
+      movementId: recorded.id,
+    })
+    expect(roles(entries[1]!)).toEqual([
+      ['redemption_payable', 'debit'],
+      ['unexplained', 'credit'],
+    ])
     expect(entries[1]!.lines.some((line) => line.role === 'cash')).toBe(false)
     expect((await doctor({ store, tenantId: T })).findings).toEqual([])
   })
@@ -128,8 +144,18 @@ describe('issuer journal postings from real records', () => {
           kind: 'manual',
           description: 'Not a chain fact',
           lines: [
-            { account: 'liabilities:deposits-received', role: 'deposit_clearing', side: 'debit', amount },
-            { account: 'equity:adjustments', role: 'other', side: 'credit', amount },
+            {
+              account: 'liabilities:deposits-received',
+              role: 'deposit_clearing',
+              side: 'debit',
+              amount,
+            },
+            {
+              account: 'equity:adjustments',
+              role: 'other',
+              side: 'credit',
+              amount,
+            },
           ],
         }),
       ),

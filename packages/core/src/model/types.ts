@@ -530,13 +530,23 @@ export type Side = 'debit' | 'credit'
  * `correction`: changes the cash leg itself (a source correction).
  * `manual`: a manual entry not tied to a movement (or a manual adjustment), cash untouched.
  */
-export type JournalEntryKind = 'initial' | 'reclass' | 'correction' | 'conversion' | 'manual' | 'opening'
+export type JournalEntryKind = 'initial' | 'reclass' | 'correction' | 'conversion' | 'manual' | 'opening' | 'accrual'
 
-export const JOURNAL_ENTRY_KINDS: readonly JournalEntryKind[] = ['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening']
+export const JOURNAL_ENTRY_KINDS: readonly JournalEntryKind[] = [
+  'initial',
+  'reclass',
+  'correction',
+  'conversion',
+  'manual',
+  'opening',
+  'accrual',
+]
 
 export interface JournalLine {
   readonly account: string
   readonly entityId?: string | null
+  /** A copy of the linked expectation's metadata at posting time (issue #217). */
+  readonly dimensions?: Readonly<Record<string, string>> | null
   readonly role: LineRole
   readonly side: Side
   /** Always positive; the direction lives in `side`. */
@@ -556,6 +566,10 @@ export interface JournalEntry {
   readonly seq: number
   /** The movement this entry accounts for; `null` for a manual entry. */
   readonly movementId: string | null
+  /** The expectation this entry accrues; `null` for other entries. */
+  readonly expectationId: string | null
+  /** The manual entry this entry reverses; `null` for other entries. */
+  readonly reversesEntryId: string | null
   /** 1 for a movement's first entry, then 2, 3, ...; `null` without a movement. */
   readonly postingNo: number | null
   readonly kind: JournalEntryKind
@@ -570,6 +584,8 @@ export interface JournalEntry {
 export interface NewJournalLine {
   readonly account: string
   readonly entityId?: string | null
+  /** Copied from the linked expectation at posting time; stores may fill it in. */
+  readonly dimensions?: Readonly<Record<string, string>> | null
   readonly role: LineRole
   readonly side: Side
   readonly amount: Money
@@ -581,6 +597,8 @@ export interface NewJournalLine {
 export interface NewJournalEntry {
   readonly tenantId: string
   readonly movementId?: string | null
+  readonly expectationId?: string | null
+  readonly reversesEntryId?: string | null
   readonly postingNo?: number | null
   readonly kind: JournalEntryKind
   /** Defaults to the store's clock. */

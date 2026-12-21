@@ -58,6 +58,7 @@ import type {
   NewException,
   NewExpectation,
   NewJournalEntry,
+  NewJournalLine,
   NewMovement,
   NewDeliveryAttempt,
   NewOutboxEvent,
@@ -301,10 +302,16 @@ function chunkMysqlRows<R extends readonly unknown[]>(rows: readonly R[]): R[][]
 function valuesSql(rows: readonly (readonly unknown[])[]): { sql: string; params: unknown[] } {
   const width = rows[0]?.length ?? 0
   const params = rows.flatMap((row) => [...row])
-  return { sql: rows.map(() => `(${new Array<string>(width).fill('?').join(', ')})`).join(', '), params }
+  return {
+    sql: rows.map(() => `(${new Array<string>(width).fill('?').join(', ')})`).join(', '),
+    params,
+  }
 }
 
-function tupleIn(rows: readonly (readonly unknown[])[]): { sql: string; params: unknown[] } {
+function tupleIn(rows: readonly (readonly unknown[])[]): {
+  sql: string
+  params: unknown[]
+} {
   const width = rows[0]?.length ?? 0
   return {
     sql: rows.map(() => `(${new Array<string>(width).fill('?').join(', ')})`).join(', '),
@@ -424,8 +431,8 @@ class MysqlReader implements StoreReader {
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `id = ${p}`, q.id)
       .add((p) => `movement_id = ${p}`, q.movementId)
-      .in((p) => `movement_id IN (${p})`, q.movementIds)
       .add((p) => `expectation_id = ${p}`, q.expectationId)
+      .in((p) => `movement_id IN (${p})`, q.movementIds)
       .in((p) => `expectation_id IN (${p})`, q.expectationIds)
     return (await this.run<AllocationRow>(`SELECT * FROM ${this.s}.allocations${w}${q.includeReversed ? '' : ' AND reversed_at IS NULL'} ORDER BY seq`, w.params)).map(
       toAllocation,
@@ -595,6 +602,8 @@ class MysqlReader implements StoreReader {
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `movement_id = ${p}`, q.movementId)
+      .add((p) => `expectation_id = ${p}`, q.expectationId)
+      .add((p) => `reverses_entry_id = ${p}`, q.reversesEntryId)
       .in((p) => `movement_id IN (${p})`, q.movementIds)
       .add((p) => (desc ? `seq < ${p}` : `seq > ${p}`), q.afterSeq)
       .add((p) => `effective_at >= ${p}`, q.effectiveFrom)
@@ -795,6 +804,14 @@ class MysqlReader implements StoreReader {
       [tenantId],
     )
     return flag(row?.active)
+  }
+
+  async accrualSetMode(tenantId: string, active: boolean): Promise<void> {
+    await this.run(
+      `INSERT INTO ${this.s}.accrual_modes (tenant_id, active) VALUES (?, ?)
+       ON DUPLICATE KEY UPDATE active = VALUES(active)`,
+      [tenantId, active ? 1 : 0],
+    )
   }
 
   async getValuation(tenantId: string, movementId: string): Promise<MovementValuation | null> {
@@ -1384,7 +1401,10 @@ class MysqlTx extends MysqlReader implements StoreTx {
     if (await this.getEntity(n.tenantId, n.entityId) === null) {
       throw new ConstraintError('entity_unknown', `entity ${n.entityId} does not exist in this tenant`)
     }
-    const record: AccountEntity = Object.freeze({ ...n, createdAt: this.now() })
+    const record: AccountEntity = Object.freeze({
+      ...n,
+      createdAt: this.now(),
+    })
     await this.run(
       `INSERT INTO ${this.s}.account_entities (tenant_id, network, account, entity_id, created_at)
        VALUES (?, ?, ?, ?, ?)
@@ -1405,8 +1425,18 @@ class MysqlTx extends MysqlReader implements StoreTx {
     if (sameEntity !== n.sameEntity) {
       throw new ConstraintError('internal_transfer_invalid', 'sameEntity disagrees with the linked movements')
     }
-    if ((await this.listInternalTransferLinks({ tenantId: n.tenantId, movementIds: n.movementIds })).length > 0) {
-      throw new ConstraintError('internal_transfer_duplicate', 'a movement is already part of another internal transfer')
+    if (
+      (
+        await this.listInternalTransferLinks({
+          tenantId: n.tenantId,
+          movementIds: n.movementIds,
+        })
+      ).length > 0
+    ) {
+      throw new ConstraintError(
+        'internal_transfer_duplicate',
+        'a movement is already part of another internal transfer',
+      )
     }
     const [movementA, movementB] = [...n.movementIds].sort() as [string, string]
     const record: InternalTransferLink = Object.freeze({
@@ -1948,6 +1978,14 @@ class MysqlTx extends MysqlReader implements StoreTx {
     }
     const created = createdRows.map(toExpectation)
     await this.emitAll(created.map(expectationCreated))
+    // One mode lookup per tenant keeps the statement count flat for any batch size.
+    const accrualTenants = new Map<string, boolean>()
+    for (const exp of created) {
+      if (!accrualTenants.has(exp.tenantId)) accrualTenants.set(exp.tenantId, await this.accrualGetMode(exp.tenantId))
+      if (accrualTenants.get(exp.tenantId) === true) {
+        await this.postAccrualExpectation(exp.id, exp.tenantId, exp.direction, exp.amount, exp.reference)
+      }
+    }
     return created
   }
 
@@ -1968,12 +2006,18 @@ class MysqlTx extends MysqlReader implements StoreTx {
     const next = toExpectation(row!)
     await this.emit(expectationChanged(next, null))
     await closeExpiry(this, e, next.status)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(next.id, tenantId, next.direction, next.amount, next.reference)
+    }
     return next
   }
 
   async amendExpectation(tenantId: string, id: string, changes: ExpectationChanges, reason: string): Promise<Expectation> {
     const e = await this.lockExpectation(tenantId, id)
-    const allocations = await this.listAllocations({ tenantId, expectationId: id })
+    const allocations = await this.listAllocations({
+      tenantId,
+      expectationId: id,
+    })
     let muxedIdTaken = false
     if (changes.muxedId !== undefined && changes.muxedId !== e.muxedId && changes.muxedId !== null) {
       await this.lockTenant(`nostro:muxed:${this.s}:${tenantId}:${e.account}`)
@@ -2024,6 +2068,9 @@ class MysqlTx extends MysqlReader implements StoreTx {
     }
     await this.emit(expectationAmended(saved, e, reason))
     await closeExpiry(this, e, saved.status, saved.expiresAt)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(saved.id, tenantId, saved.direction, saved.amount, saved.reference)
+    }
     return saved
   }
 
@@ -2050,7 +2097,13 @@ class MysqlTx extends MysqlReader implements StoreTx {
       e,
       await this.listAllocations({ tenantId: n.tenantId, movementId: m.id }),
       await this.listAllocations({ tenantId: n.tenantId, expectationId: e.id }),
-      refundCoverage(m, await this.listRefundLinks({ tenantId: n.tenantId, movementIds: [m.id] })),
+      refundCoverage(
+        m,
+        await this.listRefundLinks({
+          tenantId: n.tenantId,
+          movementIds: [m.id],
+        }),
+      ),
     )
     const now = this.now()
     const id = this.ids()
@@ -2074,15 +2127,56 @@ class MysqlTx extends MysqlReader implements StoreTx {
     return allocation
   }
 
+  private async dimensionsFor(tenantId: string, line: NewJournalLine): Promise<Record<string, string> | null> {
+    if (line.dimensions != null) return { ...line.dimensions }
+    if (line.expectationId == null) return null
+    const expectation = await this.getExpectation(tenantId, line.expectationId)
+    return expectation === null ? null : { ...expectation.metadata }
+  }
+
   async postJournalEntry(n: NewJournalEntry): Promise<JournalEntry> {
     assertValidNewJournalEntry(n)
     const period = await this.lockJournalPeriod(n.tenantId)
     const movement = n.movementId == null ? null : await this.lockMovement(n.tenantId, n.movementId)
-    const existing = movement === null ? [] : await this.listJournalEntries({ tenantId: n.tenantId, movementId: movement.id })
+    if (n.reversesEntryId != null) {
+      const [target] = await this.listJournalEntries({
+        tenantId: n.tenantId,
+        entryId: n.reversesEntryId,
+      })
+      if (target === undefined) throw new NotFoundError('journal_entry', n.reversesEntryId)
+      if (target.kind !== 'manual' || target.reversesEntryId !== null)
+        throw new ValidationError('reversesEntryId', 'only unreversed manual entries can be reversed')
+      if (
+        (
+          await this.listJournalEntries({
+            tenantId: n.tenantId,
+            reversesEntryId: n.reversesEntryId,
+          })
+        ).length > 0
+      )
+        throw new ConstraintError('journal_already_reversed', `journal entry ${target.id} has already been reversed`)
+    }
+    const existing =
+      movement !== null
+        ? await this.listJournalEntries({
+            tenantId: n.tenantId,
+            movementId: movement.id,
+          })
+        : n.expectationId == null
+          ? []
+          : await this.listJournalEntries({
+              tenantId: n.tenantId,
+              expectationId: n.expectationId,
+            })
     const now = this.now()
     const entryToPost = { ...n, effectiveAt: n.effectiveAt ?? now }
     checkJournalEntry(entryToPost, movement, existing, period?.through ?? null)
-    const expectationIds = [...new Set(n.lines.flatMap((line) => line.expectationId == null ? [] : [line.expectationId]))]
+    const expectationIds = [
+      ...new Set([
+        ...(n.expectationId == null ? [] : [n.expectationId]),
+        ...n.lines.flatMap((line) => (line.expectationId == null ? [] : [line.expectationId])),
+      ]),
+    ]
     if (expectationIds.length > 0) {
       const rows = await this.run<{ id: string }>(
         `SELECT id FROM ${this.s}.expectations WHERE tenant_id = ? AND id IN (?)`,
@@ -2105,28 +2199,42 @@ class MysqlTx extends MysqlReader implements StoreTx {
     const entryId = this.ids()
     await this.run(
       `INSERT INTO ${this.s}.journal_entries (
-         id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [entryId, n.tenantId, movement?.id ?? null, n.postingNo ?? null, n.kind, entryToPost.effectiveAt, now, n.description],
+         id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description, reverses_entry_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        entryId,
+        n.tenantId,
+        movement?.id ?? null,
+        n.expectationId ?? null,
+        n.postingNo ?? null,
+        n.kind,
+        entryToPost.effectiveAt,
+        now,
+        n.description,
+        n.reversesEntryId ?? null,
+      ],
     )
-    const lineRows = n.lines.map((line, index) => [
-      entryId,
-      n.tenantId,
-      index + 1,
-      line.account,
-      line.entityId ?? movement?.entityId ?? null,
-      line.role,
-      line.side,
-      line.amount.asset,
-      line.amount.decimals,
-      line.amount.raw.toString(),
-      line.expectationId ?? null,
-      line.exceptionId ?? null,
-    ])
+    const lineRows = await Promise.all(
+      n.lines.map(async (line, index) => [
+        entryId,
+        n.tenantId,
+        index + 1,
+        line.account,
+        line.entityId ?? movement?.entityId ?? null,
+        line.role,
+        line.side,
+        line.amount.asset,
+        line.amount.decimals,
+        line.amount.raw.toString(),
+        line.expectationId ?? null,
+        line.exceptionId ?? null,
+        JSON.stringify(await this.dimensionsFor(n.tenantId, line)),
+      ]),
+    )
     const linesInsert = valuesSql(lineRows)
     await this.run(
       `INSERT INTO ${this.s}.journal_lines (
-         entry_id, tenant_id, line_no, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id
+         entry_id, tenant_id, line_no, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions
         ) VALUES ${linesInsert.sql}`,
       linesInsert.params,
     )
@@ -2198,7 +2306,10 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink> {
     await this.getMovement(tenantId, creditMovementId)
-    const [existing] = await this.listRefundLinks({ tenantId, refundMovementId })
+    const [existing] = await this.listRefundLinks({
+      tenantId,
+      refundMovementId,
+    })
     if (existing) {
       if (existing.creditMovementId !== creditMovementId) throw new ConstraintError('refund_invalid', 'refund already linked to another credit')
       return existing
@@ -2332,9 +2443,13 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
     const insert = `INSERT IGNORE INTO ${this.s}.expectation_reference_index (tenant_id, normalized, expectation_id)
                     VALUES (?, ?, ?)`
     for (const row of rows) {
-      const memo: Memo | null = row.memo_type === 'text'
-        ? { type: 'text', value: (row.memo_text as Buffer | null)?.toString('utf8') ?? '' }
-        : null
+      const memo: Memo | null =
+        row.memo_type === 'text'
+          ? {
+              type: 'text',
+              value: (row.memo_text as Buffer | null)?.toString('utf8') ?? '',
+            }
+          : null
       for (const normalized of expectationReferenceKeys(row.reference as string, memo)) {
         await conn.query(insert, [row.tenant_id, normalized, row.id])
       }

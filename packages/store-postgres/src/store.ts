@@ -75,6 +75,7 @@ import type {
   NewException,
   NewExpectation,
   NewJournalEntry,
+  NewJournalLine,
   NewMovement,
   NewDeliveryAttempt,
   NewOutboxEvent,
@@ -440,7 +441,6 @@ class PgReader implements StoreReader {
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `id = ${p}`, q.id)
       .add((p) => `movement_id = ${p}`, q.movementId)
-      .add((p) => `movement_id = ANY(${p}::text[])`, q.movementIds === undefined ? undefined : [...q.movementIds])
       .add((p) => `expectation_id = ${p}`, q.expectationId)
       .add((p) => `expectation_id = ANY(${p}::text[])`, q.expectationIds === undefined ? undefined : [...q.expectationIds])
     return (await this.run<AllocationRow>(`SELECT * FROM ${this.s}.allocations${w}${q.includeReversed ? '' : ' AND reversed_at IS NULL'} ORDER BY seq`, w.params)).map(
@@ -596,6 +596,8 @@ class PgReader implements StoreReader {
     const w = new Where()
       .add((p) => `tenant_id = ${p}`, q.tenantId)
       .add((p) => `movement_id = ${p}`, q.movementId)
+      .add((p) => `expectation_id = ${p}`, q.expectationId)
+      .add((p) => `reverses_entry_id = ${p}`, q.reversesEntryId)
       .add((p) => `movement_id = ANY(${p}::text[])`, q.movementIds === undefined ? undefined : [...q.movementIds])
       .add((p) => (desc ? `seq < ${p}` : `seq > ${p}`), q.afterSeq)
       .add((p) => `effective_at >= ${p}`, q.effectiveFrom)
@@ -795,6 +797,14 @@ class PgReader implements StoreReader {
       [tenantId],
     )
     return row?.active ?? false
+  }
+
+  async accrualSetMode(tenantId: string, active: boolean): Promise<void> {
+    await this.run(
+      `INSERT INTO ${this.s}.accrual_modes (tenant_id, active) VALUES ($1, $2)
+       ON CONFLICT (tenant_id) DO UPDATE SET active = excluded.active`,
+      [tenantId, active],
+    )
   }
 
   async getValuation(tenantId: string, movementId: string): Promise<MovementValuation | null> {
@@ -1386,7 +1396,10 @@ class PgTx extends PgReader implements StoreTx {
     if (await this.getEntity(n.tenantId, n.entityId) === null) {
       throw new ConstraintError('entity_unknown', `entity ${n.entityId} does not exist in this tenant`)
     }
-    const record: AccountEntity = Object.freeze({ ...n, createdAt: this.now() })
+    const record: AccountEntity = Object.freeze({
+      ...n,
+      createdAt: this.now(),
+    })
     await this.run(
       `INSERT INTO ${this.s}.account_entities (tenant_id, network, account, entity_id, created_at)
        VALUES ($1, $2, $3, $4, $5)
@@ -1408,8 +1421,18 @@ class PgTx extends PgReader implements StoreTx {
     if (sameEntity !== n.sameEntity) {
       throw new ConstraintError('internal_transfer_invalid', 'sameEntity disagrees with the linked movements')
     }
-    if ((await this.listInternalTransferLinks({ tenantId: n.tenantId, movementIds: n.movementIds })).length > 0) {
-      throw new ConstraintError('internal_transfer_duplicate', 'a movement is already part of another internal transfer')
+    if (
+      (
+        await this.listInternalTransferLinks({
+          tenantId: n.tenantId,
+          movementIds: n.movementIds,
+        })
+      ).length > 0
+    ) {
+      throw new ConstraintError(
+        'internal_transfer_duplicate',
+        'a movement is already part of another internal transfer',
+      )
     }
     const [movementA, movementB] = [...n.movementIds].sort() as [string, string]
     const record: InternalTransferLink = Object.freeze({
@@ -2003,6 +2026,14 @@ class PgTx extends PgReader implements StoreTx {
 
     const created = createdRows.map(toExpectation)
     await this.emitAll(created.map(expectationCreated))
+    // One mode lookup per tenant keeps the statement count flat for any batch size.
+    const accrualTenants = new Map<string, boolean>()
+    for (const exp of created) {
+      if (!accrualTenants.has(exp.tenantId)) accrualTenants.set(exp.tenantId, await this.accrualGetMode(exp.tenantId))
+      if (accrualTenants.get(exp.tenantId) === true) {
+        await this.postAccrualExpectation(exp.id, exp.tenantId, exp.direction, exp.amount, exp.reference)
+      }
+    }
     return created
   }
 
@@ -2022,12 +2053,18 @@ class PgTx extends PgReader implements StoreTx {
     const next = toExpectation(row!)
     await this.emit(expectationChanged(next, null))
     await closeExpiry(this, e, next.status)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(next.id, tenantId, next.direction, next.amount, next.reference)
+    }
     return next
   }
 
   async amendExpectation(tenantId: string, id: string, changes: ExpectationChanges, reason: string): Promise<Expectation> {
     const e = await this.lockExpectation(tenantId, id)
-    const allocations = await this.listAllocations({ tenantId, expectationId: id })
+    const allocations = await this.listAllocations({
+      tenantId,
+      expectationId: id,
+    })
     let muxedIdTaken = false
     if (changes.muxedId !== undefined && changes.muxedId !== e.muxedId && changes.muxedId !== null) {
       await this.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:muxed:${this.s}:${tenantId}:${e.account}`])
@@ -2070,6 +2107,9 @@ class PgTx extends PgReader implements StoreTx {
     }
     await this.emit(expectationAmended(saved, e, reason))
     await closeExpiry(this, e, saved.status, saved.expiresAt)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(saved.id, tenantId, saved.direction, saved.amount, saved.reference)
+    }
     return saved
   }
 
@@ -2097,7 +2137,13 @@ class PgTx extends PgReader implements StoreTx {
       e,
       await this.listAllocations({ tenantId: n.tenantId, movementId: m.id }),
       await this.listAllocations({ tenantId: n.tenantId, expectationId: e.id }),
-      refundCoverage(m,await this.listRefundLinks({tenantId:n.tenantId,movementIds:[m.id]})),
+      refundCoverage(
+        m,
+        await this.listRefundLinks({
+          tenantId: n.tenantId,
+          movementIds: [m.id],
+        }),
+      ),
     )
     const now = this.now()
     const [row] = await this.run<AllocationRow>(
@@ -2141,17 +2187,58 @@ class PgTx extends PgReader implements StoreTx {
     return toDecisionRecord(row!)
   }
 
+  private async dimensionsFor(tenantId: string, line: NewJournalLine): Promise<Record<string, string> | null> {
+    if (line.dimensions != null) return { ...line.dimensions }
+    if (line.expectationId == null) return null
+    const expectation = await this.getExpectation(tenantId, line.expectationId)
+    return expectation === null ? null : { ...expectation.metadata }
+  }
+
   async postJournalEntry(n: NewJournalEntry): Promise<JournalEntry> {
     assertValidNewJournalEntry(n)
     const period = await this.lockJournalPeriod(n.tenantId)
     // Locking the movement serialises posters, so the posting-number check
     // below sees every entry committed before it.
     const movement = n.movementId == null ? null : await this.lockMovement(n.tenantId, n.movementId)
-    const existing = movement === null ? [] : await this.listJournalEntries({ tenantId: n.tenantId, movementId: movement.id })
+    if (n.reversesEntryId != null) {
+      const [target] = await this.listJournalEntries({
+        tenantId: n.tenantId,
+        entryId: n.reversesEntryId,
+      })
+      if (target === undefined) throw new NotFoundError('journal_entry', n.reversesEntryId)
+      if (target.kind !== 'manual' || target.reversesEntryId !== null)
+        throw new ValidationError('reversesEntryId', 'only unreversed manual entries can be reversed')
+      if (
+        (
+          await this.listJournalEntries({
+            tenantId: n.tenantId,
+            reversesEntryId: n.reversesEntryId,
+          })
+        ).length > 0
+      )
+        throw new ConstraintError('journal_already_reversed', `journal entry ${target.id} has already been reversed`)
+    }
+    const existing =
+      movement !== null
+        ? await this.listJournalEntries({
+            tenantId: n.tenantId,
+            movementId: movement.id,
+          })
+        : n.expectationId == null
+          ? []
+          : await this.listJournalEntries({
+              tenantId: n.tenantId,
+              expectationId: n.expectationId,
+            })
     const now = this.now()
     const entryToPost = { ...n, effectiveAt: n.effectiveAt ?? now }
     checkJournalEntry(entryToPost, movement, existing, period?.through ?? null)
-    const expectationIds = [...new Set(n.lines.flatMap((line) => line.expectationId == null ? [] : [line.expectationId]))]
+    const expectationIds = [
+      ...new Set([
+        ...(n.expectationId == null ? [] : [n.expectationId]),
+        ...n.lines.flatMap((line) => (line.expectationId == null ? [] : [line.expectationId])),
+      ]),
+    ]
     if (expectationIds.length > 0) {
       const rows = await this.run<{ id: string }>(
         `SELECT id FROM ${this.s}.expectations WHERE tenant_id = $1 AND id = ANY($2::text[])`,
@@ -2173,31 +2260,45 @@ class PgTx extends PgReader implements StoreTx {
     }
     const [entry] = await this.run<JournalEntryRow>(
       `INSERT INTO ${this.s}.journal_entries (
-         id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-      [this.ids(), n.tenantId, movement?.id ?? null, n.postingNo ?? null, n.kind, entryToPost.effectiveAt, now, n.description],
+         id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description, reverses_entry_id
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+      [
+        this.ids(),
+        n.tenantId,
+        movement?.id ?? null,
+        n.expectationId ?? null,
+        n.postingNo ?? null,
+        n.kind,
+        entryToPost.effectiveAt,
+        now,
+        n.description,
+        n.reversesEntryId ?? null,
+      ],
     )
-    const lineRows = n.lines.map((line, index) => ({
-      line_no: index + 1,
-      account: line.account,
-      entity_id: line.entityId ?? movement?.entityId ?? null,
-      role: line.role,
-      side: line.side,
-      asset: line.amount.asset,
-      decimals: line.amount.decimals,
-      amount: line.amount.raw.toString(),
-      expectation_id: line.expectationId ?? null,
-      exception_id: line.exceptionId ?? null,
-    }))
+    const lineRows = await Promise.all(
+      n.lines.map(async (line, index) => ({
+        line_no: index + 1,
+        account: line.account,
+        entity_id: line.entityId ?? movement?.entityId ?? null,
+        role: line.role,
+        side: line.side,
+        asset: line.amount.asset,
+        decimals: line.amount.decimals,
+        amount: line.amount.raw.toString(),
+        expectation_id: line.expectationId ?? null,
+        exception_id: line.exceptionId ?? null,
+        dimensions: await this.dimensionsFor(n.tenantId, line),
+      })),
+    )
     const lines = await this.run<JournalLineRow>(
       `INSERT INTO ${this.s}.journal_lines (
-         entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id
+         entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions
        )
        SELECT $1, x.line_no, $2, x.account, x.entity_id, x.role, x.side, x.asset, x.decimals,
-              x.amount, x.expectation_id, x.exception_id
+              x.amount, x.expectation_id, x.exception_id, x.dimensions
          FROM jsonb_to_recordset($3::jsonb) AS x(
            line_no integer, account text, entity_id text, role text, side text, asset text, decimals integer,
-           amount numeric, expectation_id text, exception_id text
+           amount numeric, expectation_id text, exception_id text, dimensions jsonb
          )
         ORDER BY x.line_no
        RETURNING *`,
@@ -2264,8 +2365,11 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink> {
-    await this.getMovement(tenantId,creditMovementId)
-    const [existing]=await this.listRefundLinks({tenantId,refundMovementId})
+    await this.getMovement(tenantId, creditMovementId)
+    const [existing] = await this.listRefundLinks({
+      tenantId,
+      refundMovementId,
+    })
     if (existing) {
       if (existing.creditMovementId !== creditMovementId) throw new ConstraintError('refund_invalid','refund already linked to another credit')
       return existing
@@ -2337,7 +2441,11 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
     )
     if (rows.length === 0) return null
     const { tenantId: _tenant, ...rest } = batch
-    return { ...rest, totals: { ...batch.totals }, createdAt: new Date(rows[0]!.created_at) }
+    return {
+      ...rest,
+      totals: { ...batch.totals },
+      createdAt: new Date(rows[0]!.created_at),
+    }
   }
 
   async exportListBatches(tenantId: string, destination?: string): Promise<readonly ExportBatch[]> {
@@ -2437,9 +2545,13 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
     const insert = `INSERT INTO ${this.s}.expectation_reference_index (tenant_id, normalized, expectation_id)
                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`
     for (const row of rows) {
-      const memo: Memo | null = row.memo_type === 'text'
-        ? { type: 'text', value: (row.memo_text ?? Buffer.alloc(0)).toString('utf8') }
-        : null
+      const memo: Memo | null =
+        row.memo_type === 'text'
+          ? {
+              type: 'text',
+              value: (row.memo_text ?? Buffer.alloc(0)).toString('utf8'),
+            }
+          : null
       for (const normalized of expectationReferenceKeys(row.reference, memo)) {
         await client.query(insert, [row.tenant_id, normalized, row.id])
       }
@@ -2624,11 +2736,11 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
   /** A convenience handle for one tenant: writes pin the tenant, reads need no tenant argument. */
   forTenant(tenantId: string): TenantScopedStore {
     const store: PostgresStore = this
-    const read = <T>(fn: () => Promise<T>): Promise<T> =>
+    const read = <T,>(fn: () => Promise<T>): Promise<T> =>
       this.rlsContext === undefined ? fn() : this.rlsContext.run(tenantId, fn)
     return Object.freeze({
       tenantId,
-      transaction: <T>(fn: (tx: StoreTx) => Promise<T>) => store.transaction(tenantId, fn),
+      transaction: <T,>(fn: (tx: StoreTx) => Promise<T>) => store.transaction(tenantId, fn),
       getMovement: (id: string) => store.getMovement(tenantId, id),
       listMovements: (query: Omit<MovementQuery, 'tenantId'>) => store.listMovements({ ...query, tenantId }),
       listEvents: (query: Omit<EventQuery, 'tenantId'>) => store.listEvents({ ...query, tenantId }),

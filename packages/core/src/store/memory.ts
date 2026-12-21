@@ -153,6 +153,7 @@ interface State {
   /** Dedupe key → movement id. */
   readonly movementKeys: Map<string, string>
   readonly expectations: Map<string, Expectation>
+  readonly accrualModes: Set<string>
   readonly schedules: Map<string, Schedule>
   /** (tenant, reference) → expectation id. */
   readonly expectationRefs: Map<string, string>
@@ -184,8 +185,6 @@ interface State {
   readonly journalByMovement: Map<string, readonly string[]>
   readonly refunds: Map<string, RefundLink>
   readonly valuations: Map<string, MovementValuation>
-  /** Tenant id → whether accrual posting is on. */
-  readonly accrualModes: Map<string, boolean>
   periodActions: readonly {
     readonly tenantId: string
     readonly action: 'close' | 'reopen'
@@ -217,7 +216,8 @@ function emptyState(): State {
     movementSourceRecords: new Map(),
     movementKeys: new Map(),
     expectations: new Map(),
-      schedules: new Map(),
+    accrualModes: new Set(),
+    schedules: new Map(),
     expectationRefs: new Map(),
     expectationKeys: new Map(),
     allocations: new Map(),
@@ -262,6 +262,7 @@ function cloneState(s: State): State {
     movementSourceRecords: new Map([...s.movementSourceRecords].map(([k, v]) => [k, new Set(v)])),
     movementKeys: new Map(s.movementKeys),
     expectations: new Map(s.expectations),
+    accrualModes: new Set(s.accrualModes),
     schedules: new Map(s.schedules),
     expectationRefs: new Map(s.expectationRefs),
     expectationKeys: new Map(s.expectationKeys),
@@ -359,7 +360,10 @@ abstract class MemoryReader implements StoreReader {
       (q.movementIds === undefined || q.movementIds.includes(link.creditMovementId) || q.movementIds.includes(link.refundMovementId)))
   }
 
-  async accrualGetMode(tenantId: string): Promise<boolean> { this.check(); return this.snapshot().accrualModes.get(tenantId) === true }
+  async accrualGetMode(tenantId: string): Promise<boolean> {
+    this.check()
+    return this.snapshot().accrualModes.has(tenantId)
+  }
 
   async getMovement(tenantId: string, id: string): Promise<Movement | null> {
     this.check()
@@ -733,7 +737,10 @@ abstract class MemoryReader implements StoreReader {
     for (const id of ids) {
       const e = state.journal.get(id)!
       if (e.tenantId !== q.tenantId) continue
+      if (q.entryId !== undefined && e.id !== q.entryId) continue
       if (movementIds !== null && (e.movementId === null || !movementIds.has(e.movementId))) continue
+      if (q.expectationId !== undefined && e.expectationId !== q.expectationId) continue
+      if (q.reversesEntryId !== undefined && e.reversesEntryId !== q.reversesEntryId) continue
       if (q.afterSeq !== undefined && (desc ? e.seq >= q.afterSeq : e.seq <= q.afterSeq)) continue
       if (q.effectiveFrom !== undefined && e.effectiveAt.getTime() < q.effectiveFrom.getTime()) continue
       if (q.effectiveBefore !== undefined && e.effectiveAt.getTime() >= q.effectiveBefore.getTime()) continue
@@ -1008,7 +1015,10 @@ class MemoryTx extends MemoryReader implements StoreTx {
       throw new ConstraintError('entity_unknown', `entity ${n.entityId} does not exist in this tenant`)
     }
     const k = accountEntityKey(n)
-    const record: AccountEntity = Object.freeze({ ...n, createdAt: this.now() })
+    const record: AccountEntity = Object.freeze({
+      ...n,
+      createdAt: this.now(),
+    })
     this.draft.accountEntities.set(k, record)
     return record
   }
@@ -1253,7 +1263,10 @@ class MemoryTx extends MemoryReader implements StoreTx {
     const k = key(row.tenantId, row.account)
     const existing = this.draft.watched.get(k)
     if (existing !== undefined) return existing
-    const stored: WatchedAccountRow = Object.freeze({ ...row, addedAt: copyDate(row.addedAt) })
+    const stored: WatchedAccountRow = Object.freeze({
+      ...row,
+      addedAt: copyDate(row.addedAt),
+    })
     this.draft.watched.set(k, stored)
     return stored
   }
@@ -1497,6 +1510,15 @@ class MemoryTx extends MemoryReader implements StoreTx {
     this.draft.expectationRefs.set(refKey, expectation.id)
     addReferenceKeys(this.draft, expectation)
     this.emit(expectationCreated(expectation))
+    if (await this.accrualGetMode(n.tenantId)) {
+      await this.postAccrualExpectation(
+        expectation.id,
+        n.tenantId,
+        expectation.direction,
+        expectation.amount,
+        expectation.reference,
+      )
+    }
     return expectation
   }
 
@@ -1513,6 +1535,9 @@ class MemoryTx extends MemoryReader implements StoreTx {
     this.draft.expectations.set(id, next)
     this.emit(expectationChanged(next, null))
     await closeExpiry(this, e, next.status)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(next.id, tenantId, next.direction, next.amount, next.reference)
+    }
     return next
   }
 
@@ -1535,6 +1560,9 @@ class MemoryTx extends MemoryReader implements StoreTx {
     addReferenceKeys(this.draft, next)
     this.emit(expectationAmended(next, e, reason))
     await closeExpiry(this, e, next.status, next.expiresAt)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(next.id, tenantId, next.direction, next.amount, next.reference)
+    }
     return next
   }
 
@@ -1563,7 +1591,13 @@ class MemoryTx extends MemoryReader implements StoreTx {
       e,
       this.allocationsOf('movementId', m.id),
       this.allocationsOf('expectationId', e.id),
-      refundCoverage(m, await this.listRefundLinks({tenantId:n.tenantId,movementIds:[m.id]})),
+      refundCoverage(
+        m,
+        await this.listRefundLinks({
+          tenantId: n.tenantId,
+          movementIds: [m.id],
+        }),
+      ),
     )
 
     const now = this.now()
@@ -1579,7 +1613,11 @@ class MemoryTx extends MemoryReader implements StoreTx {
       createdAt: now,
     })
     this.draft.allocations.set(allocation.id, allocation)
-    const updated: Expectation = Object.freeze({ ...e, status, updatedAt: now })
+    const updated: Expectation = Object.freeze({
+      ...e,
+      status,
+      updatedAt: now,
+    })
     this.draft.expectations.set(e.id, updated)
     if (status !== e.status) this.emit(expectationChanged(updated, allocation))
     await closeExpiry(this, e, status)
@@ -1604,7 +1642,38 @@ class MemoryTx extends MemoryReader implements StoreTx {
     assertValidNewJournalEntry(n)
     const period = await this.lockJournalPeriod(n.tenantId)
     const movement = n.movementId == null ? null : this.movement(n.tenantId, n.movementId)
-    const existing = movement === null ? [] : await this.listJournalEntries({ tenantId: n.tenantId, movementId: movement.id })
+    if (n.reversesEntryId != null) {
+      const [target] = await this.listJournalEntries({
+        tenantId: n.tenantId,
+        entryId: n.reversesEntryId,
+      })
+      if (target === undefined) throw new NotFoundError('journal_entry', n.reversesEntryId)
+      if (target.kind !== 'manual' || target.reversesEntryId !== null) {
+        throw new ValidationError('reversesEntryId', 'only unreversed manual entries can be reversed')
+      }
+      if (
+        (
+          await this.listJournalEntries({
+            tenantId: n.tenantId,
+            reversesEntryId: n.reversesEntryId,
+          })
+        ).length > 0
+      ) {
+        throw new ConstraintError('journal_already_reversed', `journal entry ${target.id} has already been reversed`)
+      }
+    }
+    const existing =
+      movement !== null
+        ? await this.listJournalEntries({
+            tenantId: n.tenantId,
+            movementId: movement.id,
+          })
+        : n.expectationId == null
+          ? []
+          : await this.listJournalEntries({
+              tenantId: n.tenantId,
+              expectationId: n.expectationId,
+            })
     const now = this.now()
     const entryToPost = { ...n, effectiveAt: n.effectiveAt ?? now }
     checkJournalEntry(entryToPost, movement, existing, period?.through ?? null)
@@ -1615,28 +1684,35 @@ class MemoryTx extends MemoryReader implements StoreTx {
         if (x === undefined || x.tenantId !== n.tenantId) throw new NotFoundError('exception', line.exceptionId)
       }
     }
+    if (n.expectationId != null) this.expectation(n.tenantId, n.expectationId)
     const entry: JournalEntry = Object.freeze({
       id: this.ids(),
       tenantId: n.tenantId,
       seq: ++this.draft.journalSeq,
       movementId: movement?.id ?? null,
+      expectationId: n.expectationId ?? null,
+      reversesEntryId: n.reversesEntryId ?? null,
       postingNo: n.postingNo ?? null,
       kind: n.kind,
       effectiveAt: copyDate(entryToPost.effectiveAt),
       postedAt: now,
       description: n.description,
       lines: Object.freeze(
-        n.lines.map((l) =>
-          Object.freeze({
+        n.lines.map((l) => {
+          const dimensions =
+            l.dimensions ??
+            (l.expectationId == null ? null : { ...this.expectation(n.tenantId, l.expectationId).metadata })
+          return Object.freeze({
             account: l.account,
             entityId: l.entityId ?? movement?.entityId ?? null,
+            dimensions: dimensions === null ? null : Object.freeze({ ...dimensions }),
             role: l.role,
             side: l.side,
             amount: l.amount,
             expectationId: l.expectationId ?? null,
             exceptionId: l.exceptionId ?? null,
-          }),
-        ),
+          })
+        }),
       ),
     })
     this.draft.journal.set(entry.id, entry)
@@ -1693,16 +1769,29 @@ class MemoryTx extends MemoryReader implements StoreTx {
     await postAccrual(this, expectationId, tenantId, direction, amount, reference)
   }
 
+  async accrualSetMode(tenantId: string, active: boolean): Promise<void> {
+    this.check()
+    if (active) this.draft.accrualModes.add(tenantId)
+    else this.draft.accrualModes.delete(tenantId)
+  }
+
   async linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink> {
     this.check()
-    const [existing] = await this.listRefundLinks({tenantId,refundMovementId})
+    const [existing] = await this.listRefundLinks({
+      tenantId,
+      refundMovementId,
+    })
     if (existing) {
       if (existing.creditMovementId !== creditMovementId) throw new ConstraintError('refund_invalid','refund already linked to another credit')
       return existing
     }
-    const parts = await refundParts(this,tenantId,creditMovementId,refundMovementId)
-    const link = Object.freeze({id:this.ids(),...parts,createdAt:this.now()})
-    this.draft.refunds.set(link.id,link)
+    const parts = await refundParts(this, tenantId, creditMovementId, refundMovementId)
+    const link = Object.freeze({
+      id: this.ids(),
+      ...parts,
+      createdAt: this.now(),
+    })
+    this.draft.refunds.set(link.id, link)
     return link
   }
 
@@ -1846,8 +1935,15 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
     const list = this.exportBatches.get(k) ?? []
     if (list.some((b) => b.number === batch.number)) return null
     const { tenantId: _tenant, ...rest } = batch
-    const stored: ExportBatch = { ...rest, totals: { ...batch.totals }, createdAt: this.now() }
-    this.exportBatches.set(k, [...list, stored].sort((a, b) => a.number - b.number))
+    const stored: ExportBatch = {
+      ...rest,
+      totals: { ...batch.totals },
+      createdAt: this.now(),
+    }
+    this.exportBatches.set(
+      k,
+      [...list, stored].sort((a, b) => a.number - b.number),
+    )
     return { ...stored, totals: { ...stored.totals } }
   }
 

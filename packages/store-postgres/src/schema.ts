@@ -145,6 +145,7 @@ const CURRENT_LINE_ROLES = list([
   'other',
 ])
 const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+const ACCRUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening', 'accrual'])
 const EVENT_TYPES = list([
   'movement.decided',
   'expectation.partially_paid',
@@ -1038,6 +1039,14 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     CREATE INDEX movement_source_records_tenant ON ${s}.movement_source_records(tenant_id,movement_id);
     ${rlsPolicySql(s, RLS_TENANT_SETTING, ['source_records', 'movement_source_records'])}
   `,
+  (s) => `
+    -- Each network label is pinned to one chain, shared by all tenants (#167).
+    CREATE TABLE ${s}.networks (
+      label      text PRIMARY KEY,
+      passphrase text NOT NULL,
+      pinned_at  timestamptz NOT NULL
+    );
+  `,
   // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
   // Existing keys get NULL in each: they never expire and use the server's default rate.
   (s) => `
@@ -1049,13 +1058,57 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
   (s) => `
     CREATE INDEX IF NOT EXISTS movements_memo_value ON ${s}.movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
     CREATE INDEX IF NOT EXISTS movements_memo_text ON ${s}.movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  `,
   (s) => `
-    -- Each network label is pinned to one chain, shared by all tenants (#167).
-    CREATE TABLE ${s}.networks (
-      label      text PRIMARY KEY,
-      passphrase text NOT NULL,
-      pinned_at  timestamptz NOT NULL
-    );
+    ALTER TABLE ${s}.journal_entries ADD COLUMN IF NOT EXISTS expectation_id text REFERENCES ${s}.expectations (id);
+    DO $do$
+    DECLARE c text;
+    BEGIN
+      FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = '${s}.journal_entries'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%movement_id IS NULL%'
+      LOOP
+        EXECUTE format('ALTER TABLE ${s}.journal_entries DROP CONSTRAINT %I', c);
+      END LOOP;
+    END $do$;
+    ALTER TABLE ${s}.journal_entries
+      ADD CONSTRAINT journal_entries_posting_pair_check CHECK (
+        (movement_id IS NOT NULL AND expectation_id IS NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NOT NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NULL AND posting_no IS NULL)
+      );
+    ALTER TABLE ${s}.journal_entries DROP CONSTRAINT journal_entries_kind_check;
+    ALTER TABLE ${s}.journal_entries ADD CONSTRAINT journal_entries_kind_check CHECK (kind IN (${ACCRUAL_ENTRY_KINDS}));
+    ALTER TABLE ${s}.journal_entries DISABLE TRIGGER journal_entries_append_only;
+    CREATE TEMP TABLE legacy_accrual_entries AS
+      SELECT grouped.id, grouped.expectation_id,
+             row_number() OVER (PARTITION BY grouped.tenant_id, grouped.expectation_id ORDER BY grouped.seq) AS posting_no
+        FROM (
+          SELECT e.id, e.tenant_id, e.seq, min(l.expectation_id) AS expectation_id
+            FROM ${s}.journal_entries e
+            JOIN ${s}.journal_lines l ON l.entry_id = e.id
+           WHERE e.kind = 'manual'
+             AND e.description LIKE 'Accrual for expectation %'
+             AND l.expectation_id IS NOT NULL
+           GROUP BY e.id, e.tenant_id, e.seq
+        ) grouped;
+    UPDATE ${s}.journal_entries e
+       SET expectation_id = legacy.expectation_id, posting_no = legacy.posting_no, kind = 'accrual'
+      FROM legacy_accrual_entries legacy
+     WHERE e.id = legacy.id;
+    DROP TABLE legacy_accrual_entries;
+    ALTER TABLE ${s}.journal_entries ENABLE TRIGGER journal_entries_append_only;
+    CREATE UNIQUE INDEX IF NOT EXISTS journal_entries_expectation_posting_unique
+      ON ${s}.journal_entries (tenant_id, expectation_id, posting_no) WHERE expectation_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq) WHERE expectation_id IS NOT NULL;
+  `,
+  // Reversal links and frozen dimension snapshots (issues #216, #217).
+  (s) => `
+    ALTER TABLE ${s}.journal_entries ADD COLUMN IF NOT EXISTS reverses_entry_id text REFERENCES ${s}.journal_entries (id);
+    CREATE UNIQUE INDEX IF NOT EXISTS journal_entries_reversal ON ${s}.journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
+    ALTER TABLE ${s}.journal_lines ADD COLUMN IF NOT EXISTS dimensions jsonb;
   `,
 ]
 

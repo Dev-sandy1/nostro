@@ -84,6 +84,7 @@ Options:
   --account <code>     Account code (ledger, gains)
   --asset <id>         Asset id, e.g. "native" or "USDC:GA5Z..." (ledger, gains)
   --entity <id>        Only lines belonging to this entity
+  --by <dimension>     trial-balance: split every account by this dimension's value
   --consolidated       Eliminate matched due-to/due-from between entities (trial-balance, balance-sheet)
   --from <date>        Period start, inclusive (ledger, income, gains)
   --to <date>          Period end, exclusive (ledger, income, gains)
@@ -99,6 +100,7 @@ ${COMMON_HELP}`,
     account: { type: 'string' },
     asset: { type: 'string' },
     entity: { type: 'string' },
+    by: { type: 'string' },
     consolidated: { type: 'boolean' },
     from: { type: 'string' },
     to: { type: 'string' },
@@ -116,6 +118,7 @@ ${COMMON_HELP}`,
 
     if (sub === 'trial-balance') {
       const asOf = date(args, 'as-of')
+      const by = string(args, 'by')
       const consolidated = flag(args, 'consolidated')
       refuseConsolidatedWithEntity(entityId, consolidated)
       return withStore(args, io, async (store) => {
@@ -126,6 +129,7 @@ ${COMMON_HELP}`,
           ...(knownAt !== undefined ? { knownAt } : {}),
           ...(entityId === undefined ? {} : { entityId }),
           ...(consolidated ? { consolidated } : {}),
+          ...(by === undefined ? {} : { by }),
         })
         if (isJson) {
           await write(io.stdout, json({
@@ -135,6 +139,7 @@ ${COMMON_HELP}`,
             assetTotals: report.assetTotals.map(t => ({ asset: t.asset, net: t.net.toString() })),
             lines: report.lines.map(l => ({
               account: l.account,
+              ...(by === undefined ? {} : { dimension: l.dimension ?? '' }),
               asset: l.asset,
               totalDebits: l.totalDebits.toString(),
               totalCredits: l.totalCredits.toString(),
@@ -142,10 +147,15 @@ ${COMMON_HELP}`,
             })),
           }))
         } else {
-          const rows: string[][] = [['Account', 'Asset', 'Debits', 'Credits', 'Net']]
+          const rows: string[][] = [
+            by === undefined
+              ? ['Account', 'Asset', 'Debits', 'Credits', 'Net']
+              : ['Account', 'Dimension', 'Asset', 'Debits', 'Credits', 'Net'],
+          ]
           for (const l of report.lines) {
             rows.push([
               l.account,
+              ...(by === undefined ? [] : [l.dimension ?? '']),
               shortAsset(l.asset),
               fmt(l.totalDebits, l.decimals),
               fmt(l.totalCredits, l.decimals),

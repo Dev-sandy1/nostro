@@ -75,6 +75,7 @@ const CURRENT_LINE_ROLES = list([
   'other',
 ])
 const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+const ACCRUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening', 'accrual'])
 const EVENT_TYPES = list([
   'movement.decided',
   'expectation.partially_paid',
@@ -788,6 +789,11 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
       CONSTRAINT movement_source_records_record_fk FOREIGN KEY (source_record_id) REFERENCES ${s}.source_records(id)
     )${ENGINE}`,
   ],
+  (s) => [
+    `CREATE TABLE ${s}.networks (
+      label ${T} NOT NULL PRIMARY KEY, passphrase TEXT NOT NULL, pinned_at ${TIME} NOT NULL
+    )${ENGINE}`,
+  ],
   // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
   // Existing keys get NULL in each: they never expire and use the server's default rate.
   (s) => [
@@ -800,10 +806,55 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
   (s) => [
     `CREATE INDEX movements_memo_value ON ${s}.movements (tenant_id, memo_value)`,
     `CREATE INDEX movements_memo_text ON ${s}.movements (tenant_id, memo_text(28))`,
+  ],
   (s) => [
-    `CREATE TABLE ${s}.networks (
-      label ${T} NOT NULL PRIMARY KEY, passphrase TEXT NOT NULL, pinned_at ${TIME} NOT NULL
-    )${ENGINE}`,
+    `ALTER TABLE ${s}.journal_entries
+       ADD COLUMN expectation_id ${T} REFERENCES ${s}.expectations (id) AFTER movement_id,
+       DROP CHECK journal_entries_posting_pair_check,
+       ADD CONSTRAINT journal_entries_posting_pair_check CHECK (
+         (movement_id IS NOT NULL AND expectation_id IS NULL AND posting_no IS NOT NULL) OR
+         (movement_id IS NULL AND expectation_id IS NOT NULL AND posting_no IS NOT NULL) OR
+         (movement_id IS NULL AND expectation_id IS NULL AND posting_no IS NULL)
+       ),
+       DROP CHECK journal_entries_kind_check,
+       ADD CONSTRAINT journal_entries_kind_check CHECK (kind IN (${ACCRUAL_ENTRY_KINDS})),
+       ADD CONSTRAINT journal_entries_expectation_posting_unique UNIQUE (tenant_id, expectation_id, posting_no)`,
+    `DROP TRIGGER ${s}.journal_entries_append_only_u`,
+    `DROP TRIGGER ${s}.journal_entries_append_only_d`,
+    `CREATE TEMPORARY TABLE legacy_accrual_entries AS
+       SELECT grouped.id, grouped.expectation_id,
+            ROW_NUMBER() OVER (PARTITION BY grouped.tenant_id, grouped.expectation_id ORDER BY grouped.seq) AS posting_no
+        FROM (
+          SELECT e.id, e.tenant_id, e.seq, MIN(l.expectation_id) AS expectation_id
+           FROM ${s}.journal_entries e
+           JOIN ${s}.journal_lines l ON l.entry_id = e.id
+          WHERE e.kind = 'manual'
+            AND e.description LIKE 'Accrual for expectation %'
+            AND l.expectation_id IS NOT NULL
+          GROUP BY e.id, e.tenant_id, e.seq
+        ) grouped`,
+    `UPDATE ${s}.journal_entries e
+       JOIN legacy_accrual_entries legacy ON legacy.id = e.id
+        SET e.expectation_id = legacy.expectation_id, e.posting_no = legacy.posting_no, e.kind = 'accrual'`,
+    `DROP TEMPORARY TABLE legacy_accrual_entries`,
+    `CREATE TRIGGER journal_entries_append_only_u BEFORE UPDATE ON ${s}.journal_entries
+       FOR EACH ROW BEGIN
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the journal is append-only';
+       END`,
+    // Keep main's tenant removal check: removeTenant may delete this tenant's entries.
+    `CREATE TRIGGER journal_entries_append_only_d BEFORE DELETE ON ${s}.journal_entries
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the journal is append-only';
+         END IF;
+       END`,
+    `CREATE INDEX journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq)`,
+  ],
+  // Reversal links and frozen dimension snapshots (issues #216, #217).
+  (s) => [
+    `ALTER TABLE ${s}.journal_entries ADD COLUMN reverses_entry_id ${T} NULL REFERENCES ${s}.journal_entries (id)`,
+    `ALTER TABLE ${s}.journal_entries ADD CONSTRAINT journal_entries_reversal UNIQUE (tenant_id, reverses_entry_id)`,
+    `ALTER TABLE ${s}.journal_lines ADD COLUMN dimensions JSON NULL`,
   ],
 ]
 

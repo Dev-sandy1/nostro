@@ -173,7 +173,12 @@ async function journaled(): Promise<string> {
       description: 'Received 10 XLM',
       lines: [
         { account: 'cash', role: 'cash', side: 'debit', amount: m.amount },
-        { account: 'unapplied', role: 'unapplied', side: 'credit', amount: m.amount },
+        {
+          account: 'unapplied',
+          role: 'unapplied',
+          side: 'credit',
+          amount: m.amount,
+        },
       ],
     }),
   )
@@ -223,7 +228,11 @@ function rawEntry(db: Database.Database, id: string, lines: readonly RawLine[], 
   }
 }
 
-function movementOf(db: Database.Database): { id: string; asset: string; decimals: number } {
+function movementOf(db: Database.Database): {
+  id: string
+  asset: string
+  decimals: number
+} {
   return db.prepare('SELECT id, asset, decimals FROM movements LIMIT 1').get() as {
     id: string
     asset: string
@@ -356,15 +365,62 @@ describe('SqliteStore', () => {
   it('migrates idempotently and records the schema version', async () => {
     const filename = freshFile()
     const store = new SqliteStore({ filename })
-    expect(await store.schemaVersion()).toEqual({ current: 0, latest: MIGRATIONS.length })
+    expect(await store.schemaVersion()).toEqual({
+      current: 0,
+      latest: MIGRATIONS.length,
+    })
     await store.migrate()
     await store.migrate()
-    expect(await store.schemaVersion()).toEqual({ current: MIGRATIONS.length, latest: MIGRATIONS.length })
+    expect(await store.schemaVersion()).toEqual({
+      current: MIGRATIONS.length,
+      latest: MIGRATIONS.length,
+    })
     await store.close()
     const db = new Database(filename, { readonly: true })
     expect(db.pragma('user_version', { simple: true })).toBe(MIGRATIONS.length)
     expect(db.pragma('journal_mode', { simple: true })).toBe('wal')
     db.close()
+  })
+
+  it('backfills legacy manual accruals with expectation identity and posting number', async () => {
+    const filename = freshFile()
+    const db = new Database(filename)
+    registerJournalFunctions(db)
+    // Stop just before the migration that gives accrual entries their identity.
+    const accrualMigration = MIGRATIONS.findIndex((m) => m.includes('journal_entries_accrual'))
+    for (const migration of MIGRATIONS.slice(0, accrualMigration)) db.exec(migration)
+    db.exec('BEGIN IMMEDIATE')
+    db.prepare(
+      `INSERT INTO expectations (
+         id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
+         memo_type, memo_value, memo_text, payers, due_at, expires_at, status, cancel_reason, metadata, created_at, updated_at
+       ) VALUES ('e1', 't', 'INV-1', 'G', 'credit', 'native', 7, '100000000', NULL,
+                 NULL, NULL, NULL, '[]', NULL, NULL, 'open', NULL, '{}', 0, 0)`,
+    ).run()
+    db.prepare(
+      `INSERT INTO journal_lines (entry_id, line_no, tenant_id, account, role, side, asset, decimals, amount, expectation_id)
+       VALUES ('legacy-accrual', 1, 't', 'assets:receivable', 'receivable', 'debit', 'native', 7, '100000000', 'e1'),
+              ('legacy-accrual', 2, 't', 'income:uncategorized', 'uncategorized_income', 'credit', 'native', 7, '100000000', 'e1')`,
+    ).run()
+    db.prepare(
+      `INSERT INTO journal_entries (id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description)
+       VALUES ('legacy-accrual', 't', NULL, NULL, 'manual', 0, 0, 'Accrual for expectation e1')`,
+    ).run()
+    db.exec('COMMIT')
+    db.pragma(`user_version = ${accrualMigration}`)
+    db.close()
+
+    const store = await freshStore(filename)
+    const [entry] = await store.listJournalEntries({
+      tenantId: 't',
+      expectationId: 'e1',
+    })
+    expect(entry).toMatchObject({
+      kind: 'accrual',
+      expectationId: 'e1',
+      postingNo: 1,
+    })
+    await store.close()
   })
 
   it('keeps amounts exact beyond 64 bits', async () => {
@@ -445,7 +501,14 @@ describe('SqliteStore', () => {
     db.pragma('user_version = 1')
     db.close()
     const upgraded = await freshStore(filename)
-    expect(await upgraded.getCursor({ tenantId: 't', network: 'n', source: 's', account: 'a' })).toBe('kept')
+    expect(
+      await upgraded.getCursor({
+        tenantId: 't',
+        network: 'n',
+        source: 's',
+        account: 'a',
+      }),
+    ).toBe('kept')
     expect(await upgraded.listJournalEntries({ tenantId: 't' })).toEqual([])
     expect(await upgraded.listEvents({ tenantId: 't' })).toEqual([])
     await upgraded.close()
@@ -464,7 +527,10 @@ describe('SqliteStore', () => {
     v6.close()
 
     const store = await freshStore(filename)
-    expect(await store.schemaVersion()).toEqual({ current: MIGRATIONS.length, latest: MIGRATIONS.length })
+    expect(await store.schemaVersion()).toEqual({
+      current: MIGRATIONS.length,
+      latest: MIGRATIONS.length,
+    })
     expect((await doctor({ store, tenantId: 't' })).findings).toEqual([
       expect.objectContaining({ code: 'muxed_id_duplicate' }),
     ])
@@ -528,7 +594,14 @@ describe('SqliteStore', () => {
     const a = await freshStore(filename)
     const b = new SqliteStore({ filename })
     await a.transaction((tx) => tx.setCursor({ tenantId: 't', network: 'n', source: 's', account: 'x' }, '42'))
-    expect(await b.getCursor({ tenantId: 't', network: 'n', source: 's', account: 'x' })).toBe('42')
+    expect(
+      await b.getCursor({
+        tenantId: 't',
+        network: 'n',
+        source: 's',
+        account: 'x',
+      }),
+    ).toBe('42')
     await a.close()
     await b.close()
   })
@@ -573,8 +646,20 @@ describe('SqliteStore', () => {
         db,
         'raw-cash',
         [
-          { side: 'credit', amount: '5', role: 'cash', asset: m.asset, decimals: m.decimals },
-          { side: 'debit', amount: '5', role: 'unapplied', asset: m.asset, decimals: m.decimals },
+          {
+            side: 'credit',
+            amount: '5',
+            role: 'cash',
+            asset: m.asset,
+            decimals: m.decimals,
+          },
+          {
+            side: 'debit',
+            amount: '5',
+            role: 'unapplied',
+            asset: m.asset,
+            decimals: m.decimals,
+          },
         ],
         m.id,
       ),
@@ -598,7 +683,10 @@ describe('SqliteStore', () => {
     const filename = freshFile()
     legacyJournal(filename, true)
     const store = await freshStore(filename)
-    expect(await store.schemaVersion()).toEqual({ current: MIGRATIONS.length, latest: MIGRATIONS.length })
+    expect(await store.schemaVersion()).toEqual({
+      current: MIGRATIONS.length,
+      latest: MIGRATIONS.length,
+    })
     expect((await store.listJournalEntries({ tenantId: 't' })).map((e) => e.id)).toEqual(['legacy'])
     await store.close()
   })

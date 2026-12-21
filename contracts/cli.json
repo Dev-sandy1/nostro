@@ -1,6 +1,40 @@
 {
   "commands": [
     {
+      "name": "accrual",
+      "options": {
+        "api": {
+          "type": "string"
+        },
+        "backfill": {
+          "type": "boolean"
+        },
+        "config": {
+          "type": "string"
+        },
+        "db": {
+          "type": "string"
+        },
+        "help": {
+          "short": "h",
+          "type": "boolean"
+        },
+        "json": {
+          "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        }
+      },
+      "summary": "Turn expectation accruals on or off",
+      "supportsJson": true,
+      "supportsJsonl": false,
+      "usage": "<on|off|status> [--backfill] [options]"
+    },
+    {
       "name": "amend",
       "options": {
         "amount": {
@@ -676,6 +710,10 @@
         "destination": {
           "type": "string"
         },
+        "dimension": {
+          "multiple": true,
+          "type": "string"
+        },
         "entity": {
           "type": "string"
         },
@@ -754,6 +792,10 @@
         "json": {
           "type": "boolean"
         },
+        "map": {
+          "multiple": true,
+          "type": "string"
+        },
         "profile": {
           "type": "string"
         },
@@ -828,6 +870,9 @@
         "effective-at": {
           "type": "string"
         },
+        "entity": {
+          "type": "string"
+        },
         "help": {
           "short": "h",
           "type": "boolean"
@@ -861,10 +906,10 @@
           "type": "string"
         }
       },
-      "summary": "Post manual journal entries",
+      "summary": "Post, reverse and show manual journal entries",
       "supportsJson": true,
       "supportsJsonl": false,
-      "usage": "<post> [options]"
+      "usage": "<post|reverse|show> [options]"
     },
     {
       "name": "keys",
@@ -1422,6 +1467,9 @@
           "type": "string"
         },
         "buckets": {
+          "type": "string"
+        },
+        "by": {
           "type": "string"
         },
         "config": {
