@@ -348,14 +348,48 @@ export function assertValidNewJournalEntry(e: NewJournalEntry): void {
       `must be one of ${JOURNAL_ENTRY_KINDS.join(", ")}`,
     );
   }
-  text("description", e.description, 500);
-  if (e.effectiveAt !== undefined) date("effectiveAt", e.effectiveAt);
-  if (e.movementId != null) text("movementId", e.movementId);
-  if ((e.movementId == null) !== (e.postingNo == null)) {
+  text('description', e.description, 500)
+  if (e.effectiveAt !== undefined) date('effectiveAt', e.effectiveAt)
+  if (e.movementId != null) text('movementId', e.movementId)
+  if (e.expectationId != null) text('expectationId', e.expectationId)
+  if (e.reversesEntryId != null) text('reversesEntryId', e.reversesEntryId)
+  const hasMovement = e.movementId != null
+  const hasExpectation = e.expectationId != null
+  if (hasMovement && hasExpectation) {
     throw new ValidationError(
-      "postingNo",
-      "is required with a movementId, and only then",
-    );
+      'expectationId',
+      'cannot be combined with movementId',
+    )
+  }
+  if (
+    e.kind === 'accrual' &&
+    (!hasExpectation || hasMovement || e.postingNo == null)
+  ) {
+    throw new ValidationError(
+      'expectationId',
+      'an accrual needs an expectationId and postingNo',
+    )
+  }
+  if (e.kind !== 'accrual' && hasExpectation) {
+    throw new ValidationError(
+      'expectationId',
+      'is only allowed for accrual entries',
+    )
+  }
+  if (
+    e.reversesEntryId != null &&
+    (e.kind !== 'manual' || hasMovement || hasExpectation)
+  ) {
+    throw new ValidationError(
+      'reversesEntryId',
+      'is only allowed for manual entries',
+    )
+  }
+  if ((hasMovement || hasExpectation) !== (e.postingNo != null)) {
+    throw new ValidationError(
+      'postingNo',
+      'is required with a movementId or accrual expectationId, and only then',
+    )
   }
   if (
     e.postingNo != null &&
@@ -368,8 +402,23 @@ export function assertValidNewJournalEntry(e: NewJournalEntry): void {
   }
   const decimals = new Map<string, number>();
   e.lines.forEach((line, i) => {
-    text(`lines[${i}].account`, line.account);
-    if (line.entityId != null) text(`lines[${i}].entityId`, line.entityId, 100);
+    text(`lines[${i}].account`, line.account)
+    if (line.entityId != null) text(`lines[${i}].entityId`, line.entityId, 100)
+    if (line.dimensions != null) {
+      if (
+        typeof line.dimensions !== 'object' ||
+        Array.isArray(line.dimensions)
+      ) {
+        throw new ValidationError(
+          `lines[${i}].dimensions`,
+          'must be an object of string keys and values',
+        )
+      }
+      for (const [key, value] of Object.entries(line.dimensions)) {
+        text(`lines[${i}].dimensions.${key}`, key, 1024)
+        text(`lines[${i}].dimensions.${key}`, value, 1024)
+      }
+    }
     if (!LINE_ROLES.includes(line.role)) {
       throw new ValidationError(
         `lines[${i}].role`,

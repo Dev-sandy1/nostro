@@ -49,6 +49,8 @@ export class FakeHorizon {
   /** Oldest ledger whose history is still kept. 0 means no retention window. */
   elderLedger = 0
   gone = new Set<string>()
+  /** The `network_passphrase` GET / answers with; unset leaves it out, as older fakes did. */
+  passphrase: string | undefined = undefined
   tradeAggregations: {
     base_asset_type?: string
     counter_asset_type?: string
@@ -90,6 +92,7 @@ export class FakeHorizon {
         history_elder_ledger: this.elderLedger,
         history_latest_ledger: this.latestLedger,
         ingest_latest_ledger: this.latestLedger,
+        ...(this.passphrase === undefined ? {} : { network_passphrase: this.passphrase }),
       })
     }
     if ((m = url.pathname.match(/^\/accounts\/(\w+)$/))) {

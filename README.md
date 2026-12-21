@@ -51,8 +51,11 @@ That code is wrong in at least six ways, and every one of them is a real inciden
 - A restart that re-reads from an older cursor re-applies payments it had already applied.
 
 [examples/before-after](./examples/before-after) runs a careful version of this code and nostro over
-the same payments, and shows what each concludes. [examples/invoicing](./examples/invoicing) is a
-small web app that creates invoices, settles them from signed webhooks, and shows the full flow.
+the same payments, and shows what each concludes. [examples/invoicing](./examples/invoicing) is an
+invoicing app that runs beside `nostro serve` as its own process: it creates invoices over the HTTP
+API, shows the payer the memo and `M...` address to use, and settles invoices from signed webhooks,
+kept in its own SQLite file. `npm start` runs it offline against recorded Horizon responses, or
+against testnet.
 
 nostro is the layer that gets this right once, so each product doesn't re-derive it badly.
 
@@ -152,6 +155,8 @@ nostro expect INV-1042 --account G... --amount 25    # record what you are owed
 nostro reconcile                                     # decide every pending movement, and post it
 nostro exceptions                                    # what needs a person, and why
 nostro resolve <id> --apply INV-1042 --note "..."    # that payment was for this invoice
+nostro show <transaction hash>                       # find the payment a customer tells you about
+nostro movements --memo INV-1042                     # or by memo, payer (--payer) or date (--from/--to)
 nostro doctor --attest --account G...                # check the books, and the balances on chain
 nostro export --output journal.csv                   # the journal, a row per line
 ```
@@ -170,6 +175,7 @@ decision to a URL as a signed webhook ([docs/webhooks.md](./docs/webhooks.md)). 
 in the same transaction as the decisions they announce, so a webhook never reports a payment that
 rolled back, and none is lost to a crash. [examples/docker-compose](./examples/docker-compose) runs
 it with PostgreSQL and a receiver that verifies every signature; the `Dockerfile` builds the image.
+For day-to-day operation, upgrades, backups, and key rotation, see [docs/operations.md](./docs/operations.md).
 
 ## What it does
 

@@ -7,17 +7,21 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { JournalQuery, Movement, NewJournalEntry, NewJournalLine, NewMovement, Store } from '@nostro-labs/nostro'
-import { agingReport, costBasis, valueMovements, MapPriceSource, NATIVE, cursorAfterLedger, openAccount, reconcile, postManualEntry, Money, NotFoundError, ValidationError, asset, closePeriod, doctor, postMovement, reopenPeriod } from '@nostro-labs/nostro'
+import { agingReport, balanceSheet, costBasis, intercompanyReport, trialBalance, valueMovements, MapPriceSource, NATIVE, cursorAfterLedger, openAccount, reconcile, postManualEntry, Money, NotFoundError, ValidationError, asset, closePeriod, doctor, postMovement, reopenPeriod, checkPeriod } from '@nostro-labs/nostro'
 import type { ConformanceOptions } from './contract.js'
 import { assertContractVersion } from './contract.js'
 
 const T = 'tenant-a'
 const T2 = 'tenant-b'
 const ACCOUNT = `G${'A'.repeat(55)}`
+const OTHER_ACCOUNT = `G${'C'.repeat(55)}`
 const USDC = asset('USDC', 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
 const usdc = (v: string) => Money.parse(v, USDC)
 const CASH = `assets:stellar:testnet:${ACCOUNT}`
-const constraint = (name: string) => ({ name: 'ConstraintError', constraint: name })
+const constraint = (name: string) => ({
+  name: 'ConstraintError',
+  constraint: name,
+})
 
 let counter = 0
 
@@ -103,8 +107,14 @@ export function describeJournalConformance(
 
     it('posts mints, burns and clawbacks by kind with cash untouched by reclasses', async () => {
       const mint = await movement(usdc('10'), T, { kind: 'mint' })
-      const burn = await movement(usdc('5'), T, { kind: 'burn', direction: 'debit' })
-      const clawback = await movement(usdc('2'), T, { kind: 'clawback', direction: 'debit' })
+      const burn = await movement(usdc('5'), T, {
+        kind: 'burn',
+        direction: 'debit',
+      })
+      const clawback = await movement(usdc('2'), T, {
+        kind: 'clawback',
+        direction: 'debit',
+      })
       const report = await reconcile({ store, tenantId: T })
       expect(report.ignored).toBe(1)
       const byMovement = new Map(
@@ -115,6 +125,147 @@ export function describeJournalConformance(
       expect(roles(burn.id)).toEqual([['cash', 'credit'], ['redemption_payable', 'debit']])
       expect(roles(clawback.id)).toEqual([['cash', 'credit'], ['clawback', 'debit']])
       expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+    })
+
+    it('keeps accruals aligned with expectation creation, amendment, and cancellation', async () => {
+      await store.transaction((tx) => tx.accrualSetMode(T, true))
+      const invoice = await store.transaction((tx) =>
+        tx.insertExpectation({
+          tenantId: T,
+          reference: 'ACCRUAL-1',
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+      )
+      const balance = async () =>
+        (
+          await store.listJournalEntries({
+            tenantId: T,
+            expectationId: invoice.id,
+          })
+        )
+          .flatMap((entry) => entry.lines)
+          .filter((line) => line.role === 'receivable')
+          .reduce((sum, line) => sum + (line.side === 'debit' ? line.amount.raw : -line.amount.raw), 0n)
+
+      expect(await balance()).toBe(100_000_000n)
+      await store.transaction((tx) => tx.amendExpectation(T, invoice.id, { amount: usdc('12') }, 'corrected amount'))
+      expect(await balance()).toBe(120_000_000n)
+      await store.transaction((tx) => tx.cancelExpectation(T, invoice.id, 'cancelled'))
+      expect(await balance()).toBe(0n)
+      expect(
+        (
+          await store.listJournalEntries({
+            tenantId: T,
+            expectationId: invoice.id,
+          })
+        ).map((entry) => [entry.kind, entry.postingNo]),
+      ).toEqual([
+        ['accrual', 1],
+        ['accrual', 2],
+        ['accrual', 3],
+      ])
+
+      await store.transaction((tx) => tx.accrualSetMode(T, false))
+      const inactive = await store.transaction((tx) =>
+        tx.insertExpectation({
+          tenantId: T,
+          reference: 'ACCRUAL-OFF',
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+      )
+      expect(
+        await store.listJournalEntries({
+          tenantId: T,
+          expectationId: inactive.id,
+        }),
+      ).toEqual([])
+      expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+    })
+
+    it('keeps the receivable accrual balanced after a refunded payment', async () => {
+      await store.transaction((tx) => tx.accrualSetMode(T, true))
+      const invoice = await store.transaction((tx) =>
+        tx.insertExpectation({
+          tenantId: T,
+          reference: 'ACCRUAL-REFUND',
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+      )
+      const creditHash = 'a'.repeat(64)
+      const [credit] = await store
+        .transaction((tx) =>
+          tx.insertMovements([
+            {
+              tenantId: T,
+              network: 'testnet',
+              source: 'horizon',
+              externalId: 'accrual-refund-credit',
+              account: ACCOUNT,
+              direction: 'credit',
+              kind: 'transfer',
+              amount: usdc('10'),
+              memo: { type: 'text', value: 'ACCRUAL-REFUND' },
+              txHash: creditHash,
+              ledger: 2000,
+              occurredAt: new Date('2026-10-05T12:00:00Z'),
+            },
+          ]),
+        )
+        .then((result) => result.inserted)
+      await reconcile({ store, tenantId: T })
+      await store.transaction((tx) =>
+        tx.insertMovements([
+          {
+            tenantId: T,
+            network: 'testnet',
+            source: 'horizon',
+            externalId: 'accrual-refund-debit',
+            account: ACCOUNT,
+            direction: 'debit',
+            kind: 'transfer',
+            amount: usdc('4'),
+            memo: { type: 'return', value: creditHash },
+            txHash: 'b'.repeat(64),
+            ledger: 2001,
+            occurredAt: new Date('2026-10-06T12:00:00Z'),
+          },
+        ]),
+      )
+      await reconcile({ store, tenantId: T })
+
+      const receivable = (await store.listJournalEntries({ tenantId: T }))
+        .flatMap((entry) => entry.lines)
+        .filter((line) => line.role === 'receivable' && line.expectationId === invoice.id)
+        .reduce((sum, line) => sum + (line.side === 'debit' ? line.amount.raw : -line.amount.raw), 0n)
+      expect(receivable).toBe(0n)
+      expect((await store.getMovement(T, credit!.id))!.disposition).toBe('allocated')
+      expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+    })
+
+    it('dates a late accrual at the first open instant', async () => {
+      await closePeriod({
+        store,
+        tenantId: T,
+        through: new Date('2099-12-31T23:59:59.999Z'),
+        note: 'closed before accrual',
+      })
+      await store.transaction((tx) => tx.accrualSetMode(T, true))
+      const invoice = await store.transaction((tx) =>
+        tx.insertExpectation({
+          tenantId: T,
+          reference: 'ACCRUAL-CLOSED',
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+      )
+      const [entry] = await store.listJournalEntries({
+        tenantId: T,
+        expectationId: invoice.id,
+      })
+      expect(entry!.effectiveAt.toISOString()).toBe('2100-01-01T00:00:00.000Z')
     })
 
     it('opens an account and seeds both Horizon cursors after the opening ledger', async () => {
@@ -134,11 +285,21 @@ export function describeJournalConformance(
         note: 'Opening',
       })
       for (const source of ['horizon', 'horizon-fees']) {
-        expect(await store.getCursor({ tenantId: T, network: 'testnet', source, account: ACCOUNT }))
-          .toBe(cursorAfterLedger(1000))
+        expect(
+          await store.getCursor({
+            tenantId: T,
+            network: 'testnet',
+            source,
+            account: ACCOUNT,
+          }),
+        ).toBe(cursorAfterLedger(1000))
       }
       const [entry] = await store.listJournalEntries({ tenantId: T })
-      expect(entry).toMatchObject({ kind: 'opening', movementId: null, effectiveAt: occurredAt })
+      expect(entry).toMatchObject({
+        kind: 'opening',
+        movementId: null,
+        effectiveAt: occurredAt,
+      })
       expect(entry!.lines.map((l) => [l.role, l.side, l.account])).toEqual([
         ['cash', 'debit', CASH],
         ['opening_balance', 'credit', 'equity:opening-balances'],
@@ -170,7 +331,10 @@ export function describeJournalConformance(
       const huge = Money.fromRaw(2n ** 70n + 3n, USDC)
       const m = await movement(huge)
       await post(entry(m))
-      const [read] = await store.listJournalEntries({ tenantId: T, movementId: m.id })
+      const [read] = await store.listJournalEntries({
+        tenantId: T,
+        movementId: m.id,
+      })
       expect(read!.lines.map((l) => l.amount.raw)).toEqual([2n ** 70n + 3n, 2n ** 70n + 3n])
     })
 
@@ -179,7 +343,12 @@ export function describeJournalConformance(
       const unbalanced = entry(m, {
         lines: [
           { account: CASH, role: 'cash', side: 'debit', amount: usdc('10') },
-          { account: 'x', role: 'unapplied', side: 'credit', amount: usdc('9') },
+          {
+            account: 'x',
+            role: 'unapplied',
+            side: 'credit',
+            amount: usdc('9'),
+          },
         ],
       })
       await expect(post(unbalanced)).rejects.toMatchObject(constraint('journal_unbalanced'))
@@ -190,15 +359,33 @@ export function describeJournalConformance(
       const m = await movement()
       await expect(post(entry(m, { postingNo: 2 }))).rejects.toMatchObject(constraint('journal_posting_conflict'))
       await post(entry(m))
-      await expect(post(entry(m, { kind: 'reclass', lines: lines(usdc('1'), 'x').map((l) => ({ ...l, role: 'unapplied' })) }))).rejects.toMatchObject(
-        constraint('journal_posting_conflict'),
-      )
+      await expect(
+        post(
+          entry(m, {
+            kind: 'reclass',
+            lines: lines(usdc('1'), 'x').map((l) => ({
+              ...l,
+              role: 'unapplied',
+            })),
+          }),
+        ),
+      ).rejects.toMatchObject(constraint('journal_posting_conflict'))
       const reclass: NewJournalEntry = entry(m, {
         postingNo: 2,
         kind: 'reclass',
         lines: [
-          { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'debit', amount: usdc('10') },
-          { account: 'liabilities:customer-credit', role: 'customer_credit', side: 'credit', amount: usdc('10') },
+          {
+            account: 'liabilities:unapplied-receipts',
+            role: 'unapplied',
+            side: 'debit',
+            amount: usdc('10'),
+          },
+          {
+            account: 'liabilities:customer-credit',
+            role: 'customer_credit',
+            side: 'credit',
+            amount: usdc('10'),
+          },
         ],
       })
       await post(reclass)
@@ -231,8 +418,18 @@ export function describeJournalConformance(
     it('links lines to expectations and exceptions', async () => {
       const m = await movement()
       const [e, x] = await store.transaction(async (tx) => [
-        await tx.insertExpectation({ tenantId: T, reference: `J-${counter}`, account: ACCOUNT, amount: usdc('10') }),
-        await tx.openException({ tenantId: T, code: 'OVERPAYMENT', movementId: m.id, detail: 'x' }),
+        await tx.insertExpectation({
+          tenantId: T,
+          reference: `J-${counter}`,
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+        await tx.openException({
+          tenantId: T,
+          code: 'OVERPAYMENT',
+          movementId: m.id,
+          detail: 'x',
+        }),
       ])
       const linked = entry(m, {
         lines: [
@@ -255,8 +452,18 @@ export function describeJournalConformance(
         kind: 'reclass',
         description: 'Write off suspense',
         lines: [
-          { account: 'expenses:write-off', role: 'uncategorized_expense', side: 'debit', amount: usdc('1') },
-          { account: 'assets:suspense', role: 'other', side: 'credit', amount: usdc('1') },
+          {
+            account: 'expenses:write-off',
+            role: 'uncategorized_expense',
+            side: 'debit',
+            amount: usdc('1'),
+          },
+          {
+            account: 'assets:suspense',
+            role: 'other',
+            side: 'credit',
+            amount: usdc('1'),
+          },
         ],
       })
       expect(manual).toMatchObject({ movementId: null, postingNo: null })
@@ -265,7 +472,7 @@ export function describeJournalConformance(
     it('refuses closed dates, then permits them after a reasoned reopen', async () => {
       const m = await movement()
       const through = new Date('2026-10-05T12:00:00Z')
-      await closePeriod({ store, tenantId: T, through, note: 'Month-end reported' })
+      await closePeriod({ store, tenantId: T, through, note: 'Month-end reported', acceptOpen: 'legacy suite: pending movement left open on purpose' })
       await expect(post(entry(m))).rejects.toMatchObject(constraint('journal_period_closed'))
 
       const otherTenantEntry = await post({
@@ -274,20 +481,46 @@ export function describeJournalConformance(
         effectiveAt: through,
         description: 'Other tenant period remains open',
         lines: [
-          { account: 'assets:suspense', role: 'other', side: 'debit', amount: m.amount },
-          { account: 'liabilities:unapplied-receipts', role: 'other', side: 'credit', amount: m.amount },
+          {
+            account: 'assets:suspense',
+            role: 'other',
+            side: 'debit',
+            amount: m.amount,
+          },
+          {
+            account: 'liabilities:unapplied-receipts',
+            role: 'other',
+            side: 'credit',
+            amount: m.amount,
+          },
         ],
       })
       expect(otherTenantEntry.tenantId).toBe(T2)
 
-      await reopenPeriod({ store, tenantId: T, reason: 'Correcting a source statement' })
+      await reopenPeriod({
+        store,
+        tenantId: T,
+        reason: 'Correcting a source statement',
+      })
       await expect(post(entry(m))).resolves.toMatchObject({ movementId: m.id })
+
+      // The history keeps both actions exactly as they were recorded (#220).
+      const history = await store.listJournalPeriodHistory(T)
+      expect(history.map((a) => a.action)).toEqual(['close', 'reopen'])
+      expect(history[0]).toMatchObject({
+        through,
+        note: 'Month-end reported',
+        reason: null,
+        acceptedOpen: 'legacy suite: pending movement left open on purpose',
+      })
+      expect(history[0]!.blockerCounts.pendingMovements).toBeGreaterThanOrEqual(1)
+      expect(history[1]).toMatchObject({ action: 'reopen', through: null, reason: 'Correcting a source statement', acceptedOpen: null })
     })
 
     it('moves a late automatic posting to the first open instant and retains the source date', async () => {
       const m = await movement()
       const through = new Date('2026-10-05T12:00:00Z')
-      await closePeriod({ store, tenantId: T, through })
+      await closePeriod({ store, tenantId: T, through, acceptOpen: 'legacy suite: pending movement left open on purpose' })
       await store.transaction((tx) => tx.setDisposition(T, m.id, 'ignored', 'late movement'))
       const posted = await store.transaction((tx) => postMovement(tx, T, m.id))
       expect(posted).toMatchObject({
@@ -300,16 +533,115 @@ export function describeJournalConformance(
     it('rejects a correction whose effective date falls in the closed period', async () => {
       const m = await movement()
       await post(entry(m))
-      await closePeriod({ store, tenantId: T, through: m.occurredAt })
+      await closePeriod({ store, tenantId: T, through: m.occurredAt, acceptOpen: 'legacy suite: movement still pending decision' })
       const correction = entry(m, {
         postingNo: 2,
         kind: 'correction',
         lines: [
           { account: CASH, role: 'cash', side: 'credit', amount: m.amount },
-          { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'debit', amount: m.amount },
+          {
+            account: 'liabilities:unapplied-receipts',
+            role: 'unapplied',
+            side: 'debit',
+            amount: m.amount,
+          },
         ],
       })
       await expect(post(correction)).rejects.toMatchObject(constraint('journal_period_closed'))
+    })
+
+    it('names every blocker before a close, and records accepted ones with the close (issue #220)', async () => {
+      const through = new Date('2026-10-05T12:00:00Z')
+      // A pending movement inside the period.
+      const pending = await movement()
+      // A decided movement with no journal entry.
+      const unposted = await movement()
+      await store.transaction((tx) => tx.setDisposition(T, unposted.id, 'ignored', 'not booked yet'))
+      // An open exception over money the period covers.
+      await store.transaction((tx) =>
+        tx.openException({ tenantId: T, code: 'AMBIGUOUS_MATCH', movementId: pending.id, detail: 'two invoices fit' }),
+      )
+      // Watched accounts in every sync state: never synced, stale, half-way, and covered.
+      const neverSynced = `G${'W'.repeat(55)}`
+      const stale = `G${'X'.repeat(55)}`
+      const halfway = `G${'Y'.repeat(55)}`
+      const covered = `G${'Z'.repeat(55)}`
+      await store.transaction(async (tx) => {
+        for (const account of [neverSynced, stale, halfway, covered]) {
+          await tx.addWatchedAccount({ tenantId: T, account, source: 'api', addedAt: new Date('2026-10-01T00:00:00Z') })
+        }
+        await tx.recordSyncState({
+          tenantId: T, network: 'testnet', source: 'horizon', account: stale,
+          cursor: '1', lastAttemptAt: new Date('2026-10-01T00:00:00Z'), lastSuccessAt: new Date('2026-10-01T00:00:00Z'),
+          caughtUp: true, lastError: null, lastErrorAt: null,
+        })
+        await tx.recordSyncState({
+          tenantId: T, network: 'testnet', source: 'horizon', account: halfway,
+          cursor: '1', lastAttemptAt: new Date('2026-10-05T13:00:00Z'), lastSuccessAt: new Date('2026-10-05T13:00:00Z'),
+          caughtUp: false, lastError: null, lastErrorAt: null,
+        })
+        await tx.recordSyncState({
+          tenantId: T, network: 'testnet', source: 'horizon', account: covered,
+          cursor: '1', lastAttemptAt: new Date('2026-10-05T13:00:00Z'), lastSuccessAt: new Date('2026-10-05T13:00:00Z'),
+          caughtUp: true, lastError: null, lastErrorAt: null,
+        })
+      })
+      // A posted entry leaves unapplied money inside the period: a warning, never a blocker.
+      const booked = await movement()
+      await post(entry(booked))
+
+      const report = await checkPeriod({ store, tenantId: T, through })
+      expect(report.ok).toBe(false)
+      expect(report.pendingMovements.count).toBeGreaterThanOrEqual(1)
+      expect(report.pendingMovements.ids).toContain(pending.id)
+      expect(report.openExceptions.count).toBeGreaterThanOrEqual(1)
+      expect(report.unpostedMovements.count).toBeGreaterThanOrEqual(1)
+      expect(report.unpostedMovements.ids).toContain(unposted.id)
+      const reasons = new Map(report.syncBehind.accounts.map((a) => [a.account, a.reason]))
+      expect(reasons.get(neverSynced)).toBe('never_synced')
+      expect(reasons.get(stale)).toBe('last_success_before')
+      expect(reasons.get(halfway)).toBe('not_caught_up')
+      expect(reasons.has(covered)).toBe(false)
+      expect(report.openMoney.some((money) => money.role === 'unapplied')).toBe(true)
+
+      // Without acceptance the close writes nothing.
+      await expect(closePeriod({ store, tenantId: T, through })).rejects.toMatchObject(constraint('journal_period_has_blockers'))
+      expect(await store.getJournalPeriod(T)).toBeNull()
+
+      // With acceptance, the reason and the exact counts travel with the close.
+      await closePeriod({ store, tenantId: T, through, acceptOpen: 'October accepted: payer dispute still open' })
+      const history = await store.listJournalPeriodHistory(T)
+      expect(history).toHaveLength(1)
+      expect(history[0]).toMatchObject({ action: 'close', acceptedOpen: 'October accepted: payer dispute still open', reason: null })
+      expect(history[0]!.blockerCounts).toEqual({
+        pendingMovements: report.pendingMovements.count,
+        openExceptions: report.openExceptions.count,
+        syncBehindAccounts: report.syncBehind.count,
+        unpostedMovements: report.unpostedMovements.count,
+      })
+    })
+
+    it('refuses a backwards close, keeps plain closes in the history, and treats open money as a warning (issue #220)', async () => {
+      const m = await movement()
+      await post(entry(m))
+      await store.transaction((tx) => tx.setDisposition(T, m.id, 'ignored', 'nothing matched'))
+      const early = new Date('2026-10-05T12:00:00Z')
+      const later = new Date('2027-01-31T23:59:59.999Z')
+
+      // Warnings alone never block: the posted entry leaves unapplied money.
+      const pre = await checkPeriod({ store, tenantId: T, through: early })
+      expect(pre.ok).toBe(true)
+      expect(pre.openMoney.length).toBeGreaterThanOrEqual(1)
+
+      await closePeriod({ store, tenantId: T, through: early })
+      expect((await store.listJournalPeriodHistory(T)).map((a) => a.action)).toEqual(['close'])
+      expect((await store.listJournalPeriodHistory(T))[0]).toMatchObject({ acceptedOpen: null, blockerCounts: {} })
+
+      await closePeriod({ store, tenantId: T, through: later })
+      await expect(closePeriod({ store, tenantId: T, through: early })).rejects.toMatchObject(constraint('journal_period_backwards'))
+      await reopenPeriod({ store, tenantId: T, reason: 'Book a late October correction' })
+      await closePeriod({ store, tenantId: T, through: early })
+      expect((await store.listJournalPeriodHistory(T)).map((a) => a.action)).toEqual(['close', 'close', 'reopen', 'close'])
     })
 
     it('orders a concurrent close after a post already holding the tenant close lock', async () => {
@@ -378,8 +710,18 @@ export function describeJournalConformance(
         postingNo: 2,
         kind: 'reclass',
         lines: [
-          { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'debit', amount: usdc('10') },
-          { account: 'liabilities:customer-credit', role: 'customer_credit', side: 'credit', amount: usdc('10') },
+          {
+            account: 'liabilities:unapplied-receipts',
+            role: 'unapplied',
+            side: 'debit',
+            amount: usdc('10'),
+          },
+          {
+            account: 'liabilities:customer-credit',
+            role: 'customer_credit',
+            side: 'credit',
+            amount: usdc('10'),
+          },
         ],
       })
       await expect(
@@ -423,8 +765,18 @@ export function describeJournalConformance(
             kind: 'manual',
             description: 'Manual cash test',
             lines: [
-              { account: CASH, role: 'cash', side: 'debit', amount: usdc('10') },
-              { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'credit', amount: usdc('10') },
+              {
+                account: CASH,
+                role: 'cash',
+                side: 'debit',
+                amount: usdc('10'),
+              },
+              {
+                account: 'liabilities:unapplied-receipts',
+                role: 'unapplied',
+                side: 'credit',
+                amount: usdc('10'),
+              },
             ],
           }),
         ),
@@ -437,8 +789,18 @@ export function describeJournalConformance(
             kind: 'manual',
             description: 'Manual issued test',
             lines: [
-              { account: CASH, role: 'issued', side: 'debit', amount: usdc('10') },
-              { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'credit', amount: usdc('10') },
+              {
+                account: CASH,
+                role: 'issued',
+                side: 'debit',
+                amount: usdc('10'),
+              },
+              {
+                account: 'liabilities:unapplied-receipts',
+                role: 'unapplied',
+                side: 'credit',
+                amount: usdc('10'),
+              },
             ],
           }),
         ),
@@ -451,8 +813,18 @@ export function describeJournalConformance(
             kind: 'manual',
             description: 'Manual opening balance test',
             lines: [
-              { account: 'assets:suspense', role: 'other', side: 'debit', amount: usdc('10') },
-              { account: 'equity:opening-balances', role: 'opening_balance', side: 'credit', amount: usdc('10') },
+              {
+                account: 'assets:suspense',
+                role: 'other',
+                side: 'debit',
+                amount: usdc('10'),
+              },
+              {
+                account: 'equity:opening-balances',
+                role: 'opening_balance',
+                side: 'credit',
+                amount: usdc('10'),
+              },
             ],
           }),
         ),
@@ -466,8 +838,18 @@ export function describeJournalConformance(
           kind: 'manual',
           description: 'Write off suspense',
           lines: [
-            { account: 'assets:suspense', role: 'other', side: 'credit', amount: usdc('10') },
-            { account: 'expenses:write-off', role: 'uncategorized_expense', side: 'debit', amount: usdc('10') },
+            {
+              account: 'assets:suspense',
+              role: 'other',
+              side: 'credit',
+              amount: usdc('10'),
+            },
+            {
+              account: 'expenses:write-off',
+              role: 'uncategorized_expense',
+              side: 'debit',
+              amount: usdc('10'),
+            },
           ],
         }),
       )
@@ -504,24 +886,54 @@ export function describeJournalConformance(
 
     it('values movements idempotently and reports aging and lots on the same records', async () => {
       const m = await movement()
-      await reconcile({store, tenantId:T})
-      const options = {store, tenantId:T, reportingAsset:USDC, priceSource:new MapPriceSource([])}
+      await reconcile({ store, tenantId: T })
+      const options = {
+        store,
+        tenantId: T,
+        reportingAsset: USDC,
+        priceSource: new MapPriceSource([]),
+      }
       expect((await valueMovements(options)).valued).toBe(1)
       expect((await valueMovements(options)).valued).toBe(0)
-      const lots = await costBasis({store,tenantId:T,asset:USDC,account:ACCOUNT})
+      const lots = await costBasis({
+        store,
+        tenantId: T,
+        asset: USDC,
+        account: ACCOUNT,
+      })
       expect(lots.openLots[0]!.remainingCost.raw).toBe(m.amount.raw)
-      const aging = await agingReport({store,tenantId:T,asOf:new Date('2030-01-01')})
+      const aging = await agingReport({
+        store,
+        tenantId: T,
+        asOf: new Date('2030-01-01'),
+      })
       expect(aging.unexplainedMoney.items[0]!.amount.raw).toBe(m.amount.raw)
     })
 
     it('refuses movement balance adjustments even when racing reconciliation', async () => {
       const m = await movement()
       const [manual] = await Promise.allSettled([
-        postManualEntry({store,tenantId:T,description:'Invalid write-off',reason:'test',lines:[
-          {account:'liabilities:unapplied-receipts',role:'unapplied',side:'debit',amount:m.amount},
-          {account:'income:uncategorized',role:'uncategorized_income',side:'credit',amount:m.amount},
-        ]}),
-        reconcile({store,tenantId:T}),
+        postManualEntry({
+          store,
+          tenantId: T,
+          description: 'Invalid write-off',
+          reason: 'test',
+          lines: [
+            {
+              account: 'liabilities:unapplied-receipts',
+              role: 'unapplied',
+              side: 'debit',
+              amount: m.amount,
+            },
+            {
+              account: 'income:uncategorized',
+              role: 'uncategorized_income',
+              side: 'credit',
+              amount: m.amount,
+            },
+          ],
+        }),
+        reconcile({ store, tenantId: T }),
       ])
       expect(manual.status).toBe('rejected')
       expect(await store.listJournalEntries({tenantId:T,movementId:m.id})).toHaveLength(1)
@@ -534,6 +946,108 @@ export function describeJournalConformance(
         constraint('journal_cash_mismatch'),
       )
       expect(await store.listJournalEntries({ tenantId: T, movementId: m.id })).toHaveLength(1)
+    })
+
+  describe('postedBefore filter (issue #219)', () => {
+    it('excludes entries posted at or after postedBefore', async () => {
+      const m = await movement()
+      const e = await post(entry(m))
+      // postedBefore = entry's postedAt: entry is excluded (strict <)
+      expect(await store.listJournalEntries({ tenantId: T, postedBefore: e.postedAt })).toEqual([])
+    })
+
+    it('includes entries posted strictly before postedBefore', async () => {
+      const m = await movement()
+      const e = await post(entry(m))
+      // postedBefore = postedAt + 1ms: entry is included
+      const cutoff = new Date(e.postedAt.getTime() + 1)
+      const results = await store.listJournalEntries({ tenantId: T, postedBefore: cutoff })
+      expect(results.map((r) => r.id)).toContain(e.id)
+    })
+
+    it('combines with effectiveBefore independently', async () => {
+      const m1 = await movement()
+      const m2 = await movement()
+      const e1 = await post(entry(m1, { effectiveAt: new Date('2026-10-01T00:00:00Z') }))
+      const e2 = await post(entry(m2, { effectiveAt: new Date('2026-11-01T00:00:00Z') }))
+      // postedBefore wide enough to include both; effectiveBefore cuts off e2
+      const cutoffPosted = new Date(Math.max(e1.postedAt.getTime(), e2.postedAt.getTime()) + 1)
+      const results = await store.listJournalEntries({
+        tenantId: T,
+        postedBefore: cutoffPosted,
+        effectiveBefore: new Date('2026-11-01T00:00:00Z'),
+      })
+      expect(results.map((r) => r.id)).toContain(e1.id)
+      expect(results.map((r) => r.id)).not.toContain(e2.id)
+    })
+
+    it('returns nothing when postedBefore is earlier than all entries', async () => {
+      const m = await movement()
+      await post(entry(m))
+      const epoch = new Date(0)
+      expect(await store.listJournalEntries({ tenantId: T, postedBefore: epoch })).toEqual([])
+    })
+  })
+    describe('intercompany reports (issue #218)', () => {
+      it('pairs entities from transfer links and eliminates the matched due amounts', async () => {
+        await store.transaction(async (tx) => {
+          await tx.insertEntity({ tenantId: T, id: 'alpha', name: 'Alpha' })
+          await tx.insertEntity({ tenantId: T, id: 'beta', name: 'Beta' })
+          await tx.assignAccountEntity({ tenantId: T, network: 'testnet', account: ACCOUNT, entityId: 'alpha' })
+          await tx.assignAccountEntity({ tenantId: T, network: 'testnet', account: OTHER_ACCOUNT, entityId: 'beta' })
+        })
+        const hash = 'e'.repeat(64)
+        const at = new Date('2026-10-05T12:00:00Z')
+        const { inserted } = await store.transaction((tx) =>
+          tx.insertMovements([
+            {
+              tenantId: T, network: 'testnet', source: 'horizon', externalId: 'ic-out',
+              account: ACCOUNT, direction: 'debit', kind: 'transfer', amount: usdc('10'),
+              counterparty: OTHER_ACCOUNT, txHash: hash, ledger: 2000, occurredAt: at,
+            },
+            {
+              tenantId: T, network: 'testnet', source: 'horizon', externalId: 'ic-in',
+              account: OTHER_ACCOUNT, direction: 'credit', kind: 'transfer', amount: usdc('10'),
+              counterparty: ACCOUNT, txHash: hash, ledger: 2000, occurredAt: at,
+            },
+          ]),
+        )
+        await reconcile({ store, tenantId: T })
+        expect(await store.listInternalTransferLinks({ tenantId: T, txHash: hash })).toHaveLength(1)
+
+        const linesOf = async (movementId: string) =>
+          (await store.listJournalEntries({ tenantId: T, movementId })).flatMap((e) => e.lines)
+        expect((await linesOf(inserted[0]!.id)).map((l) => [l.role, l.side, l.entityId])).toContainEqual(['due_from', 'debit', 'alpha'])
+        expect((await linesOf(inserted[1]!.id)).map((l) => [l.role, l.side, l.entityId])).toContainEqual(['due_to', 'credit', 'beta'])
+
+        const report = await intercompanyReport({ store, tenantId: T })
+        expect(report.agreed).toBe(true)
+        expect(report.rows).toEqual([
+          {
+            entityA: 'alpha', entityB: 'beta', nameA: 'Alpha', nameB: 'Beta',
+            asset: USDC, decimals: 7,
+            paidAToB: usdc('10').raw, paidBToA: 0n, net: usdc('10').raw,
+            owedBy: 'beta', agreed: true,
+          },
+        ])
+
+        const plain = await trialBalance({ store, tenantId: T })
+        const netOf = (r: Awaited<ReturnType<typeof trialBalance>>, account: string) =>
+          r.lines.find((l) => l.account === account && l.asset === USDC)!.netBalance
+        expect(netOf(plain, 'assets:due-from')).toBe(usdc('10').raw)
+        expect(netOf(plain, 'liabilities:due-to')).toBe(-usdc('10').raw)
+
+        const consolidated = await trialBalance({ store, tenantId: T, consolidated: true })
+        expect(consolidated).toMatchObject({ balanced: true, consolidated: true })
+        expect(netOf(consolidated, 'assets:due-from')).toBe(0n)
+        expect(netOf(consolidated, 'liabilities:due-to')).toBe(0n)
+        expect(consolidated.eliminations).toEqual([
+          { account: 'assets:due-from', asset: USDC, role: 'due_from', decimals: 7, removed: usdc('10').raw },
+          { account: 'liabilities:due-to', asset: USDC, role: 'due_to', decimals: 7, removed: usdc('10').raw },
+        ])
+        expect(await balanceSheet({ store, tenantId: T, consolidated: true })).toMatchObject({ balanced: true, consolidated: true })
+        await expect(trialBalance({ store, tenantId: T, consolidated: true, entityId: 'alpha' })).rejects.toBeInstanceOf(ValidationError)
+      })
     })
   })
 }

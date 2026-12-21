@@ -1,4 +1,5 @@
 import { COMMON, database, flag, positionals } from '../args.js'
+import { resolve } from 'node:path'
 import type { Command } from '../command.js'
 import { COMMON_HELP } from '../command.js'
 import { json, write } from '../io.js'
@@ -13,8 +14,9 @@ run again, and from several processes at once. No other command changes the sche
 
 Options:
   --check              Compare the live schema against a fresh migration without modifying anything
+  --no-backup          Skip the automatic SQLite backup before a migration
 ${COMMON_HELP}`,
-  options: { ...COMMON, check: { type: 'boolean' } },
+  options: { ...COMMON, check: { type: 'boolean' }, 'no-backup': { type: 'boolean' } },
   async run(args, io) {
     positionals(args, 0)
     const checkOnly = flag(args, 'check')
@@ -57,6 +59,12 @@ ${COMMON_HELP}`,
           }
         }
         return result.ok ? 0 : 1
+      }
+      const rawDb = database(args, io)
+      const sqlitePath = rawDb.startsWith('sqlite:') ? rawDb.slice('sqlite:'.length) : rawDb
+      if (!flag(args, 'no-backup') && before.current > 0 && before.current < before.latest && !/^(postgres|postgresql|mysql):\/\//i.test(rawDb)) {
+        const backup = opened.store as unknown as { backup?: (path: string) => Promise<void> }
+        if (backup.backup !== undefined) await backup.backup(resolve(io.cwd, `${sqlitePath}.v${before.current}.bak`))
       }
       await opened.store.migrate()
       const after = await opened.store.schemaVersion()

@@ -84,12 +84,17 @@ export const TENANT_TABLES = [
   'entities',
   'account_entities',
   'internal_transfer_links',
+  'source_records',
+  'movement_source_records',
   'api_keys',
   'watched_accounts',
   'discovery_rules',
   'ignored_discovered_accounts',
   'wallet_limits',
   'sync_state',
+  'webhook_retry_states',
+  'webhook_parked_events',
+  'idempotency_keys',
 ] as const
 
 export const RLS_TENANT_SETTING = 'nostro.tenant'
@@ -146,11 +151,13 @@ const CURRENT_LINE_ROLES = list([
   'other',
 ])
 const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+const ACCRUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening', 'accrual'])
 const EVENT_TYPES = list([
   'movement.decided',
   'expectation.partially_paid',
   'expectation.settled',
   'expectation.cancelled',
+  'allocation.reversed',
   'expectation.amended',
   'exception.opened',
   'exception.resolved',
@@ -796,7 +803,34 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
 
   // Row-level security is available in the schema. Applications opt in by
   // setting the tenant GUC; the migration bypass is set only by migrate().
-  (s) => rlsPolicySql(s, RLS_TENANT_SETTING, TENANT_TABLES.filter((table) => table !== 'export_batches')),
+  // The tables that existed when RLS was introduced. A literal list, so later tenant tables (which get
+  // their policies in their own migration) never change this migration's SQL or checksum.
+  (s) => rlsPolicySql(s, RLS_TENANT_SETTING, [
+    'movements',
+    'expectations',
+    'allocations',
+    'exceptions',
+    'cursors',
+    'journal_entries',
+    'journal_lines',
+    'events',
+    'journal_period_actions',
+    'expectation_reference_index',
+    'exports',
+    'accrual_modes',
+    'event_prune_state',
+    'movement_valuations',
+    'refund_links',
+    'webhook_delivery_attempts',
+    'webhook_rewinds',
+    'account_openings',
+    'entities',
+    'account_entities',
+    'internal_transfer_links',
+    'api_keys',
+    'watched_accounts',
+    'sync_state',
+  ]),
   // 19: the engine decision behind every automatic allocation and every other
   // decided disposition, for audit and read-only replay.
   (s) => `
@@ -943,6 +977,187 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     ALTER TABLE ${s}.schedules ADD COLUMN IF NOT EXISTS expires_after_days INTEGER;
     ALTER TABLE ${s}.schedules ADD COLUMN IF NOT EXISTS generated_through timestamptz;
     UPDATE ${s}.expectations SET schedule_id = metadata->>'scheduleId', schedule_period = metadata->>'schedulePeriod';
+  `,
+  (s) => `
+    ALTER TABLE ${s}.allocations ADD COLUMN IF NOT EXISTS reversed_at timestamptz,
+      ADD COLUMN IF NOT EXISTS reversal_reason text;
+    ALTER TABLE ${s}.allocations DROP CONSTRAINT IF EXISTS allocations_unique;
+    CREATE UNIQUE INDEX IF NOT EXISTS allocations_unique ON ${s}.allocations (movement_id, expectation_id) WHERE reversed_at IS NULL;
+    ALTER TABLE ${s}.events DROP CONSTRAINT IF EXISTS events_type_check;
+    ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}));
+  `,
+  // Query indexes for movements (asset, seq) and expectations (due_at), plus append-only api_writes audit table.
+  (s) => `
+    CREATE INDEX movements_tenant_asset_seq ON ${s}.movements (tenant_id, asset, seq);
+    CREATE INDEX expectations_tenant_due_at ON ${s}.expectations (tenant_id, due_at);
+
+    CREATE TABLE ${s}.api_writes (
+      seq          bigserial PRIMARY KEY,
+      request_id   text NOT NULL,
+      phase        text NOT NULL CHECK (phase IN ('started', 'finished')),
+      tenant_id    text NOT NULL,
+      occurred_at  timestamptz NOT NULL,
+      key_id       text NOT NULL,
+      key_label    text,
+      method       text NOT NULL CHECK (method IN ('POST', 'DELETE')),
+      operation_id text NOT NULL,
+      subject_id   text,
+      body_sha256  text,
+      status_code  integer,
+      problem_code text
+    );
+    CREATE INDEX api_writes_tenant_seq ON ${s}.api_writes (tenant_id, seq);
+    CREATE INDEX api_writes_tenant_request ON ${s}.api_writes (tenant_id, request_id);
+    CREATE INDEX api_writes_tenant_key ON ${s}.api_writes (tenant_id, key_id, seq);
+    CREATE INDEX api_writes_tenant_subject ON ${s}.api_writes (tenant_id, subject_id, seq);
+    CREATE INDEX api_writes_tenant_operation ON ${s}.api_writes (tenant_id, operation_id, seq);
+
+    CREATE OR REPLACE FUNCTION ${s}.api_writes_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF TG_OP = 'DELETE' AND TG_LEVEL = 'ROW'
+         AND NULLIF(current_setting('nostro.tenant_removal', true), '') = OLD.tenant_id THEN
+        RETURN OLD;
+      END IF;
+      RAISE EXCEPTION 'api_writes is append-only' USING ERRCODE = 'check_violation';
+    END $$;
+    CREATE TRIGGER api_writes_no_update BEFORE UPDATE ON ${s}.api_writes
+      FOR EACH ROW EXECUTE FUNCTION ${s}.api_writes_append_only();
+    CREATE TRIGGER api_writes_no_delete BEFORE DELETE ON ${s}.api_writes
+      FOR EACH ROW EXECUTE FUNCTION ${s}.api_writes_append_only();
+  `,
+  // A period close records the blockers it accepted and why (issue #220).
+  (s) => `
+    ALTER TABLE ${s}.journal_period_actions ADD COLUMN IF NOT EXISTS accepted_open text,
+      ADD COLUMN IF NOT EXISTS blocker_counts jsonb;
+  `,
+  (s) => `
+    CREATE TABLE ${s}.source_records (
+      id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tenant_id text NOT NULL, network text NOT NULL,
+      kind text NOT NULL CHECK (kind IN ('effect','operation','transaction')), horizon_id text NOT NULL,
+      digest text NOT NULL, json jsonb NOT NULL, first_seen_at timestamptz NOT NULL,
+      UNIQUE (tenant_id,network,kind,horizon_id,digest)
+    );
+    CREATE TABLE ${s}.movement_source_records (
+      tenant_id text NOT NULL, movement_id text NOT NULL REFERENCES ${s}.movements(id),
+      source_record_id bigint NOT NULL REFERENCES ${s}.source_records(id),
+      PRIMARY KEY (movement_id,source_record_id)
+    );
+    CREATE INDEX movement_source_records_tenant ON ${s}.movement_source_records(tenant_id,movement_id);
+    ${rlsPolicySql(s, RLS_TENANT_SETTING, ['source_records', 'movement_source_records'])}
+  `,
+  (s) => `
+    -- Each network label is pinned to one chain, shared by all tenants (#167).
+    CREATE TABLE ${s}.networks (
+      label      text PRIMARY KEY,
+      passphrase text NOT NULL,
+      pinned_at  timestamptz NOT NULL
+    );
+  `,
+  // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
+  // Existing keys get NULL in each: they never expire and use the server's default rate.
+  (s) => `
+    ALTER TABLE ${s}.api_keys ADD COLUMN IF NOT EXISTS expires_at timestamptz,
+      ADD COLUMN IF NOT EXISTS rate_per_minute integer CONSTRAINT api_keys_rate_positive CHECK (rate_per_minute IS NULL OR rate_per_minute > 0),
+      ADD COLUMN IF NOT EXISTS replaced_by text;
+  `,
+  // Find a payment by its memo, of any type (issue #258).
+  (s) => `
+    CREATE INDEX IF NOT EXISTS movements_memo_value ON ${s}.movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS movements_memo_text ON ${s}.movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  `,
+  (s) => `
+    ALTER TABLE ${s}.journal_entries ADD COLUMN IF NOT EXISTS expectation_id text REFERENCES ${s}.expectations (id);
+    DO $do$
+    DECLARE c text;
+    BEGIN
+      FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = '${s}.journal_entries'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%movement_id IS NULL%'
+      LOOP
+        EXECUTE format('ALTER TABLE ${s}.journal_entries DROP CONSTRAINT %I', c);
+      END LOOP;
+    END $do$;
+    ALTER TABLE ${s}.journal_entries
+      ADD CONSTRAINT journal_entries_posting_pair_check CHECK (
+        (movement_id IS NOT NULL AND expectation_id IS NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NOT NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NULL AND posting_no IS NULL)
+      );
+    ALTER TABLE ${s}.journal_entries DROP CONSTRAINT journal_entries_kind_check;
+    ALTER TABLE ${s}.journal_entries ADD CONSTRAINT journal_entries_kind_check CHECK (kind IN (${ACCRUAL_ENTRY_KINDS}));
+    ALTER TABLE ${s}.journal_entries DISABLE TRIGGER journal_entries_append_only;
+    CREATE TEMP TABLE legacy_accrual_entries AS
+      SELECT grouped.id, grouped.expectation_id,
+             row_number() OVER (PARTITION BY grouped.tenant_id, grouped.expectation_id ORDER BY grouped.seq) AS posting_no
+        FROM (
+          SELECT e.id, e.tenant_id, e.seq, min(l.expectation_id) AS expectation_id
+            FROM ${s}.journal_entries e
+            JOIN ${s}.journal_lines l ON l.entry_id = e.id
+           WHERE e.kind = 'manual'
+             AND e.description LIKE 'Accrual for expectation %'
+             AND l.expectation_id IS NOT NULL
+           GROUP BY e.id, e.tenant_id, e.seq
+        ) grouped;
+    UPDATE ${s}.journal_entries e
+       SET expectation_id = legacy.expectation_id, posting_no = legacy.posting_no, kind = 'accrual'
+      FROM legacy_accrual_entries legacy
+     WHERE e.id = legacy.id;
+    DROP TABLE legacy_accrual_entries;
+    ALTER TABLE ${s}.journal_entries ENABLE TRIGGER journal_entries_append_only;
+    CREATE UNIQUE INDEX IF NOT EXISTS journal_entries_expectation_posting_unique
+      ON ${s}.journal_entries (tenant_id, expectation_id, posting_no) WHERE expectation_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq) WHERE expectation_id IS NOT NULL;
+  `,
+  // Reversal links and frozen dimension snapshots (issues #216, #217).
+  (s) => `
+    ALTER TABLE ${s}.journal_entries ADD COLUMN IF NOT EXISTS reverses_entry_id text REFERENCES ${s}.journal_entries (id);
+    CREATE UNIQUE INDEX IF NOT EXISTS journal_entries_reversal ON ${s}.journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
+    ALTER TABLE ${s}.journal_lines ADD COLUMN IF NOT EXISTS dimensions jsonb;
+  `,
+  // Webhook retry state, parked events and idempotency keys (issues #246, #249).
+  (s) => `
+    CREATE TABLE IF NOT EXISTS ${s}.webhook_retry_states (
+      tenant_id            text NOT NULL,
+      consumer             text NOT NULL,
+      consecutive_failures integer NOT NULL CHECK (consecutive_failures >= 0),
+      next_attempt_at      timestamptz NOT NULL,
+      last_failure_reason  text,
+      PRIMARY KEY (tenant_id, consumer)
+    );
+    CREATE TABLE IF NOT EXISTS ${s}.webhook_parked_events (
+      id            text PRIMARY KEY,
+      tenant_id     text NOT NULL,
+      consumer      text NOT NULL,
+      event_seq     bigint NOT NULL CHECK (event_seq >= 0),
+      parked_at     timestamptz NOT NULL,
+      parked_reason text NOT NULL,
+      refusal_count integer NOT NULL CHECK (refusal_count >= 1)
+    );
+    CREATE INDEX IF NOT EXISTS webhook_parked_events_consumer ON ${s}.webhook_parked_events (tenant_id, consumer, event_seq);
+    CREATE TABLE IF NOT EXISTS ${s}.idempotency_keys (
+      id            text NOT NULL,
+      tenant_id     text NOT NULL,
+      fingerprint   text NOT NULL,
+      status_code   integer NOT NULL CHECK (status_code BETWEEN 100 AND 599),
+      response_body text NOT NULL,
+      created_at    timestamptz NOT NULL,
+      expires_at    timestamptz NOT NULL,
+      PRIMARY KEY (tenant_id, fingerprint)
+    );
+    CREATE INDEX IF NOT EXISTS idempotency_keys_expiry ON ${s}.idempotency_keys (expires_at);
+    ${rlsPolicySql(s, RLS_TENANT_SETTING, ['webhook_retry_states', 'webhook_parked_events', 'idempotency_keys'])}
+  `,
+  // Tenant-local sequence indexes keep paginated lists bounded by the tenant.
+  (s) => `
+    CREATE INDEX IF NOT EXISTS movements_tenant_seq ON ${s}.movements (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS expectations_tenant_seq ON ${s}.expectations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS allocations_tenant_seq ON ${s}.allocations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS decisions_tenant_seq ON ${s}.decisions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS exceptions_tenant_seq ON ${s}.exceptions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS journal_entries_tenant_seq ON ${s}.journal_entries (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS refund_links_tenant_seq ON ${s}.refund_links (tenant_id, seq);
   `,
 ]
 

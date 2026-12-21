@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,7 +53,7 @@ func TestVerifyWebhookMalformed(t *testing.T) {
 		"t=1710000000",
 		"v1=deadbeef",
 		"t=1710000000,v1=zz",
-		"t=1710000000,v1=" + stringsRepeat("a", 63),
+		"t=1710000000,v1=" + strings.Repeat("a", 63),
 	} {
 		if VerifyWebhook(secret, header, body, 5*time.Minute, now) {
 			t.Fatalf("expected malformed header to be rejected: %q", header)
@@ -59,37 +61,28 @@ func TestVerifyWebhookMalformed(t *testing.T) {
 	}
 }
 
-func stringsRepeat(s string, n int) string {
-	out := ""
-	for i := 0; i < n; i++ {
-		out += s
-	}
-	return out
-}
-
 func TestAmountRoundTripLargeExact(t *testing.T) {
-	// 10^30 + 0.0000001 represented exactly as decimal string.
-	const raw = "1000000000000000000000000000000"
-	const decimals = 7
-	amount := MustAmount(raw, decimals)
-	got := amount.String()
-	want := "100000000000000000000000.0000000"
-	if got != want {
-		t.Fatalf("string: got %s want %s", got, want)
-	}
-	parsed, err := ParseAmount(got, decimals)
+	const huge = "100000000000000000000000.0000001" // > 2^64 with fraction
+	q, err := ParseQuantity(huge)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if !parsed.Equal(amount) {
-		t.Fatalf("round trip mismatch: got %s want %s", parsed.Raw().String(), amount.Raw().String())
+	if q.String() != huge {
+		t.Fatalf("string: got %s want %s", q.String(), huge)
 	}
-	b, err := json.Marshal(parsed)
+	b, err := json.Marshal(q)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if string(b) != `"`+want+`"` {
+	if string(b) != `"`+huge+`"` {
 		t.Fatalf("json: got %s", string(b))
+	}
+	var back Quantity
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back != q {
+		t.Fatalf("round trip mismatch: got %s want %s", back, q)
 	}
 }
 
@@ -110,12 +103,12 @@ func TestClientPaging(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, "key")
-	first, err := c.ListEvents(context.Background(), nil)
+	first, err := c.ListEventsPage(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
 	items, err := CollectPages(context.Background(), first, func(ctx context.Context, after *int64) (Page[Event], error) {
-		return c.ListEvents(ctx, &ListOptions{After: after})
+		return c.ListEventsPage(ctx, &ListOptions{After: after})
 	})
 	if err != nil {
 		t.Fatalf("collect: %v", err)
@@ -125,6 +118,28 @@ func TestClientPaging(t *testing.T) {
 	}
 	if len(calls) != 2 || calls[1] != "/v1/events?after=1" {
 		t.Fatalf("unexpected calls: %#v", calls)
+	}
+}
+
+
+func TestListEventsIterator(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("after") == "" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"e1","seq":1,"type":"movement.recorded","subjectId":"m1","createdAt":"2026-01-01T00:00:00Z","data":{}}],"next":1}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"e2","seq":2,"type":"movement.recorded","subjectId":"m2","createdAt":"2026-01-01T00:00:01Z","data":{}}],"next":null}`))
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "key")
+	var ids []string
+	for ev, err := range c.ListEvents(context.Background(), nil) {
+		if err != nil { t.Fatalf("iter: %v", err) }
+		ids = append(ids, ev.ID)
+	}
+	if len(ids) != 2 || ids[0] != "e1" || ids[1] != "e2" {
+		t.Fatalf("unexpected ids: %#v", ids)
 	}
 }
 
@@ -147,5 +162,48 @@ func TestClientProblemCode(t *testing.T) {
 	}
 	if p.Code != "not_found" || p.Status != 404 {
 		t.Fatalf("unexpected problem: %+v", p)
+	}
+}
+
+
+func TestMoneyAddAndCmpAssetMismatch(t *testing.T) {
+	a, err := ParseMoney("1.00", "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN")
+	if err != nil { t.Fatal(err) }
+	b, err := ParseMoney("2.00", "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN")
+	if err != nil { t.Fatal(err) }
+	sum, err := a.Add(b)
+	if err != nil { t.Fatal(err) }
+	if sum.Amount != Quantity("3.00") { t.Fatalf("sum=%s", sum.Amount) }
+	other, err := ParseMoney("1.00", "USDC:GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+	if err != nil { t.Fatal(err) }
+	if _, err := a.Add(other); err == nil { t.Fatal("expected asset mismatch") }
+	if _, err := a.Cmp(other); err == nil { t.Fatal("expected asset mismatch") }
+}
+
+func TestSignatureVectors(t *testing.T) {
+	b, err := os.ReadFile("../../fixtures/webhooks/signatures.json")
+	if err != nil {
+		t.Fatalf("read vectors: %v", err)
+	}
+	var fx struct {
+		Secret    string `json:"secret"`
+		Tolerance int    `json:"tolerance"`
+		Vectors   []struct {
+			Name   string `json:"name"`
+			Body   string `json:"body"`
+			Header any    `json:"header"`
+			Now    int64  `json:"now"`
+			Valid  bool   `json:"valid"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(b, &fx); err != nil {
+		t.Fatalf("unmarshal vectors: %v", err)
+	}
+	for _, v := range fx.Vectors {
+		header, _ := v.Header.(string)
+		got := VerifyWebhook(fx.Secret, header, []byte(v.Body), time.Duration(fx.Tolerance)*time.Second, time.Unix(v.Now, 0))
+		if got != v.Valid {
+			t.Fatalf("vector %s: got %v want %v", v.Name, got, v.Valid)
+		}
 	}
 }

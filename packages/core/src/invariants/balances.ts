@@ -21,7 +21,7 @@ import { sync } from '../ingest/index.js'
 import type { AccountOpening, Movement } from '../model/index.js'
 import { signedAmount } from '../model/index.js'
 import type { AssetId } from '../money/index.js'
-import { Money, issuerOf } from '../money/index.js'
+import { Money, issuerOf, isPoolAsset } from '../money/index.js'
 import type { Store } from '../store/index.js'
 
 export interface BalanceLine {
@@ -49,8 +49,9 @@ export interface BalanceSource {
    * the source cannot report it. Used to attest an issuer's own asset (I2),
    * which a balance line cannot cover.
    */
-  supply?(account: string, asset: AssetId): Promise<AssetSupply | null>
-}
+  // In BalanceSource, replace supply? with:
+supplies?(account: string): Promise<readonly AssetSupply[]>
+
 
 /** The total outstanding supply of an issued asset. */
 export interface AssetSupply {
@@ -62,7 +63,6 @@ export interface AssetSupply {
 }
 
 export interface BalanceCheck {
-  readonly account: string
   readonly asset: AssetId
   /** What the chain reports; zero for an asset it shows no balance in. */
   readonly chain: Money
@@ -87,7 +87,15 @@ export interface BalanceCheck {
    * `supply_match`: the issuer's signed movements net to minus the outstanding supply.
    * `supply_mismatch`: they do not.
    */
-  readonly status: 'match' | 'mismatch' | 'issuer' | 'supply_match' | 'supply_mismatch'
+  readonly status: 'match' | 'mismatch' | 'issuer' | 'supply_match' | 'supply_mismatch' | 'not_attested' | 'supply_missing_issue' | 'supply_short'
+  readonly reason?: string,
+  
+// Add to AssetSupply:
+  readonly accounts: Money
+  readonly claimableBalances: Money
+  readonly pools: Money
+  readonly contracts: Money
+}
 }
 
 /**
@@ -115,12 +123,16 @@ export function compareBalances(
   }
 
   const checks: BalanceCheck[] = []
+  const movementAssets = new Set(movements.filter(m => m.account === account).map(m => m.amount.asset))
+  const openingAssets = new Set(opening?.balances.map(b => b.amount.asset) ?? [])
   for (const line of snapshot.balances) {
     const asset = line.amount.asset
     const sum = recorded.get(asset) ?? Money.zero(asset, line.amount.decimals)
     recorded.delete(asset)
-    const status = sum.equals(line.amount) ? 'match' : 'mismatch'
-    checks.push({ account, asset, chain: line.amount, recorded: sum, ledger: line.lastModifiedLedger, outstanding: null, status })
+    const legacyPool = isPoolAsset(asset) && !movementAssets.has(asset) && !openingAssets.has(asset) &&
+      !movements.some(m => m.account === account && m.ledger >= line.lastModifiedLedger)
+    const status = legacyPool ? 'not_attested' : sum.equals(line.amount) ? 'match' : 'mismatch'
+    checks.push({ account, asset, chain: line.amount, recorded: sum, ledger: line.lastModifiedLedger, outstanding: null, status, ...(legacyPool ? {reason: 'Pool shares were already held before share movements were recorded.'} : {}) })
   }
   for (const [asset, sum] of recorded) {
     const status = issuerOf(asset) === account ? 'issuer' : sum.isZero() ? 'match' : 'mismatch'
@@ -163,6 +175,62 @@ export async function attestBalances(options: AttestOptions): Promise<BalanceChe
     }
   }
 
+  // In attestBalances(), read supplies before catching sources up, then use the
+// supply ledger to include only movements at or before that ledger:
+const supplies = balances.supplies === undefined ? [] : await balances.supplies(account)
+
+for (let attempt = 1; ; attempt++) {
+  for (const source of sources) await catchUp(store, source, tenantId, account)
+
+  const opening = await store.getAccountOpening(tenantId, balances.network, account)
+  const movements = await recorded(store, tenantId, balances.network, account)
+  let found = compareBalances(snapshot, movements, opening)
+
+  for (const supply of supplies) {
+    const issuer = issuerOf(supply.asset)
+    if (issuer !== account) continue
+
+    const atSupplyLedger = movements.filter(
+      (m) => m.account === account &&
+        m.amount.asset === supply.asset &&
+        (supply.ledger === null || m.ledger <= supply.ledger),
+    )
+    let sum = Money.zero(supply.asset, supply.outstanding.decimals)
+    for (const movement of atSupplyLedger) sum = sum.add(signedAmount(movement))
+
+    const expected = supply.outstanding.negate()
+    const opened = opening !== null
+    const status = opened
+      ? 'issuer' as const
+      : sum.equals(expected)
+        ? 'supply_match' as const
+        : sum.compare(expected) > 0
+          ? 'supply_missing_issue' as const
+          : 'supply_short' as const
+
+    found = found.filter((check) => check.asset !== supply.asset)
+    found.push({
+      account,
+      asset: supply.asset,
+      chain: Money.zero(supply.asset, supply.outstanding.decimals),
+      recorded: sum,
+      ledger: supply.ledger,
+      outstanding: supply.outstanding,
+      status,
+      ...(opened ? { reason: 'Account opening balances include pre-nostro issuer history.' } : {}),
+    })
+  }
+
+  const hasMismatch = found.some(
+    (check) => check.status === 'mismatch' || check.status === 'supply_missing_issue',
+  )
+  if (attempt >= attempts || !hasMismatch) {
+    checks.push(...found)
+    break
+  }
+  await sleep(retryDelayMs)
+}
+  
   const checks: BalanceCheck[] = []
   for (const account of options.accounts) {
     const snapshot = await balances.snapshot(account)

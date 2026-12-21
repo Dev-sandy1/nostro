@@ -7,6 +7,7 @@
  */
 import type { JournalEntry, NewJournalLine, Side } from '../model/index.js'
 import { ValidationError, assertStorableText } from '../model/index.js'
+import { ConstraintError, NotFoundError } from '../store/index.js'
 import type { Store } from '../store/index.js'
 
 export interface PostManualEntryOptions {
@@ -19,6 +20,8 @@ export interface PostManualEntryOptions {
   readonly reason?: string
   readonly postedBy?: string | null
   readonly movementId?: string | null
+  /** Default entity for every line; a line's own entityId wins. (issue #216) */
+  readonly entityId?: string | null
 }
 
 export interface ReverseManualEntryOptions {
@@ -71,6 +74,14 @@ export async function postManualEntry(options: PostManualEntryOptions): Promise<
 
   return store.transaction(async (tx) => {
     if (movementId != null) throw new ValidationError('movementId', 'manual entries cannot name a movement')
+    const postedLines = lines.map((line) => ({
+      ...line,
+      ...(line.entityId === undefined && options.entityId != null ? { entityId: options.entityId } : {}),
+    }))
+    if (options.entityId != null) {
+      const entity = await tx.getEntity(tenantId, options.entityId)
+      if (entity === null) throw new ValidationError('entityId', `unknown entity ${options.entityId}`)
+    }
     return tx.postJournalEntry({
       tenantId,
       movementId: movementId ?? null,
@@ -78,7 +89,7 @@ export async function postManualEntry(options: PostManualEntryOptions): Promise<
       kind: 'manual',
       ...(options.effectiveAt !== undefined ? { effectiveAt: options.effectiveAt } : {}),
       description: desc,
-      lines,
+      lines: postedLines,
     })
   })
 }
@@ -93,28 +104,28 @@ export async function reverseManualEntry(options: ReverseManualEntryOptions): Pr
   assertStorableText('reason', reason)
 
   return store.transaction(async (tx) => {
-    let target: JournalEntry | undefined
-    let afterSeq: number | undefined
-    for (;;) {
-      const entries = await tx.listJournalEntries({ tenantId, limit: 500, ...(afterSeq === undefined ? {} : { afterSeq }) })
-      target = entries.find(e => e.id === entryId)
-      if (target || entries.length < 500) break
-      afterSeq = entries[entries.length - 1]!.seq
-    }
+    const [target] = await tx.listJournalEntries({ tenantId, entryId })
     if (target === undefined) {
-      throw new Error(`Manual entry ${entryId} not found in tenant ${tenantId}`)
+      throw new NotFoundError('journal_entry', entryId)
     }
 
-    if (target.kind !== 'manual') throw new ValidationError('entryId', 'only manual entries can be reversed here')
+    if (target.kind !== 'manual' || target.reversesEntryId !== null) {
+      throw new ValidationError('entryId', 'only unreversed manual entries can be reversed here')
+    }
+    if ((await tx.listJournalEntries({ tenantId, reversesEntryId: entryId })).length > 0) {
+      throw new ConstraintError('journal_already_reversed', `manual entry ${entryId} has already been reversed`)
+    }
 
     // Invert lines: debit -> credit, credit -> debit
     const reversedLines: NewJournalLine[] = target.lines.map((l) => ({
       account: l.account,
+      entityId: l.entityId ?? null,
       role: l.role,
       side: (l.side === 'debit' ? 'credit' : 'debit') as Side,
       amount: l.amount,
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
+      dimensions: l.dimensions ?? null,
     }))
 
     const desc = `Reversal of ${entryId}: ${target.description}`
@@ -122,7 +133,9 @@ export async function reverseManualEntry(options: ReverseManualEntryOptions): Pr
     if (options.postedBy) assertStorableText('postedBy', options.postedBy)
     if (options.note) assertStorableText('note', options.note)
     return tx.postJournalEntry({
-      tenantId, kind: 'manual',
+      tenantId,
+      kind: 'manual',
+      reversesEntryId: target.id,
       effectiveAt: options.effectiveAt ?? new Date(),
       description: `${desc} (Reason: ${reason})${options.note ? ` (Note: ${options.note})` : ''}${options.postedBy ? ` [by ${options.postedBy}]` : ''}`,
       lines: reversedLines,

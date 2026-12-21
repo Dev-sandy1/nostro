@@ -5,6 +5,46 @@ before 1.0, a minor version may change the API.
 
 ## Unreleased
 
+- **Release and image smoke checks (#274).** `scripts/release-packages.mjs` is the single source of
+  publishable packages in dependency order; `release.yml` and `scripts/check-packages.mjs` use it
+  (including `@nostro-labs/client`). `scripts/smoke-image.sh` runs in CI and image builds: migrate,
+  serve, healthy, an authenticated API call, 401 without a key, non-root, and clean stop. The image
+  has a node-based `HEALTHCHECK` on `/v1/health`. The compose example pulls `ghcr.io/nostro-labs/nostro`
+  by default, with `compose.build.yaml` for local builds.
+
+- **Payment requests (#254).** `paymentRequest()` turns an expectation and a network into what a
+  payer needs: the `G...` account, the `M...` address if there is one, the memo to send, the amount
+  still owed, the asset, an unsigned SEP-7 `web+stellar:pay` link and a list of warnings. The memo is
+  the expectation's own, else its muxed id as `MEMO_ID`, else its reference as `MEMO_TEXT` when it
+  fits in 28 bytes, else none with a `no_memo` warning. A contract token has no link. Served as
+  `GET /v1/expectations/{id}/payment-request?network=public|testnet` (422 `not_payable` for a debit,
+  409 `expectation_closed` for a settled or cancelled expectation), `nostro payment-request
+  <reference> --network <name>`, `getPaymentRequest()` in `@nostro-labs/client` and
+  `get_payment_request()` in the Python client.
+- **API key expiry, rotation and a request limit (#255).** `api_keys` gains `expires_at`,
+  `rate_per_minute` and `replaced_by`, with a migration in each SQL store; existing keys never
+  expire. `nostro keys create --expires <date|30d> --rate <n>`, `nostro keys rotate <id> --overlap
+  <hours>` (same tenant, label, scopes and rate; the old key expires after the overlap, 24 hours by
+  default), and `nostro keys list` shows each key as active, expired or revoked. An expired key gets
+  the same 401 as a wrong one. `createServer({ rateLimit: { perMinute } })` adds a per-key token
+  bucket checked after authentication; over the limit is `429 too_many_requests` with `Retry-After`.
+  `nostro serve --api-rate <n>` sets the default (600; 0 turns it off). Store contract: `ApiKeyRow`
+  gains `expiresAt`, `ratePerMinute` and `replacedBy`, and `StoreTx` gains `replaceApiKey()`.
+- **Find a payment from the CLI (#258).** `nostro movements` lists the newest ledger first (the stores
+  used to return the oldest) and takes `--tx`, `--payer`, `--kind`, `--from`, `--to`, `--from-ledger`,
+  `--to-ledger`, `--memo`, `--after <seq>` (pages in seq order) and `--jsonl`; its table gains the
+  transaction and the `M...` address. `nostro show <hash>` finds every movement of a transaction.
+  `MovementQuery` gains `order: 'seq' | 'newest'` (newest is ledger then seq, descending, and cannot be
+  combined with `afterSeq`) and `memo`, an exact match on the stored memo value of any type, with an
+  index on tenant and memo in each SQL store. `GET /v1/movements` takes `?memo=`, as do both clients.
+- **examples/invoicing is rebuilt as two processes (#261).** `nostro serve`, and an app that uses
+  `@nostro-labs/client` over `node:http`, receives the webhooks, and keeps invoices and handled event
+  ids in its own SQLite file. The event id and the status change are written in one transaction, and
+  a late or replayed event never moves an invoice back. A Horizon stand-in serves recorded responses,
+  so it runs offline; the README shows how to use testnet instead. `npm start` runs everything and
+  Ctrl-C stops it. CI runs the README's commands and the smoke test from the packed packages
+  (`scripts/check-invoicing-example.mjs`). This fixes the old example's invalid account checksum,
+  its use of `partial` where the status is `partially_paid`, and invoices kept in memory.
 - **Wallet health monitoring & balance limits (#181).** Added `WALLET_PROBLEM` exceptions
   (`frozen`, `no_trustline`, `closed`, `low_balance`, `high_balance`), CAP-33 reserve calculation
   from latest ledger `base_reserve_in_stroops` with selling liabilities deducted, `wallet_limits`
@@ -75,9 +115,12 @@ before 1.0, a minor version may change the API.
   `allocation_account_mismatch` and `allocation_direction_mismatch` (an allocation on the wrong
   account or in the wrong direction), and `expectation_cancelled_with_allocations`. A new I4
   invariant checks the event log: `event_missing` (a decided movement with no
-  `movement.decided` event) and `event_chain_broken` (the last event does not match the current
-  disposition). The event check is opt-in (`events: true`, `nostro doctor --events`) because the
-  log can be larger than the movement table.
+  `movement.decided` event) and `event_chain_broken` (a broken transition or a final disposition
+  mismatch). Suspect expectations and event chains are re-read inside a transaction before they
+  become findings. Pruned event history is counted as not checked; retained chains are checked from
+  their first retained event. `EventQuery` can restrict a read to one `subjectId`. The event check
+  is opt-in (`events: true`, `nostro doctor --events`) because the log can be larger than the
+  movement table.
 - **Issuer accounts attest against asset supply.** `BalanceSource` gains an optional `supply()`
   method. When the account issues an asset, `attestBalances()` reads the asset's outstanding supply
   from Horizon's `/assets` endpoint and checks that the issuer's signed movements net to minus it.
@@ -207,7 +250,7 @@ webhooks.
 - **Matching:** truncated text memos, `MEMO_HASH` references, known-payer corroboration, amount
   fingerprints, claimable-balance lifecycles, several payments in one transaction, path-payment
   slippage, and one payment covering several invoices with no per-invoice reference.
-- **Balance attestation** does not cover issuer accounts or liquidity pool shares, nor history
+- **Balance attestation** does not cover issuer accounts, nor history
   that Horizon no longer keeps.
 - **Sources:** Horizon only. There is no Stellar RPC source, and no SEP-41 contract tokens.
 - **Accounting:** generic CSV export only, with no accounting periods.

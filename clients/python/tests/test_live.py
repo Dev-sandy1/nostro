@@ -20,7 +20,7 @@ live = pytest.mark.skipif(
     reason="set NOSTRO_TEST_API_URL and NOSTRO_TEST_API_KEY to test against a live server",
 )
 
-ACCOUNT = "G" + "A" * 55
+ACCOUNT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 
 
 def live_client() -> Client:

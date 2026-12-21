@@ -18,6 +18,8 @@ export type FindingCode =
   | 'disposition_unsupported'
   | 'allocation_asset'
   | 'allocation_over_movement'
+  | 'supply_missing_issue'
+  | 'supply_short'
   | 'muxed_id_duplicate'
   | 'expectation_status_mismatch'
   | 'allocation_over_expectation'
@@ -33,6 +35,7 @@ export type FindingCode =
   | 'journal_cash_mismatch'
   | 'journal_stale'
   | 'manual_entry_touches_cash'
+  | 'accrual_mismatch'
   // I4 — event log integrity
   | 'event_missing'
   | 'event_chain_broken'

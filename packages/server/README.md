@@ -22,18 +22,24 @@ await app.listen({ port: 8080 })
 |---|---|
 | `GET /v1/health` | `{ "ok": true }`; needs no key |
 | `GET /v1/openapi.json` | the OpenAPI 3.1 document for all of this; needs no key |
-| `GET /v1/movements` | `?disposition=`, `?account=`, `?txHash=`, `?from=`, `?to=`, `?fromLedger=`, `?toLedger=`, `?counterparty=`, `?kind=` |
+| `GET /v1/movements` | `?disposition=`, `?account=`, `?entityId=`, `?txHash=`, `?from=`, `?to=`, `?fromLedger=`, `?toLedger=`, `?counterparty=`, `?kind=`, `?asset=`, `?direction=`, `?amount=`, `?minAmount=`, `?maxAmount=`, `?decimals=`, `?order=asc\|desc` |
+| `GET /v1/movements.csv` | stream movements as CSV (`?includeMemo=true`, same filters) |
 | `GET /v1/movements/{id}` | the movement, its allocations, exceptions and journal entries |
-| `GET /v1/expectations` | `?status=open,partially_paid`, `?account=` |
+| `GET /v1/expectations` | `?status=open,partially_paid`, `?account=`, `?asset=`, `?direction=`, `?amount=`, `?minAmount=`, `?maxAmount=`, `?decimals=`, `?dueFrom=`, `?dueTo=`, `?overdue=true`, `?referencePrefix=`, `?order=asc\|desc` |
+| `GET /v1/expectations.csv` | stream expectations as CSV (same filters) |
 | `GET /v1/expectations/by-reference` | `?reference=`, lookup by unique reference |
 | `GET /v1/expectations/{id}` | the expectation and its allocations |
 | `POST /v1/expectations` | record one; `201` with `Location`, `409` if the reference is taken |
 | `POST /v1/expectations/batch` | create or compare 1–1000 expectations; request body limit 2 MiB; creates each item independently and returns `207` when any reference has different fields |
-| `GET /v1/exceptions` | `?status=`, `?code=`, `?movementId=`, `?expectationId=` |
+| `GET /v1/exceptions` | `?status=`, `?code=`, `?movementId=`, `?expectationId=`, `?order=asc\|desc` |
+| `GET /v1/exceptions.csv` | stream exceptions as CSV |
 | `GET /v1/exceptions/{id}` | the exception, its movement and its expectation |
 | `POST /v1/exceptions/{id}/resolve` | decide it: `{ "action": "apply", "allocations": [{ "reference": "INV-1" }], "note": "..." }`, `{ "action": "ignore", "note": "..." }` or `{ "action": "close", "note": "..." }`; see [When a person decides](../../docs/matching.md#when-a-person-decides) |
-| `GET /v1/journal` | `?from=`, `?to=` (ISO 8601, effective dates) |
+| `POST /v1/exceptions/resolve` | batch resolve exceptions |
+| `GET /v1/allocations.csv` | stream allocations as CSV (`?movementId=`, `?expectationId=`) |
+| `GET /v1/journal` | `?from=`, `?to=` (ISO 8601, effective dates), `?entityId=`, `?order=asc\|desc` |
 | `GET /v1/journal.csv` | the journal as CSV, streamed |
+| `POST /v1/exports/{format}` | stream an accounting export (`quickbooks`, `xero`, `beancount`, `ofx`) |
 | `GET /v1/events` | the event log ([docs/webhooks.md](../../docs/webhooks.md)), for clients that would rather poll than receive webhooks |
 | `GET /v1/accounts` | the watched accounts, each with its sync state per network and source: saved cursor, last attempt and success, whether caught up, and the last error |
 | `POST /v1/accounts` | `{ "account": "G..." }` starts syncing it on the next round; `201`, or `200` if already watched |
@@ -44,6 +50,15 @@ await app.listen({ port: 8080 })
 | `GET /v1/webhooks/{consumer}/status` | one consumer's position, lag, last attempt, success and failure |
 | `GET /v1/webhooks/{consumer}/attempts` | `?outcome=success\|failure`, `?limit=`, `?after=`; attempts, newest first |
 | `POST /v1/webhooks/{consumer}/replay` | `{ "expectedSeq": 42, "toSeq": 39, "actor": "ops@example.com" }`; `409` if the position moved, `410` if it was pruned, `422` if the rewind is invalid |
+| `GET /v1/entities` | list entities for the caller tenant |
+| `POST /v1/entities` | `{ "id": "...", "name": "..." }` creates an entity; `409` `entity_exists` if taken |
+| `GET /v1/entities/{id}/accounts` | list wallet accounts assigned to the entity; `404` if unknown |
+| `POST /v1/entities/{id}/accounts` | `{ "account": "G...", "network": "testnet" }` assigns an account; `409` `account_assigned` if already owned |
+| `GET /v1/openings` | list account openings (`?network=`, `?account=`, `?limit=`) |
+| `GET /v1/audit` | list API write audit entries (`?keyId=`, `?subjectId=`, `?operationId=`, `?from=`, `?to=`, `?order=asc\|desc`) |
+| `GET /v1/operator/keys` | list stored API keys (`?tenant=`); requires `operator` scope |
+| `POST /v1/operator/keys` | `{ "tenant": "...", "label": "...", "scopes": [...] }` creates a stored key (`Cache-Control: no-store`); requires `operator` scope |
+| `DELETE /v1/operator/keys/{id}` | revoke a stored API key; requires `operator` scope |
 
 - **Authentication.** `Authorization: Bearer <key>`. The key decides the tenant, so a caller can never
   ask for another tenant's records. Keys come from two places. `storedKeys(store)` looks each key up
@@ -51,10 +66,26 @@ await app.listen({ port: 8080 })
   `nostro keys` manages them. `apiKeys()` takes keys from configuration, keeps only their digests,
   compares in constant time, and refuses keys shorter than 32 characters (`openssl rand -hex 32`).
   A wrong key and a revoked key get the same `401`. `firstOf()` tries several of these in turn.
-- **Scopes.** Each key carries scopes, and each route needs one: `read` (every GET except the ones
-  below), `events` (`GET /v1/events`), `webhooks` (consumer status, attempts and replay),
-  `expectations` (create, cancel, amend), `exceptions` (resolve), `journal` (post, move, chart) and
-  `accounts` (start and stop watching an account; reading the watch list needs `read`).
+- **Expiry and rotation.** A stored key can have an expiry (`nostro keys create --expires 30d`). From
+  that moment it gets the same `401` as a wrong key, while `serve` keeps running; `storedKeys(store,
+  { now })` takes a clock for tests. `rotateStoredKey(store, id, { overlapMs })` (`nostro keys rotate
+  <id> --overlap <hours>`) creates a key with the same tenant, label, scopes and rate, returns it
+  once, and makes the old key expire after the overlap (24 hours by default). A revoked or expired
+  key cannot be rotated. Keys that existed before expiries never expire.
+- **Request limit.** `createServer({ ..., rateLimit: { perMinute } })` gives each key a token bucket
+  in memory that holds one minute of requests and starts full. It is checked after authentication
+  and before the handler. A key over its limit gets `429 too_many_requests` with `Retry-After` in
+  whole seconds, rounded up; other keys, of the same tenant or not, are unaffected. A stored key
+  can carry its own rate (`nostro keys create --rate <n>`); other keys, including those from
+  `NOSTRO_API_KEYS` or `--keys-file`, use `perMinute`. `nostro serve` sets it with `--api-rate`
+  (default 600; `0` turns the default off, leaving only keys with their own rate limited).
+  `createServer()` has no limit unless `rateLimit` is given, so library users see no change. The
+  count is per process: two `serve` processes behind one load balancer each count on their own, so
+  together they let a key through at up to twice its rate. `--rate-limit` is unrelated: it paces
+  requests to Horizon.
+- **Scopes.** Each key carries scopes, and each route needs one: `read` (every GET except events, webhooks, audit, and operator keys), `events` (`GET /v1/events`), `webhooks` (consumer status, attempts and replay),
+  `expectations` (create, cancel, amend), `exceptions` (resolve), `journal` (post, move, chart),
+  `accounts` (watch/unwatch accounts, create entities, assign entity accounts), `audit` (`GET /v1/audit`), and `operator` (cross-tenant key management on `/v1/operator/keys`; never granted implicitly and cannot be created over the API).
   A key without the route's scope gets `403 forbidden`. The OpenAPI document names each operation's
   scope under the bearer scheme. `apiKeys({ key: { tenant, scopes: ['read'] } })` narrows a key; a
   bare tenant string keeps every scope, as keys did before scopes existed.

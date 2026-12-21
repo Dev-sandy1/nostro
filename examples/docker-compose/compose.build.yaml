@@ -1,0 +1,12 @@
+# Build the image from this repository instead of pulling the published one.
+# Usage: docker compose -f compose.yaml -f compose.build.yaml up -d --build
+services:
+  migrate:
+    build: ../..
+    image: nostro:example
+  nostro:
+    build: ../..
+    image: nostro:example
+  receiver:
+    build: ../..
+    image: nostro:example

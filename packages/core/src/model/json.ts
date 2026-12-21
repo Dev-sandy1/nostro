@@ -92,6 +92,8 @@ export interface ExpectationJson {
 }
 
 export interface AllocationJson {
+  readonly reversedAt?: string | null
+  readonly reversalReason?: string | null
   readonly id: string
   readonly movementId: string
   readonly expectationId: string
@@ -130,12 +132,16 @@ export interface JournalLineJson {
   readonly asset: AssetId
   readonly expectationId: string | null
   readonly exceptionId: string | null
+  /** The linked expectation's metadata at posting time (issue #217). */
+  readonly dimensions?: Readonly<Record<string, string>> | null
 }
 
 export interface JournalEntryJson {
   readonly id: string
   readonly seq: number
   readonly movementId: string | null
+  readonly expectationId: string | null
+  readonly reversesEntryId: string | null
   readonly postingNo: number | null
   readonly kind: JournalEntryKind
   readonly effectiveAt: string
@@ -210,6 +216,7 @@ export function allocationJson(a: Allocation): AllocationJson {
     expectationId: a.expectationId,
     amount: a.amount.toString(),
     asset: a.amount.asset,
+    ...(a.reversedAt ? { reversedAt: a.reversedAt.toISOString(), reversalReason: a.reversalReason ?? null } : {}),
     strategy: a.strategy,
     score: a.score,
     decision: a.decision ?? null,
@@ -241,6 +248,8 @@ export function journalEntryJson(j: JournalEntry): JournalEntryJson {
     id: j.id,
     seq: j.seq,
     movementId: j.movementId,
+    expectationId: j.expectationId,
+    reversesEntryId: j.reversesEntryId,
     postingNo: j.postingNo,
     kind: j.kind,
     effectiveAt: j.effectiveAt.toISOString(),
@@ -255,6 +264,7 @@ export function journalEntryJson(j: JournalEntry): JournalEntryJson {
       asset: l.amount.asset,
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
+      ...(l.dimensions === undefined ? {} : { dimensions: l.dimensions }),
     })),
   }
 }
@@ -386,6 +396,7 @@ export function allocationFromJson(j: AllocationJson, tenantId = ''): Allocation
     movementId: j.movementId,
     expectationId: j.expectationId,
     amount: moneyFromJson(j.amount, j.asset),
+    ...(j.reversedAt ? { reversedAt: new Date(j.reversedAt), reversalReason: j.reversalReason ?? null } : {}),
     strategy: j.strategy,
     score: j.score,
     decision: j.decision ?? null,
@@ -418,6 +429,8 @@ export function journalEntryFromJson(j: JournalEntryJson, tenantId = ''): Journa
     tenantId,
     seq: j.seq,
     movementId: j.movementId,
+    expectationId: j.expectationId,
+    reversesEntryId: j.reversesEntryId,
     postingNo: j.postingNo,
     kind: j.kind,
     effectiveAt: new Date(j.effectiveAt),
@@ -431,6 +444,7 @@ export function journalEntryFromJson(j: JournalEntryJson, tenantId = ''): Journa
       amount: moneyFromJson(l.amount, l.asset),
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
+      ...(l.dimensions === undefined ? {} : { dimensions: l.dimensions }),
     })),
   }
 }

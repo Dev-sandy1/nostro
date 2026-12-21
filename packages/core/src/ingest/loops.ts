@@ -19,6 +19,8 @@ import type { PostOptions } from '../journal/index.js'
 import { deliverWebhooks } from '../webhooks/index.js'
 import type { DeliverOptions } from '../webhooks/index.js'
 
+const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
+
 // ---------------------------------------------------------------------------
 // syncUntilCaughtUp
 // ---------------------------------------------------------------------------
@@ -57,6 +59,7 @@ export interface SyncUntilCaughtUpOptions {
   readonly once?: boolean
   /** Abort between rounds; the current round finishes first. */
   readonly signal?: AbortSignal
+  readonly sourceRecords?: boolean
   /** After each round, with the streams that round read. */
   readonly onRound?: (source: MovementSource, streams: readonly StreamProgress[]) => Promise<void>
 }
@@ -98,11 +101,13 @@ export async function syncUntilCaughtUp(options: SyncUntilCaughtUpOptions): Prom
         tenantId,
         accounts: remaining.map((r) => r.account),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
+        ...(options.sourceRecords === undefined ? {} : { sourceRecords: options.sourceRecords }),
       })
       report.accounts.forEach((r, i) => addStream(remaining[i]!, r))
       await options.onRound?.(source, remaining)
       if (options.once === true) break
       remaining = remaining.filter((r) => !r.caughtUp && !r.contended && r.error === null)
+      await yieldToEventLoop()
     }
     if (aborted) break
   }
@@ -166,6 +171,7 @@ export async function reconcileUntilDone(options: ReconcileUntilDoneOptions): Pr
     for (const { movementId, error } of report.errors) totals.errors.set(movementId, error.message)
     // A movement that failed stays pending, so stop once a round decides nothing new.
     if (report.processed + report.skipped === 0) return { ...totals, aborted: false }
+    await yieldToEventLoop()
   }
 }
 
@@ -185,7 +191,10 @@ export interface PostUntilDoneOptions extends PostOptions {
 export interface PostUntilDoneReport {
   readonly examined: number
   readonly posted: Readonly<Record<JournalEntryKind, number>>
-  readonly errors: readonly { readonly movementId: string; readonly error: string }[]
+  readonly errors: readonly {
+    readonly movementId: string
+    readonly error: string
+  }[]
   /** True when the signal fired before everything was posted. */
   readonly aborted: boolean
 }
@@ -193,7 +202,15 @@ export interface PostUntilDoneReport {
 /** Post to the journal until every decision is reflected, or the signal fires. */
 export async function postUntilDone(options: PostUntilDoneOptions): Promise<PostUntilDoneReport> {
   const { store, tenantId } = options
-  const posted: Record<JournalEntryKind, number> = { initial: 0, reclass: 0, correction: 0, conversion: 0, manual: 0, opening: 0 }
+  const posted: Record<JournalEntryKind, number> = {
+    initial: 0,
+    reclass: 0,
+    correction: 0,
+    conversion: 0,
+    manual: 0,
+    opening: 0,
+    accrual: 0,
+  }
   const errors = new Map<string, string>()
   let examined = 0
   for (let afterSeq: number | undefined; ; ) {
@@ -201,7 +218,10 @@ export async function postUntilDone(options: PostUntilDoneOptions): Promise<Post
       return {
         examined,
         posted,
-        errors: [...errors].map(([movementId, error]) => ({ movementId, error })),
+        errors: [...errors].map(([movementId, error]) => ({
+          movementId,
+          error,
+        })),
         aborted: true,
       }
     }
@@ -218,11 +238,15 @@ export async function postUntilDone(options: PostUntilDoneOptions): Promise<Post
       return {
         examined,
         posted,
-        errors: [...errors].map(([movementId, error]) => ({ movementId, error })),
+        errors: [...errors].map(([movementId, error]) => ({
+          movementId,
+          error,
+        })),
         aborted: false,
       }
     }
     afterSeq = report.lastSeq
+    await yieldToEventLoop()
   }
 }
 
@@ -239,7 +263,10 @@ export interface DeliverUntilDoneOptions extends Omit<DeliverOptions, 'store' | 
 
 export interface DeliverUntilDoneReport {
   readonly delivered: number
-  readonly failure: { readonly eventId: string; readonly reason: string } | null
+  readonly failure: {
+    readonly eventId: string
+    readonly reason: string
+  } | null
   readonly contended: boolean
   /** True when the signal fired before everything was delivered. */
   readonly aborted: boolean
@@ -252,7 +279,12 @@ export async function deliverUntilDone(options: DeliverUntilDoneOptions): Promis
   let lastContended = false
   for (;;) {
     if (options.signal?.aborted === true) {
-      return { delivered: total, failure: lastFailure, contended: lastContended, aborted: true }
+      return {
+        delivered: total,
+        failure: lastFailure,
+        contended: lastContended,
+        aborted: true,
+      }
     }
     const { store, tenantId, ...rest } = options
     const report = await deliverWebhooks({ store, tenantId, ...rest })
@@ -261,5 +293,10 @@ export async function deliverUntilDone(options: DeliverUntilDoneOptions): Promis
     lastContended = report.contended
     if (report.delivered === 0 || report.failure !== null || report.contended) break
   }
-  return { delivered: total, failure: lastFailure, contended: lastContended, aborted: false }
+  return {
+    delivered: total,
+    failure: lastFailure,
+    contended: lastContended,
+    aborted: false,
+  }
 }
