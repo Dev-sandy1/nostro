@@ -13,7 +13,7 @@ const READ_KEY = 'rd-'.padEnd(40, '2')
 const ACCT_KEY = 'ac-'.padEnd(40, '3')
 const AUDIT_KEY = 'au-'.padEnd(40, '4')
 const G1 = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
-const G2 = 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBJ5G'
+const G2 = 'GAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCF6M'
 
 describe('issues #250, #251, #252, #253', () => {
   it('#250: operator key creates tenant key, tenant creates entity & assigns wallet, revokes key', async () => {

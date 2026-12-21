@@ -4,7 +4,7 @@ import { MemoryStore, Money, NATIVE } from '@nostro-labs/nostro'
 import type { Memo } from '@nostro-labs/nostro'
 import { apiKeys, buildOpenApi, createServer } from '../src/index.js'
 
-const A = `G${'A'.repeat(55)}`
+const A = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
 const KEY = 'a'.repeat(64)
 const OTHER = 'b'.repeat(64)
 

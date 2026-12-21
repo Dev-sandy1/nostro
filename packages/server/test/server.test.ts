@@ -8,8 +8,8 @@ import { FakeHorizon } from 'nostro-testkit'
 import { apiKeys, createServer, firstOf, keyDigest, storedKeys } from '../src/index.js'
 import type { RoundRecord, RoundRunner } from '../src/index.js'
 
-const A = `G${'A'.repeat(55)}`
-const B = `G${'B'.repeat(55)}`
+const A = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
+const B = 'GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H'
 const CASH = `assets:stellar:testnet:${A}`
 const ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN'
 const ACME_KEY = 'a'.repeat(64)

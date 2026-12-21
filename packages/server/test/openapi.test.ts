@@ -10,8 +10,8 @@ import { HorizonEffectsSource, HorizonFeesSource, MemoryStore, Money, NATIVE, re
 import { FakeHorizon } from 'nostro-testkit'
 import { apiKeys, buildOpenApi, createServer } from '../src/index.js'
 
-const A = `G${'A'.repeat(55)}`
-const B = `G${'B'.repeat(55)}`
+const A = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
+const B = 'GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H'
 const KEY = 'a'.repeat(64)
 // ajv-formats is CommonJS: under NodeNext its default export arrives wrapped.
 const addFormats = (formats as unknown as { default: typeof formats.default }).default
