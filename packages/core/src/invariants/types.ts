@@ -18,6 +18,8 @@ export type FindingCode =
   | 'disposition_unsupported'
   | 'allocation_asset'
   | 'allocation_over_movement'
+  | 'supply_missing_issue'
+  | 'supply_short'
   | 'muxed_id_duplicate'
   | 'expectation_status_mismatch'
   | 'allocation_over_expectation'
