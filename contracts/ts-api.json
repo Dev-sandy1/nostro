@@ -2066,7 +2066,7 @@
                 "name": "DoctorOptions"
               },
               {
-                "declaration": "export interface DoctorReport { /** No finding is an error. Warnings do not make a report fail. */ readonly ok: boolean; readonly findings: readonly Finding[]; readonly movements: { readonly total: number; readonly byDisposition: Readonly<Record<Disposition, number>>; /** When the oldest movement still waiting to be decided happened. */ readonly oldestPending: Date | null; }; readonly journal: { readonly entries: number; /** Per asset across every entry. Debits equal credits when I3 holds. */ readonly totals: readonly JournalTotal[]; }; /** One check per account and asset, or `null` when balances were not attested. */ readonly balances: readonly BalanceCheck[] | null; }",
+                "declaration": "export interface DoctorReport { /** No finding is an error. Warnings do not make a report fail. */ readonly ok: boolean; readonly findings: readonly Finding[]; readonly movements: { readonly total: number; readonly byDisposition: Readonly<Record<Disposition, number>>; /** When the oldest movement still waiting to be decided happened. */ readonly oldestPending: Date | null; }; readonly journal: { readonly entries: number; /** Per asset across every entry. Debits equal credits when I3 holds. */ readonly totals: readonly JournalTotal[]; }; /** One check per account and asset, or `null` when balances were not attested. */ readonly balances: readonly BalanceCheck[] | null; /** Event history examined when `events` was requested; pruned movements are not checked. */ readonly events: { readonly checked: number; readonly notChecked: number; }; }",
                 "kind": [
                   "interface"
                 ],
@@ -2205,7 +2205,7 @@
                 "type": "typeof EventHistoryPrunedError"
               },
               {
-                "declaration": "export interface EventQuery { readonly tenantId: string; /** Events with `seq` greater than this. */ readonly afterSeq?: number; readonly limit?: number; }",
+                "declaration": "export interface EventQuery { readonly tenantId: string; /** Restrict events to one movement, expectation or exception. */ readonly subjectId?: string; /** Events with `seq` greater than this. */ readonly afterSeq?: number; readonly limit?: number; }",
                 "kind": [
                   "interface"
                 ],

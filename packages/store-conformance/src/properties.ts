@@ -145,7 +145,7 @@ export async function checkBooks(store: Store, tenantId: string, delivered: Deli
     if (e.status === 'cancelled') expect(sum.isZero(), `${at} was cancelled with money on it`).toBe(true)
   }
 
-  const report = await doctor({ store, tenantId })
+  const report = await doctor({ store, tenantId, events: true })
   expect(report.findings).toEqual([])
   expect(report.movements.byDisposition.pending).toBe(0)
 
