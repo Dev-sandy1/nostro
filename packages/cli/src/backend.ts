@@ -135,7 +135,7 @@ export function remote(args: Args, io: Io): Remote | undefined {
 }
 
 /** Problem codes that are the caller's mistake, as in local CLI usage errors. */
-const USAGE_CODES = new Set(['invalid_request', 'invalid_expectation', 'invalid_resolution', 'invalid_replay'])
+const USAGE_CODES = new Set(['invalid_request', 'invalid_expectation', 'invalid_account', 'invalid_resolution', 'invalid_replay'])
 
 /** Turn an RFC 9457 problem into a CLI error carrying its code and the right exit status. */
 export function problemError(err: unknown): unknown {
