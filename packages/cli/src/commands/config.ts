@@ -4,7 +4,7 @@
  * books a command would open before it opens them. Secrets are never printed:
  * URLs are redacted and the API key is shown only as "hidden".
  */
-import { COMMON, NETWORK, database, flag, string, tenant } from '../args.js'
+import { COMMON, NETWORK, database, flag, tenant } from '../args.js'
 import { rawSetting, stringSetting, stringsSetting, numberSetting } from '../config.js'
 import type { Command } from '../command.js'
 import { json, table, write } from '../io.js'

@@ -75,6 +75,21 @@ function firstDifference(a: NewExpectation, b: Expectation): string | null {
   return 'fields'
 }
 
+/** An expectation from earlier in the same file, with the defaults the store would give it. */
+function asRecorded(e: NewExpectation | Expectation): Expectation {
+  if ('status' in e) return e
+  return {
+    ...e,
+    direction: e.direction ?? 'credit',
+    muxedId: e.muxedId ?? null,
+    memo: e.memo ?? null,
+    payers: e.payers ?? [],
+    dueAt: e.dueAt ?? null,
+    expiresAt: e.expiresAt ?? null,
+    metadata: e.metadata ?? {},
+  } as unknown as Expectation
+}
+
 interface RowOutcome {
   readonly line: number
   readonly reference: string
@@ -251,7 +266,7 @@ ${COMMON_HELP}`,
           outcomes.push({ line: row.line, reference: expectation.reference, kind: 'create', expectation })
           continue
         }
-        const difference = firstDifference(earlier, expectation)
+        const difference = firstDifference(expectation, asRecorded(earlier))
         if (difference === null) {
           outcomes.push({ line: row.line, reference: expectation.reference, kind: 'skip' })
         } else {
