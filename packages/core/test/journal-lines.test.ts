@@ -94,6 +94,7 @@ function posted(entries: readonly JournalEntry[], n: NewJournalEntry): JournalEn
       seq: entries.length + 1,
       movementId: n.movementId ?? null,
       expectationId: n.expectationId ?? null,
+      reversesEntryId: n.reversesEntryId ?? null,
       postingNo: n.postingNo ?? null,
       kind: n.kind,
       effectiveAt: n.effectiveAt ?? new Date('2026-10-12T00:00:00Z'),

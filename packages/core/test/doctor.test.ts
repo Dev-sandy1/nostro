@@ -101,6 +101,7 @@ describe('checkMovement', () => {
     seq: postingNo,
     movementId: 'm1',
     expectationId: null,
+    reversesEntryId: null,
     postingNo,
     kind: postingNo === 1 ? 'initial' : 'reclass',
     effectiveAt: OCCURRED,
