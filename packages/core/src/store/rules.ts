@@ -54,6 +54,11 @@ function sameMemo(a: Memo | null, b: Memo | null): boolean {
   return a.type === stored.type && a.value === stored.value
 }
 
+function sameMoney(a: Money | null, b: Money | null): boolean {
+  if (a === null || b === null) return a === b
+  return a.asset === b.asset && a.decimals === b.decimals && a.equals(b)
+}
+
 /** Whether a re-delivered movement states the same facts as the recorded one. */
 export function sameFacts(existing: Movement, incoming: NewMovement): boolean {
   return (
@@ -61,6 +66,7 @@ export function sameFacts(existing: Movement, incoming: NewMovement): boolean {
     existing.direction === incoming.direction &&
     existing.kind === incoming.kind &&
     existing.amount.equals(incoming.amount) &&
+    (existing.counterAmount === null || sameMoney(existing.counterAmount, incoming.counterAmount ?? null)) &&
     existing.counterparty === (incoming.counterparty ?? null) &&
     existing.muxedId === (incoming.muxedId ?? null) &&
     sameMemo(existing.memo, incoming.memo ?? null) &&

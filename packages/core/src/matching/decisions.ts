@@ -110,6 +110,10 @@ function movementOf(raw: DecisionInputsJson['movement']): Movement {
     ...rest,
     tenantId,
     amount: Money.parse(amount, asset),
+    counterAmount:
+      raw.counterAmount != null && raw.counterAsset != null
+        ? Money.parse(raw.counterAmount, raw.counterAsset)
+        : null,
     muxedId: muxedId === null ? null : BigInt(muxedId),
     memo: memoOf(memo),
     occurredAt: new Date(occurredAt),
@@ -124,6 +128,10 @@ function expectationOf(raw: DecisionCandidateJson['expectation']): Expectation {
     ...rest,
     tenantId,
     amount: Money.parse(amount, asset),
+    counterAmount:
+      raw.counterAmount != null && raw.counterAsset != null
+        ? Money.parse(raw.counterAmount, raw.counterAsset)
+        : null,
     muxedId: muxedId === null ? null : BigInt(muxedId),
     memo: memoOf(memo),
     payers: [...payers],

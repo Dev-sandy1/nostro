@@ -45,6 +45,27 @@ before 1.0, a minor version may change the API.
   Ctrl-C stops it. CI runs the README's commands and the smoke test from the packed packages
   (`scripts/check-invoicing-example.mjs`). This fixes the old example's invalid account checksum,
   its use of `partial` where the status is `partially_paid`, and invoices kept in memory.
+- **Wallet health monitoring & balance limits (#181).** Added `WALLET_PROBLEM` exceptions
+  (`frozen`, `no_trustline`, `closed`, `low_balance`, `high_balance`), CAP-33 reserve calculation
+  from latest ledger `base_reserve_in_stroops` with selling liabilities deducted, `wallet_limits`
+  storage across all stores, automatic opening/resolution deduplicated per `(account, asset, problem)`,
+  `GET/PUT/POST/DELETE /v1/limits` endpoints and TS client methods, `nostro limit` and
+  `nostro check-wallets` commands, and 5-minute background checks in `nostro serve`.
+- **Sponsor-based wallet discovery (#183).** Added `discovery_rules` and
+  `ignored_discovered_accounts` across all stores, `source: 'discovered'` on `watched_accounts`,
+  Horizon `/accounts?sponsor=` paging filtering account-level sponsors from trustline-only ones,
+  `nostro discover <add|list|remove|run>`, and 15-minute discovery loops in `nostro serve`.
+- **Path-payment counter amounts (#184).** Added optional `Movement.counterAmount` (stored as three
+  nullable columns `counter_asset`, `counter_decimals`, `counter_amount`), populated from Horizon
+  `path_payment_strict_send` and `path_payment_strict_receive` operations when asset or amount differs,
+  included `counterAmount`/`counterAsset` in JSON/CSV/CLI/client responses and `WRONG_ASSET` details,
+  and added `counterAsset` filtering on `GET /v1/movements`.
+- **Identifier-first candidate lookup & near-miss tightening (#185).** Added indexed `ExpectationQuery.memo`
+  filtering across all stores, full-status lookup (including `id`, `hash`, `text`, and cross-type) in
+  `reconcile()`, digit-only `memo_near_miss` down-scoring (`0.10`), digit-boundary protection on
+  `memo_contained`, suppression of weak memo signals when an exact identifier matches, and explicit
+  `UNMATCHED_NO_CANDIDATE` handling for cancelled expectations.
+
 - **Stellar RPC source for SEP-41 token movements.** `RpcTokenEventsSource` reads `getEvents` from
   a Stellar RPC endpoint, decodes base64 XDR without a new runtime dependency, and normalises
   `transfer`, `mint`, `burn` and `clawback` events into the same `Movement` records as Horizon. It is

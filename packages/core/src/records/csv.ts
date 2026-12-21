@@ -27,6 +27,8 @@ export const MOVEMENT_CSV_COLUMNS = [
   'disposition',
   'ignored_reason',
   'created_at',
+  'counter_amount',
+  'counter_asset',
 ] as const
 
 export const MOVEMENT_MEMO_COLUMN = 'memo_value'
@@ -167,6 +169,8 @@ export async function* movementCsvRows(options: MovementCsvOptions): AsyncGenera
         csvCell(movement.disposition),
         textCell(movement.ignoredReason),
         csvCell(movement.createdAt.toISOString()),
+        csvCell(movement.counterAmount === null ? null : movement.counterAmount.toString()),
+        csvCell(movement.counterAmount === null ? null : movement.counterAmount.asset),
       ]
       if (options.includeMemo) {
         const value = memoValue(movement.memo)

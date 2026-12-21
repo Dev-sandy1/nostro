@@ -193,19 +193,43 @@ async function candidatesFor(tx: StoreTx, movement: Movement, cache?: Expectatio
     for (const e of open) extraById.set(e.id, e)
   }
 
-  const addExtra = (list: readonly Expectation[]) => {
+  const addExtra = (list: readonly Expectation[], includeCancelled = false) => {
     for (const e of list) {
       // A muxed id only means something on its own base account.
-      if (e.status !== 'cancelled' && e.account === account && e.direction === direction && !candidatesById.has(e.id)) {
+      if (
+        (includeCancelled || e.status !== 'cancelled') &&
+        e.account === account &&
+        e.direction === direction &&
+        !candidatesById.has(e.id)
+      ) {
         extraById.set(e.id, e)
       }
     }
   }
-  if (movement.muxedId !== null) addExtra(await tx.listExpectations({ tenantId, muxedId: movement.muxedId }))
-  if (movement.memo?.type === 'id') addExtra(await tx.listExpectations({ tenantId, muxedId: movement.memo.value }))
+  if (movement.muxedId !== null) {
+    addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: movement.muxedId }), true)
+  }
+  if (movement.memo?.type === 'id') {
+    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'id', value: movement.memo.value } }), true)
+    addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: movement.memo.value }), true)
+    addExtra(await tx.getExpectationsByNormalizedReference(tenantId, movement.memo.value.toString()), true)
+  }
+  if (movement.memo?.type === 'hash') {
+    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'hash', value: movement.memo.value } }), true)
+  }
   if (movement.memo?.type === 'text') {
+    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'text', value: movement.memo.value } }), true)
     const normalized = normalizeReference(movement.memo.value)
-    if (normalized !== '') addExtra(await tx.getExpectationsByNormalizedReference(tenantId, normalized))
+    if (normalized !== '') {
+      addExtra(await tx.getExpectationsByNormalizedReference(tenantId, normalized), true)
+      if (/^\d{1,20}$/.test(normalized)) {
+        const asId = BigInt(normalized)
+        if (asId <= 18446744073709551615n) {
+          addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'id', value: asId } }), true)
+          addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: asId }), true)
+        }
+      }
+    }
   }
 
   if (extraById.size > 0) {

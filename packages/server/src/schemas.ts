@@ -103,6 +103,7 @@ const exceptionFilters = {
 export const query = {
   movements: orderedListQuery({
     ...movementFilters,
+    counterAsset: { type: 'string', minLength: 1, description: 'Path-payment counter asset (`native` or `CODE:ISSUER`).' },
     memo: {
       type: 'string',
       minLength: 1,
@@ -517,6 +518,37 @@ export const removeAccountQuery = {
   properties: { force: { type: 'boolean' } },
 } as const
 
+export const walletLimitsQuery = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    account: { type: 'string', pattern: ACCOUNT },
+    asset: { type: 'string', minLength: 1 },
+  },
+} as const
+
+export const walletLimitBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['account', 'asset'],
+  properties: {
+    account: { type: 'string', pattern: ACCOUNT },
+    asset: { type: 'string', minLength: 1, description: '`native` or `CODE:ISSUER`.' },
+    minAmount: { anyOf: [{ type: 'string', pattern: AMOUNT }, { type: 'null' }] },
+    maxAmount: { anyOf: [{ type: 'string', pattern: AMOUNT }, { type: 'null' }] },
+  },
+} as const
+
+export const removeWalletLimitQuery = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['account', 'asset'],
+  properties: {
+    account: { type: 'string', pattern: ACCOUNT },
+    asset: { type: 'string', minLength: 1 },
+  },
+} as const
+
 export const components = {
   AccountBody: accountBody,
   CancelExpectationBody: cancelExpectationBody,
@@ -538,6 +570,8 @@ export const components = {
     kind: { enum: [...MOVEMENT_KINDS] },
     amount,
     asset: str,
+    counterAmount: nullable(amount),
+    counterAsset: nullable(str),
     counterparty: nullable(str),
     muxedId: nullable({ type: 'string', pattern: UINT64 }),
     memo: nullable(ref('Memo')),
@@ -922,11 +956,21 @@ export const components = {
   }),
   WatchedAccount: record({
     account: str,
-    source: { enum: ['config', 'api'] },
+    source: { enum: ['config', 'api', 'discovered'] },
     addedAt: time,
     sync: { type: 'array', items: ref('SyncState') },
   }),
   WatchedAccountList: record({ data: { type: 'array', items: ref('WatchedAccount') } }),
+  WalletLimit: record({
+    id: str,
+    account: str,
+    asset: str,
+    minAmount: nullable(amount),
+    maxAmount: nullable(amount),
+    createdAt: time,
+    updatedAt: time,
+  }),
+  WalletLimitList: record({ data: { type: 'array', items: ref('WalletLimit') } }),
   RoundError: record({
     account: nullable(str),
     message: str,

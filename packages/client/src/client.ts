@@ -93,7 +93,12 @@ import type {
   TrialBalanceReport,
   TriggerRoundBody,
   UnwatchAccountParams,
+  WalletLimitJson,
+  SetWalletLimitBody,
+  ListWalletLimitsParams,
+  RemoveWalletLimitParams,
   WatchAccountBody,
+  WatchedAccountJson,
   WebhookAttemptsParams,
 } from './types.js'
 
@@ -120,9 +125,12 @@ export interface ClientOptions {
 export interface NostroClient {
   health(): Promise<JsonObject>
   openapi(): Promise<OpenApiDocument>
-  listAccounts(): PageIterable<JsonObject>
-  watchAccount(body: WatchAccountBody): Promise<JsonObject>
+  listAccounts(): PageIterable<WatchedAccountJson>
+  watchAccount(body: WatchAccountBody): Promise<WatchedAccountJson>
   unwatchAccount(account: string, params?: UnwatchAccountParams): Promise<void>
+  listWalletLimits(params?: ListWalletLimitsParams): Promise<{ readonly data: readonly WalletLimitJson[] }>
+  setWalletLimit(body: SetWalletLimitBody): Promise<WalletLimitJson>
+  removeWalletLimit(params: RemoveWalletLimitParams): Promise<void>
   listMovements(params?: ListMovementsParams): PageIterable<MovementJson>
   /** `{ movement, allocations, exceptions, journal, refunds, decision }`. */
   getMovement(id: string): Promise<MovementDetail>
@@ -333,16 +341,28 @@ class Client implements NostroClient {
     return this.request({ method: 'GET', path: '/v1/openapi.json' })
   }
 
-  listAccounts(): PageIterable<JsonObject> {
+  listAccounts(): PageIterable<WatchedAccountJson> {
     return this.paged('/v1/accounts')
   }
 
-  watchAccount(body: WatchAccountBody): Promise<JsonObject> {
+  watchAccount(body: WatchAccountBody): Promise<WatchedAccountJson> {
     return this.request({ method: 'POST', path: '/v1/accounts', body })
   }
 
   unwatchAccount(account: string, params: UnwatchAccountParams = {}): Promise<void> {
     return this.request({ method: 'DELETE', path: `/v1/accounts/${encodeURIComponent(account)}`, query: { ...params } })
+  }
+
+  listWalletLimits(params: ListWalletLimitsParams = {}): Promise<{ readonly data: readonly WalletLimitJson[] }> {
+    return this.request({ method: 'GET', path: '/v1/limits', query: { ...params } })
+  }
+
+  setWalletLimit(body: SetWalletLimitBody): Promise<WalletLimitJson> {
+    return this.request({ method: 'PUT', path: '/v1/limits', body })
+  }
+
+  removeWalletLimit(params: RemoveWalletLimitParams): Promise<void> {
+    return this.request({ method: 'DELETE', path: '/v1/limits', query: { ...params } })
   }
 
   listMovements(params: ListMovementsParams = {}): PageIterable<MovementJson> {

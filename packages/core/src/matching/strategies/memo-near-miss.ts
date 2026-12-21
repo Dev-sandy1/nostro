@@ -19,11 +19,12 @@ function candidates(text: string): string[] {
   return [...out]
 }
 
-function isOneEditApart(a: string, b: string): boolean {
-  if (a === b) return false
+function editKindScore(a: string, b: string): number | null {
+  if (a === b) return null
   const la = a.length
   const lb = b.length
-  if (Math.abs(la - lb) > 1) return false
+  if (Math.abs(la - lb) > 1) return null
+  const isDigit = (c: string) => c >= '0' && c <= '9'
   if (la === lb) {
     let first = -1
     let second = -1
@@ -31,26 +32,33 @@ function isOneEditApart(a: string, b: string): boolean {
       if (a[i] === b[i]) continue
       if (first === -1) first = i
       else if (second === -1) second = i
-      else return false
+      else return null
     }
-    if (second === -1) return true
-    return second === first + 1 && a[first] === b[second] && a[second] === b[first]
+    if (second === -1) {
+      return isDigit(a[first]!) && isDigit(b[first]!) ? 0.1 : 0.5
+    }
+    if (second === first + 1 && a[first] === b[second] && a[second] === b[first]) {
+      return isDigit(a[first]!) && isDigit(a[second]!) ? 0.1 : 0.5
+    }
+    return null
   }
   const [shorter, longer] = la < lb ? [a, b] : [b, a]
   let i = 0
   let j = 0
-  let diff = false
+  let inserted: string | null = null
   while (i < shorter.length && j < longer.length) {
     if (shorter[i] === longer[j]) {
       i++
       j++
     } else {
-      if (diff) return false
-      diff = true
+      if (inserted !== null) return null
+      inserted = longer[j]!
       j++
     }
   }
-  return true
+  if (inserted === null && j < longer.length) inserted = longer[j]!
+  if (inserted === null) return null
+  return isDigit(inserted) ? 0.1 : 0.5
 }
 
 /**
@@ -58,6 +66,10 @@ function isOneEditApart(a: string, b: string): boolean {
  * deletion, or adjacent transposition) away from the reference after normalisation.
  * False positives are possible when an unrelated memo is near a short or common
  * reference, so this never settles on its own.
+ *
+ * A near miss that only changes, adds, removes or swaps digits scores 0.10 so
+ * an amount match alone cannot settle the wrong invoice (#185); mix-ups with a
+ * letter (such as `INV-1O42`) keep 0.50.
  */
 export const memoNearMissStrategy: MatchStrategy = {
   name: 'memo_near_miss',
@@ -72,12 +84,17 @@ export const memoNearMissStrategy: MatchStrategy = {
     const asked = expectation.memo?.type === 'text' ? normalizeReference(expectation.memo.value) : null
     if (memoNorm === asked) return null
 
-    const near = candidates(movement.memo.value).some((c) => c !== ref && isOneEditApart(c, ref))
-    if (!near) return null
+    let bestScore: number | null = null
+    for (const c of candidates(movement.memo.value)) {
+      if (c === ref) continue
+      const score = editKindScore(c, ref)
+      if (score !== null && (bestScore === null || score > bestScore)) bestScore = score
+    }
+    if (bestScore === null) return null
     return {
       strategy: 'memo_near_miss',
       family: 'identifier',
-      score: 0.5,
+      score: bestScore,
       reason: `memo ${JSON.stringify(movement.memo.value)} is one edit from reference ${expectation.reference}`,
     }
   },

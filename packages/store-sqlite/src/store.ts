@@ -30,6 +30,11 @@ import type {
   NewApiWriteRow,
   SyncStateRow,
   WatchedAccountRow,
+  DiscoveryRule,
+  NewDiscoveryRule,
+  WalletLimit,
+  NewWalletLimit,
+  WalletLimitQuery,
   Allocation,
   AllocationQuery,
   SumAllocationsQuery,
@@ -131,6 +136,8 @@ import {
   assertValidNewExpectation,
   assertValidNewJournalEntry,
   assertValidNewMovement,
+  assertValidNewDiscoveryRule,
+  assertValidNewWalletLimit,
   DELIVERY_ATTEMPT_LIMIT,
   DELIVERY_ATTEMPT_TTL_MS,
   eventCursorKey,
@@ -301,6 +308,10 @@ const toMovement = (r: Row): Movement =>
     direction: r.direction as Movement['direction'],
     kind: r.kind as Movement['kind'],
     amount: money(r.amount, r.asset, r.decimals),
+    counterAmount:
+      r.counter_asset != null && r.counter_decimals != null && r.counter_amount != null
+        ? money(r.counter_amount, r.counter_asset, r.counter_decimals)
+        : null,
     counterparty: r.counterparty as string | null,
     muxedId: r.muxed_id === null ? null : BigInt(r.muxed_id as string),
     memo: memoOf(r),
@@ -607,9 +618,36 @@ const toApiKey = (row: Row): ApiKeyRow => ({
 const toWatched = (row: Row): WatchedAccountRow => ({
   tenantId: row.tenant_id as string,
   account: row.account as string,
-  source: row.source as 'config' | 'api',
+  source: row.source as WatchedAccountRow['source'],
   addedAt: new Date(row.added_at as number),
 })
+
+const toDiscoveryRule = (row: Row): DiscoveryRule =>
+  Object.freeze({
+    id: row.id as string,
+    tenantId: row.tenant_id as string,
+    sponsor: row.sponsor as string,
+    maxAccounts: Number(row.max_accounts),
+    lastRunAt: row.last_run_at === null ? null : new Date(row.last_run_at as number),
+    lastCount: row.last_count === null ? null : Number(row.last_count),
+    lastError: row.last_error as string | null,
+    createdAt: new Date(row.created_at as number),
+    updatedAt: new Date(row.updated_at as number),
+  })
+
+const toWalletLimit = (row: Row): WalletLimit =>
+  Object.freeze({
+    id: row.id as string,
+    tenantId: row.tenant_id as string,
+    account: row.account as string,
+    asset: row.asset as AssetId,
+    minAmount:
+      row.min_amount === null ? null : money(row.min_amount as string, row.asset as string, Number(row.min_decimals)),
+    maxAmount:
+      row.max_amount === null ? null : money(row.max_amount as string, row.asset as string, Number(row.max_decimals)),
+    createdAt: new Date(row.created_at as number),
+    updatedAt: new Date(row.updated_at as number),
+  })
 
 const toSyncState = (row: Row): SyncStateRow => ({
   tenantId: row.tenant_id as string,
@@ -687,6 +725,7 @@ class SqliteReader implements StoreReader {
       .add('entity_id = ?', q.entityId)
       .add('tx_hash = ?', q.txHash)
       .add('counterparty = ?', q.counterparty)
+      .add('counter_asset = ?', q.counterAsset)
       .add('kind = ?', q.kind)
       .add('asset = ?', q.asset)
       .add('direction = ?', q.direction)
@@ -749,6 +788,13 @@ w.add('tenant_id = ?', query.tenantId)
       .add('expires_at <= ?', q.expiresBefore?.getTime())
       .add('muxed_id = ?', q.muxedId === undefined ? undefined : q.muxedId.toString())
       .add(desc ? 'seq < ?' : 'seq > ?', q.afterSeq)
+    if (q.memo !== undefined) {
+      if (q.memo.type === 'text') {
+        w.add("memo_type = 'text' AND memo_text = ?", Buffer.from(q.memo.value, 'utf8'))
+      } else {
+        w.add('memo_type = ? AND memo_value = ?', q.memo.type, String(q.memo.value))
+      }
+    }
     addAmountFilters(w, q)
     if (q.overdueBefore !== undefined) {
       w.add("status IN ('open', 'partially_paid') AND due_at IS NOT NULL AND due_at < ?", q.overdueBefore.getTime())
@@ -1025,6 +1071,29 @@ w.add('tenant_id = ?', query.tenantId)
 
   async listWatchedAccounts(tenantId: string): Promise<WatchedAccountRow[]> {
     return this.all('SELECT * FROM watched_accounts WHERE tenant_id = ? ORDER BY added_at, account', [tenantId]).map(toWatched)
+  }
+
+  async listIgnoredDiscoveredAccounts(tenantId: string): Promise<string[]> {
+    return this.all('SELECT account FROM ignored_discovered_accounts WHERE tenant_id = ? ORDER BY account', [tenantId]).map(
+      (r) => r.account as string,
+    )
+  }
+
+  async listDiscoveryRules(tenantId: string): Promise<DiscoveryRule[]> {
+    return this.all('SELECT * FROM discovery_rules WHERE tenant_id = ? ORDER BY sponsor', [tenantId]).map(toDiscoveryRule)
+  }
+
+  async getDiscoveryRule(tenantId: string, sponsor: string): Promise<DiscoveryRule | null> {
+    const row = this.one('SELECT * FROM discovery_rules WHERE tenant_id = ? AND sponsor = ?', [tenantId, sponsor])
+    return row === undefined ? null : toDiscoveryRule(row)
+  }
+
+  async listWalletLimits(q: WalletLimitQuery): Promise<WalletLimit[]> {
+    const w = new Where()
+      .add('tenant_id = ?', q.tenantId)
+      .add('account = ?', q.account)
+      .add('asset = ?', q.asset)
+    return this.all(`SELECT * FROM wallet_limits${w} ORDER BY account, asset`, w.params).map(toWalletLimit)
   }
 
   async listSyncState(tenantId: string): Promise<SyncStateRow[]> {
@@ -1349,6 +1418,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
   }
 
   async addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow> {
+    if (row.source !== 'discovered') {
+      this.exec('DELETE FROM ignored_discovered_accounts WHERE tenant_id = ? AND account = ?', [row.tenantId, row.account])
+    }
     const existing = this.one('SELECT * FROM watched_accounts WHERE tenant_id = ? AND account = ?', [row.tenantId, row.account])
     if (existing !== undefined) return toWatched(existing)
     this.exec('INSERT INTO watched_accounts (tenant_id, account, source, added_at) VALUES (?, ?, ?, ?)', [
@@ -1361,9 +1433,104 @@ class SqliteTx extends SqliteReader implements StoreTx {
   }
 
   async removeWatchedAccount(tenantId: string, account: string): Promise<boolean> {
-    const existing = this.one('SELECT 1 FROM watched_accounts WHERE tenant_id = ? AND account = ?', [tenantId, account])
+    const existing = this.one('SELECT source FROM watched_accounts WHERE tenant_id = ? AND account = ?', [tenantId, account])
     if (existing === undefined) return false
     this.exec('DELETE FROM watched_accounts WHERE tenant_id = ? AND account = ?', [tenantId, account])
+    if (existing.source === 'discovered') {
+      this.exec(
+        `INSERT INTO ignored_discovered_accounts (tenant_id, account, removed_at) VALUES (?, ?, ?)
+         ON CONFLICT (tenant_id, account) DO UPDATE SET removed_at = excluded.removed_at`,
+        [tenantId, account, this.now().getTime()],
+      )
+    }
+    return true
+  }
+
+  async addDiscoveryRule(n: NewDiscoveryRule): Promise<DiscoveryRule> {
+    assertValidNewDiscoveryRule(n)
+    const now = this.now().getTime()
+    const existing = this.one('SELECT * FROM discovery_rules WHERE tenant_id = ? AND sponsor = ?', [n.tenantId, n.sponsor])
+    if (existing !== undefined) {
+      const nextMax = n.maxAccounts ?? Number(existing.max_accounts)
+      return toDiscoveryRule(
+        this.one(
+          'UPDATE discovery_rules SET max_accounts = ?, updated_at = ? WHERE tenant_id = ? AND sponsor = ? RETURNING *',
+          [nextMax, now, n.tenantId, n.sponsor],
+        )!,
+      )
+    }
+    return toDiscoveryRule(
+      this.one(
+        `INSERT INTO discovery_rules (id, tenant_id, sponsor, max_accounts, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING *`,
+        [this.ids(), n.tenantId, n.sponsor, n.maxAccounts ?? 1_000, now, now],
+      )!,
+    )
+  }
+
+  async removeDiscoveryRule(tenantId: string, sponsor: string): Promise<boolean> {
+    const existing = this.one('SELECT 1 FROM discovery_rules WHERE tenant_id = ? AND sponsor = ?', [tenantId, sponsor])
+    if (existing === undefined) return false
+    this.exec('DELETE FROM discovery_rules WHERE tenant_id = ? AND sponsor = ?', [tenantId, sponsor])
+    return true
+  }
+
+  async recordDiscoveryRun(
+    tenantId: string,
+    sponsor: string,
+    result: { readonly at: Date; readonly count: number; readonly error: string | null },
+  ): Promise<DiscoveryRule | null> {
+    const row = this.one(
+      `UPDATE discovery_rules
+          SET last_run_at = ?, last_count = ?, last_error = ?, updated_at = ?
+        WHERE tenant_id = ? AND sponsor = ?
+        RETURNING *`,
+      [result.at.getTime(), result.count, result.error, this.now().getTime(), tenantId, sponsor],
+    )
+    return row === undefined ? null : toDiscoveryRule(row)
+  }
+
+  async setWalletLimit(n: NewWalletLimit): Promise<WalletLimit> {
+    assertValidNewWalletLimit(n)
+    const now = this.now().getTime()
+    const row = this.one(
+      `INSERT INTO wallet_limits (id, tenant_id, account, asset, min_decimals, min_amount, max_decimals, max_amount, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, account, asset) DO UPDATE SET
+         min_decimals = excluded.min_decimals,
+         min_amount = excluded.min_amount,
+         max_decimals = excluded.max_decimals,
+         max_amount = excluded.max_amount,
+         updated_at = excluded.updated_at
+       RETURNING *`,
+      [
+        this.ids(),
+        n.tenantId,
+        n.account,
+        n.asset,
+        n.minAmount?.decimals ?? null,
+        n.minAmount?.raw.toString() ?? null,
+        n.maxAmount?.decimals ?? null,
+        n.maxAmount?.raw.toString() ?? null,
+        now,
+        now,
+      ],
+    )!
+    return toWalletLimit(row)
+  }
+
+  async removeWalletLimit(tenantId: string, account: string, assetId: AssetId): Promise<boolean> {
+    const existing = this.one('SELECT 1 FROM wallet_limits WHERE tenant_id = ? AND account = ? AND asset = ?', [
+      tenantId,
+      account,
+      assetId,
+    ])
+    if (existing === undefined) return false
+    this.exec('DELETE FROM wallet_limits WHERE tenant_id = ? AND account = ? AND asset = ?', [
+      tenantId,
+      account,
+      assetId,
+    ])
     return true
   }
 
@@ -1666,9 +1833,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
       const row = this.one(
         `INSERT INTO movements (
            id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
-           asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
+           asset, decimals, amount, counter_asset, counter_decimals, counter_amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
            ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
          ON CONFLICT (tenant_id, network, source, external_id) DO NOTHING
          RETURNING *`,
         [
@@ -1685,6 +1852,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
           n.amount.asset,
           n.amount.decimals,
           n.amount.raw.toString(),
+          n.counterAmount?.asset ?? null,
+          n.counterAmount?.decimals ?? null,
+          n.counterAmount?.raw.toString() ?? null,
           n.counterparty ?? null,
           n.muxedId == null ? null : n.muxedId.toString(),
           memoType,
@@ -2587,8 +2757,8 @@ export class SqliteStore extends SqliteReader implements MigratableStore, Loadab
           }
           case 'movement': {
             const [mt, mv, mb] = memoColumns(rec.data.memo)
-            db.prepare('INSERT INTO movements (id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind, asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value, memo_text, ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-              rec.data.id, tenantId, rec.data.network, rec.data.source, rec.data.externalId, rec.data.revision, rec.data.account, rec.data.entityId, rec.data.direction, rec.data.kind, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.counterparty, rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, rec.data.ledger, rec.data.txHash, rec.data.operationId, rec.data.occurredAt.getTime(), rec.data.enrichment, rec.data.disposition, rec.data.ignoredReason, rec.data.createdAt.getTime(),
+            db.prepare('INSERT INTO movements (id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind, asset, decimals, amount, counter_asset, counter_decimals, counter_amount, counterparty, muxed_id, memo_type, memo_value, memo_text, ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.network, rec.data.source, rec.data.externalId, rec.data.revision, rec.data.account, rec.data.entityId, rec.data.direction, rec.data.kind, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.counterAmount?.asset ?? null, rec.data.counterAmount?.decimals ?? null, rec.data.counterAmount?.raw.toString() ?? null, rec.data.counterparty, rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, rec.data.ledger, rec.data.txHash, rec.data.operationId, rec.data.occurredAt.getTime(), rec.data.enrichment, rec.data.disposition, rec.data.ignoredReason, rec.data.createdAt.getTime(),
             )
             break
           }

@@ -156,6 +156,8 @@ export interface Movement {
   readonly kind: MovementKind
   /** Always positive; the sign lives in `direction`. */
   readonly amount: Money
+  /** The other side's asset and amount in a path payment, when asset or amount differs. */
+  readonly counterAmount: Money | null
   /** The other side of the movement, when there is one (fees have none). */
   readonly counterparty: string | null
   /** The uint64 id of a muxed (`M...`) destination or source, when present. */
@@ -184,6 +186,7 @@ export interface NewMovement {
   readonly direction: Direction
   readonly kind: MovementKind
   readonly amount: Money
+  readonly counterAmount?: Money | null
   readonly counterparty?: string | null
   readonly muxedId?: bigint | null
   readonly memo?: Memo | null
@@ -366,6 +369,7 @@ export type ExceptionCode =
   | 'BALANCE_ATTESTATION_FAILED'
   | 'SOURCE_GAP_DETECTED'
   | 'ENRICHMENT_MISSING'
+  | 'WALLET_PROBLEM'
 
 export const EXCEPTION_CODES: readonly ExceptionCode[] = [
   'UNMATCHED_NO_CANDIDATE',
@@ -385,6 +389,7 @@ export const EXCEPTION_CODES: readonly ExceptionCode[] = [
   'BALANCE_ATTESTATION_FAILED',
   'SOURCE_GAP_DETECTED',
   'ENRICHMENT_MISSING',
+  'WALLET_PROBLEM',
 ]
 
 export type ExceptionStatus = 'open' | 'resolved' | 'dismissed'
@@ -703,4 +708,43 @@ export interface ScheduleQuery {
   readonly tenantId: string
   readonly activeOnly?: boolean
   readonly limit?: number
+}
+
+export type WalletProblemKind = 'frozen' | 'no_trustline' | 'closed' | 'low_balance' | 'high_balance'
+
+export interface WalletLimit {
+  readonly id: string
+  readonly tenantId: string
+  readonly account: string
+  readonly asset: AssetId
+  readonly minAmount: Money | null
+  readonly maxAmount: Money | null
+  readonly createdAt: Date
+  readonly updatedAt: Date
+}
+
+export interface NewWalletLimit {
+  readonly tenantId: string
+  readonly account: string
+  readonly asset: AssetId
+  readonly minAmount?: Money | null
+  readonly maxAmount?: Money | null
+}
+
+export interface DiscoveryRule {
+  readonly id: string
+  readonly tenantId: string
+  readonly sponsor: string
+  readonly maxAccounts: number
+  readonly lastRunAt: Date | null
+  readonly lastCount: number | null
+  readonly lastError: string | null
+  readonly createdAt: Date
+  readonly updatedAt: Date
+}
+
+export interface NewDiscoveryRule {
+  readonly tenantId: string
+  readonly sponsor: string
+  readonly maxAccounts?: number
 }
