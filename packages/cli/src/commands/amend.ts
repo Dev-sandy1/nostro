@@ -1,9 +1,10 @@
 import type { ExpectationChanges, Memo } from '@nostro-labs/nostro'
-import { ConstraintError, Money, NotFoundError, ValidationError, isAccountId, isValidAccountId, sumAmounts } from '@nostro-labs/nostro'
+import { Money, isAccountId, isValidAccountId } from '@nostro-labs/nostro'
 import type { Args } from '../args.js'
-import { COMMON, CliError, UsageError, date, flag, positionals, string, strings, tenant } from '../args.js'
+import { COMMON, UsageError, date, flag, positionals, string, strings, tenant } from '../args.js'
+import { withBackend } from '../backend.js'
 import type { Command } from '../command.js'
-import { COMMON_HELP, withStore } from '../command.js'
+import { COMMON_HELP } from '../command.js'
 import { expectationWithPaid } from '../format.js'
 import { clean, json, write } from '../io.js'
 
@@ -90,9 +91,9 @@ ${COMMON_HELP}`,
     if (reason === undefined || reason.trim() === '') throw new UsageError('--reason is required.')
     const tenantId = tenant(args, io)
 
-    const { amended, paid } = await withStore(args, io, async (store) => {
-      const e = await store.getExpectationByReference(tenantId, reference)
-      if (e === null) throw new CliError(`No expectation ${reference}.`)
+    const { expectation: amended, paid } = await withBackend(args, io, async (backend) => {
+      const e = await backend.getExpectationByReference(tenantId, reference)
+      if (e === null) throw new UsageError(`No expectation ${reference}.`)
       const changes: Mutable<ExpectationChanges> = {}
       const rawAmount = string(args, 'amount')
       if (rawAmount !== undefined) {
@@ -117,20 +118,7 @@ ${COMMON_HELP}`,
       else { const d = date(args, 'expires'); if (d !== undefined) changes.expiresAt = d }
       const meta = metadataOf(args)
       if (meta !== undefined) changes.metadata = meta
-      try {
-        return await store.transaction(async (tx) => {
-          const current = await tx.getExpectation(tenantId, e.id)
-          if (current === null) throw new NotFoundError('expectation', e.id)
-          const amended = await tx.amendExpectation(tenantId, e.id, changes, reason)
-          const allocations = await tx.listAllocations({ tenantId, expectationId: e.id })
-          return { amended, paid: sumAmounts(allocations.map((a) => a.amount), amended.amount) }
-        })
-      } catch (err) {
-        if (err instanceof NotFoundError) throw new CliError(`No expectation ${reference}.`)
-        if (err instanceof ConstraintError) throw new CliError(err.message)
-        if (err instanceof ValidationError) throw new UsageError(err.message)
-        throw err
-      }
+      return backend.amendExpectation(tenantId, reference, reason, changes)
     })
 
     if (flag(args, 'json')) {

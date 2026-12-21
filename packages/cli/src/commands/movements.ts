@@ -1,4 +1,4 @@
-import type { AssetId, Direction, Disposition, Movement, MovementKind, MovementQuery } from '@nostro-labs/nostro'
+import type { AssetId, Direction, Movement, MovementQuery } from '@nostro-labs/nostro'
 import {
   DISPOSITIONS,
   InvalidAssetError,
@@ -12,8 +12,9 @@ import {
   parseAsset,
 } from '@nostro-labs/nostro'
 import { COMMON, UsageError, afterSeq, date, flag, integer, machineFormat, positionals, string, tenant } from '../args.js'
+import { withBackend } from '../backend.js'
 import type { Command } from '../command.js'
-import { COMMON_HELP, withStore } from '../command.js'
+import { COMMON_HELP } from '../command.js'
 import { assetLabel, memoLabel, when } from '../format.js'
 import { json, table, write } from '../io.js'
 
@@ -182,32 +183,34 @@ ${COMMON_HELP}`,
         throw err
       }
     }
-    const amount = parseMoney(amountRaw)
-    const minAmount = parseMoney(minRaw)
-    const maxAmount = parseMoney(maxRaw)
+    // parse to validate; the backend parses again for its own store.
+    parseMoney(amountRaw)
+    parseMoney(minRaw)
+    parseMoney(maxRaw)
 
-    const list = await withStore(args, io, (store) =>
-      store.listMovements({
+    const list = await withBackend(args, io, (backend) =>
+      backend.listMovements({
         tenantId,
         limit,
         order,
         ...(after === undefined ? {} : { afterSeq: after }),
-        ...(disposition === undefined ? {} : { disposition: disposition as Disposition }),
+        ...(disposition === undefined ? {} : { disposition }),
         ...(account === undefined ? {} : { account }),
-        ...(asset === undefined ? {} : { asset }),
+        ...(asset === undefined ? {} : { asset: assetRaw }),
         ...(direction === undefined ? {} : { direction: direction as Direction }),
-        ...(amount === undefined ? {} : { amount }),
-        ...(minAmount === undefined ? {} : { minAmount }),
-        ...(maxAmount === undefined ? {} : { maxAmount }),
+        ...(amountRaw === undefined ? {} : { amount: amountRaw }),
+        ...(minRaw === undefined ? {} : { minAmount: minRaw }),
+        ...(maxRaw === undefined ? {} : { maxAmount: maxRaw }),
+        ...(decimalsArg === undefined ? {} : { decimals: decimalsArg }),
         ...(tx === undefined ? {} : { txHash: tx.toLowerCase() }),
         ...(payer === undefined ? {} : { counterparty: payer }),
-        ...(kind === undefined ? {} : { kind: kind as MovementKind }),
+        ...(kind === undefined ? {} : { kind }),
         ...(memo === undefined ? {} : { memo }),
-        ...(from === undefined ? {} : { occurredFrom: from }),
-        ...(to === undefined ? {} : { occurredBefore: to }),
+        ...(from === undefined ? {} : { from }),
+        ...(to === undefined ? {} : { to }),
         ...(fromLedger === undefined ? {} : { fromLedger }),
         ...(toLedger === undefined ? {} : { toLedger }),
-      }),
+      } as any),
     )
 
     if (format === 'jsonl') {

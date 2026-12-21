@@ -35,14 +35,32 @@ triaging exceptions who has an API key but should not have PostgreSQL credential
 
 ```sh
 export NOSTRO_API_KEY=<the key from .env>
+
+# see what needs attention
 nostro exceptions --api http://localhost:8080
-nostro expectations --api http://localhost:8080 --json
+
+# inspect a movement / exception / expectation
+nostro movements --api http://localhost:8080
+nostro show <movement-id-or-reference> --api http://localhost:8080
+
+# record this week's invoices, then resolve
+nostro import invoices.csv --api http://localhost:8080
+nostro review --api http://localhost:8080
+# or non-interactively:
+# nostro resolve <exception-id> --apply INV-1042 --note "matched" --api http://localhost:8080
+
+# fix a wrong invoice
+nostro amend INV-1042 --amount 90 --reason "customer changed order" --api http://localhost:8080
+nostro cancel INV-1043 --reason "duplicate" --api http://localhost:8080
+
+# export the journal
 nostro export --api http://localhost:8080 --output journal.csv
 ```
 
-The key comes only from `NOSTRO_API_KEY`, never a flag, and is never printed. `expectations`,
-`expect`, `exceptions`, `resolve` and CSV `export` work in remote mode with the same text and
-`--json` output as local mode; lists follow the API cursor. Commands that need the database
+The key comes only from `NOSTRO_API_KEY`, never a flag, and is never printed. Triage commands
+(`movements`, `show`, `review`, `cancel`, `amend`, `import`) and the existing remote commands
+(`expectations`, `expect`, `exceptions`, `resolve`, `export`) work in remote mode with the same text
+and `--json` output as local mode; lists follow the API cursor. Commands that need the database
 (`migrate`, `sync`, `reconcile`, `post`, `doctor`, `serve`, and the rest) refuse with a message that
 says so. API errors print their problem code, for example `nostro: resolution_refused: ...`, and
 exit 1 (2 for a malformed request).
