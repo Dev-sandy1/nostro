@@ -326,3 +326,6 @@ still advance the consumer position. With `--exec`, event JSON is sent on stdin 
 `NOSTRO_EVENT_ID` / `NOSTRO_EVENT_TYPE` / `NOSTRO_EVENT_SEQ` are set in the environment; the cursor
 advances only on exit status 0. Delivery is at-least-once; consumers should dedupe on event `id`.
 The `webhook` consumer name is reserved for webhook delivery.
+
+For production operations—upgrades, backups, key rotation, and `doctor` checks—see
+[docs/operations.md](../../docs/operations.md).

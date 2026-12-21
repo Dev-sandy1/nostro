@@ -175,6 +175,7 @@ decision to a URL as a signed webhook ([docs/webhooks.md](./docs/webhooks.md)). 
 in the same transaction as the decisions they announce, so a webhook never reports a payment that
 rolled back, and none is lost to a crash. [examples/docker-compose](./examples/docker-compose) runs
 it with PostgreSQL and a receiver that verifies every signature; the `Dockerfile` builds the image.
+For day-to-day operation, upgrades, backups, and key rotation, see [docs/operations.md](./docs/operations.md).
 
 ## What it does
 
