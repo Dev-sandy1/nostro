@@ -485,6 +485,7 @@ const PROBLEM_CODES: readonly ProblemCode[] = [
   'not_supported',
   'not_payable',
   'expectation_closed',
+  'journal_already_reversed',
   'too_many_requests',
 ]
 
@@ -609,11 +610,18 @@ export const components = {
     asset: str,
     expectationId: nullable(str),
     exceptionId: nullable(str),
+  }, {
+    dimensions: {
+      description: "A copy of the linked expectation's metadata at posting time (issue #217).",
+      anyOf: [{ type: 'object', additionalProperties: { type: 'string' } }, { type: 'null' }],
+    },
   }),
   JournalEntry: record({
     id: str,
     seq: int,
     movementId: nullable(str),
+    expectationId: nullable(str),
+    reversesEntryId: nullable(str),
     postingNo: nullable(int),
     kind: { enum: [...JOURNAL_ENTRY_KINDS] },
     effectiveAt: time,
