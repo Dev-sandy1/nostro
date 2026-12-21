@@ -1418,6 +1418,13 @@
                 "kind": [
                   "function"
                 ],
+                "name": "calculateExpiration",
+                "type": "(now?: Date) => Date"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
                 "name": "calculateNextAttempt",
                 "type": "(failures: number, now?: Date) => Date"
               },
@@ -1902,7 +1909,7 @@
                 "type": "readonly MatchStrategy[]"
               },
               {
-                "declaration": "export interface DeliverOptions { readonly store: Store; readonly tenantId: string; readonly url: string; readonly secret: string; /** Names this destination's saved position. Default `webhook`. */ readonly consumer?: string; /** Events per call. Default 100. */ readonly limit?: number; /** Per request. Default 10 seconds. */ readonly timeoutMs?: number; readonly fetch?: typeof globalThis.fetch; readonly now?: () => Date; /** Issue #246: Park events after this many consecutive refusals. Default: off (never park) */ readonly parkAfter?: number; }",
+                "declaration": "export interface DeliverOptions { readonly store: Store; readonly tenantId: string; readonly url: string; readonly secret: string; /** Names this destination's saved position. Default `webhook`. */ readonly consumer?: string; /** Events per call. Default 100. */ readonly limit?: number; /** Per request. Default 10 seconds. */ readonly timeoutMs?: number; readonly fetch?: typeof globalThis.fetch; readonly now?: () => Date; /** * Issue #246: Park events after this many consecutive refusals; a permanent * failure (a redirect, 401, 403, 404 or 410) is parked at once. Default: off, * so no event is ever skipped. */ readonly parkAfter?: number; /** * Issue #246: Wait out the saved backoff (exponential with jitter, or the * receiver's Retry-After) before trying again. Default: off, so the next call * retries the failed event at once; the backoff is still recorded. */ readonly backoff?: boolean; }",
                 "kind": [
                   "interface"
                 ],
@@ -2079,10 +2086,10 @@
                   "variable"
                 ],
                 "name": "DUMP_RECORD_TYPES",
-                "type": "readonly [\"entity\", \"account_entity\", \"account_opening\", \"watched_account\", \"sync_state\", \"schedule\", \"expectation\", \"movement\", \"allocation\", \"movement_source_record\", \"exception\", \"decision\", \"internal_transfer_link\", \"refund_link\", \"movement_valuation\", \"journal_period\", \"journal_entry\", \"export_batch\", \"accrual_mode\", \"event\", \"event_prune_state\", \"cursor\", \"delivery_attempt\", \"rewind\"]"
+                "type": "readonly [\"entity\", \"account_entity\", \"account_opening\", \"watched_account\", \"sync_state\", \"schedule\", \"expectation\", \"movement\", \"allocation\", \"movement_source_record\", \"exception\", \"decision\", \"internal_transfer_link\", \"refund_link\", \"movement_valuation\", \"journal_period\", \"journal_entry\", \"export_batch\", \"accrual_mode\", \"event\", \"event_prune_state\", \"cursor\", \"delivery_attempt\", \"rewind\", \"webhook_retry_state\", \"parked_event\"]"
               },
               {
-                "declaration": "export type DumpRecord = { readonly kind: 'entity'; readonly data: Entity; } | { readonly kind: 'account_entity'; readonly data: AccountEntity; } | { readonly kind: 'account_opening'; readonly data: AccountOpening; } | { readonly kind: 'watched_account'; readonly data: WatchedAccountRow; } | { readonly kind: 'sync_state'; readonly data: SyncStateRow; } | { readonly kind: 'schedule'; readonly data: Schedule; } | { readonly kind: 'expectation'; readonly data: Expectation; } | { readonly kind: 'movement'; readonly data: Movement; } | { readonly kind: 'allocation'; readonly data: Allocation; } | { readonly kind: 'movement_source_record'; readonly data: Omit<MovementSourceRecord, 'tenantId'> & { readonly tenantId?: string; }; } | { readonly kind: 'exception'; readonly data: ExceptionRecord; } | { readonly kind: 'decision'; readonly data: DecisionRecord; } | { readonly kind: 'internal_transfer_link'; readonly data: InternalTransferLink; } | { readonly kind: 'refund_link'; readonly data: RefundLink; } | { readonly kind: 'movement_valuation'; readonly data: MovementValuation; } | { readonly kind: 'journal_period'; readonly data: JournalPeriod; } | { readonly kind: 'journal_entry'; readonly data: JournalEntry; } | { readonly kind: 'export_batch'; readonly data: ExportBatch; } | { readonly kind: 'accrual_mode'; readonly data: { readonly enabled: boolean; }; } | { readonly kind: 'event'; readonly data: OutboxEvent; } | { readonly kind: 'event_prune_state'; readonly data: { readonly prunedThrough: number; }; } | { readonly kind: 'cursor'; readonly data: { readonly network: string; readonly source: string; readonly account: string; readonly value: string; }; } | { readonly kind: 'delivery_attempt'; readonly data: DeliveryAttempt; } | { readonly kind: 'rewind'; readonly data: Rewind; };",
+                "declaration": "export type DumpRecord = { readonly kind: 'entity'; readonly data: Entity; } | { readonly kind: 'account_entity'; readonly data: AccountEntity; } | { readonly kind: 'account_opening'; readonly data: AccountOpening; } | { readonly kind: 'watched_account'; readonly data: WatchedAccountRow; } | { readonly kind: 'sync_state'; readonly data: SyncStateRow; } | { readonly kind: 'schedule'; readonly data: Schedule; } | { readonly kind: 'expectation'; readonly data: Expectation; } | { readonly kind: 'movement'; readonly data: Movement; } | { readonly kind: 'allocation'; readonly data: Allocation; } | { readonly kind: 'movement_source_record'; readonly data: Omit<MovementSourceRecord, 'tenantId'> & { readonly tenantId?: string; }; } | { readonly kind: 'exception'; readonly data: ExceptionRecord; } | { readonly kind: 'decision'; readonly data: DecisionRecord; } | { readonly kind: 'internal_transfer_link'; readonly data: InternalTransferLink; } | { readonly kind: 'refund_link'; readonly data: RefundLink; } | { readonly kind: 'movement_valuation'; readonly data: MovementValuation; } | { readonly kind: 'journal_period'; readonly data: JournalPeriod; } | { readonly kind: 'journal_entry'; readonly data: JournalEntry; } | { readonly kind: 'export_batch'; readonly data: ExportBatch; } | { readonly kind: 'accrual_mode'; readonly data: { readonly enabled: boolean; }; } | { readonly kind: 'event'; readonly data: OutboxEvent; } | { readonly kind: 'event_prune_state'; readonly data: { readonly prunedThrough: number; }; } | { readonly kind: 'cursor'; readonly data: { readonly network: string; readonly source: string; readonly account: string; readonly value: string; }; } | { readonly kind: 'delivery_attempt'; readonly data: DeliveryAttempt; } | { readonly kind: 'rewind'; readonly data: Rewind; } | { readonly kind: 'webhook_retry_state'; readonly data: WebhookRetryState; } | { readonly kind: 'parked_event'; readonly data: ParkedEvent; };",
                 "kind": [
                   "type"
                 ],
@@ -2462,6 +2469,13 @@
                 "type": "(attempt: DeliveryAttempt | null) => string | null"
               },
               {
+                "declaration": "export type FailureType = 'temporary' | 'permanent' | 'refusal';",
+                "kind": [
+                  "type"
+                ],
+                "name": "FailureType"
+              },
+              {
                 "declaration": "export interface FetchMovementsResult { readonly movements: readonly NewMovement[]; readonly cursor: string | null; readonly caughtUp: boolean; }",
                 "kind": [
                   "interface"
@@ -2532,6 +2546,13 @@
                   "interface"
                 ],
                 "name": "GenerateExpectationsResult"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
+                "name": "generateFingerprint",
+                "type": "(options: IdempotencyOptions) => string"
               },
               {
                 "kind": [
@@ -2751,6 +2772,13 @@
                 "name": "IdempotencyKey"
               },
               {
+                "declaration": "export interface IdempotencyOptions { /** HTTP method */ method: string; /** Request path */ path: string; /** Request body (already parsed) */ body: unknown; /** Tenant ID for scoping */ tenantId: string; }",
+                "kind": [
+                  "interface"
+                ],
+                "name": "IdempotencyOptions"
+              },
+              {
                 "kind": [
                   "function"
                 ],
@@ -2912,6 +2940,13 @@
                 ],
                 "name": "isContractAsset",
                 "type": "(id: AssetId) => boolean"
+              },
+              {
+                "kind": [
+                  "function"
+                ],
+                "name": "isExpired",
+                "type": "(expiresAt: Date, now?: Date) => boolean"
               },
               {
                 "kind": [
@@ -4162,6 +4197,13 @@
               },
               {
                 "kind": [
+                  "function"
+                ],
+                "name": "parseWebhookRetryAfter",
+                "type": "(header: string | null, now?: Date) => Date | null"
+              },
+              {
+                "kind": [
                   "variable",
                   "variable"
                 ],
@@ -5385,7 +5427,7 @@
                   "variable"
                 ],
                 "name": "TENANT_DELETE_ORDER",
-                "type": "readonly [\"journal_lines\", \"journal_entries\", \"journal_period_actions\", \"refund_links\", \"internal_transfer_links\", \"movement_source_records\", \"source_records\", \"movement_valuations\", \"decisions\", \"allocations\", \"exceptions\", \"expectation_reference_index\", \"movements\", \"expectations\", \"schedules\", \"account_entities\", \"entities\", \"account_openings\", \"events\", \"event_prune_state\", \"webhook_delivery_attempts\", \"webhook_rewinds\", \"cursors\", \"export_batches\", \"exports\", \"accrual_modes\", \"sync_state\", \"watched_accounts\", \"api_keys\", \"api_writes\"]"
+                "type": "readonly [\"journal_lines\", \"journal_entries\", \"journal_period_actions\", \"refund_links\", \"internal_transfer_links\", \"movement_source_records\", \"source_records\", \"movement_valuations\", \"decisions\", \"allocations\", \"exceptions\", \"expectation_reference_index\", \"movements\", \"expectations\", \"schedules\", \"account_entities\", \"entities\", \"account_openings\", \"events\", \"event_prune_state\", \"webhook_delivery_attempts\", \"webhook_rewinds\", \"webhook_retry_states\", \"webhook_parked_events\", \"cursors\", \"export_batches\", \"exports\", \"accrual_modes\", \"sync_state\", \"watched_accounts\", \"api_keys\", \"api_writes\", \"idempotency_keys\"]"
               },
               {
                 "declaration": "export interface TenantAdminStore extends Store { /** Every tenant present in the store, sorted by `tenantId`. */ listTenants(): Promise<TenantSummary[]>; /** * Delete every row belonging to one tenant in a single transaction, leaving * one audit row (with no payment data) in `tenant_removals`. * * Refuses with `TenantRemovalBlockedError` while the tenant has any watched * accounts or unrevoked API keys (unless `dryRun` is true). */ removeTenant(input: RemoveTenantInput): Promise<TenantRemovalRecord>; }",
