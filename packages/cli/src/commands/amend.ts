@@ -105,8 +105,9 @@ ${COMMON_HELP}`,
       const payers = strings(args, 'payer')
       if (payers.length > 0) {
         for (const p of payers) {
-          if (!isAccountId(p)) throw new UsageError(`--payer ${JSON.stringify(p)} is not a G... account id.`)
-          if (!isValidAccountId(p)) throw new UsageError(`--payer ${JSON.stringify(p)} has an invalid checksum; check the account id.`)
+          // A malformed id gets the same answer as the API's (payers[0]: must be a G... account id);
+          // a well-formed one with a wrong checksum is refused here.
+          if (isAccountId(p) && !isValidAccountId(p)) throw new UsageError(`--payer ${JSON.stringify(p)} has an invalid checksum; check the account id.`)
         }
         changes.payers = payers
       }
