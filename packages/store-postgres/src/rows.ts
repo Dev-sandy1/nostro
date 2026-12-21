@@ -4,7 +4,7 @@
  * node-postgres returns `numeric` and `bigint` as strings, which is what we
  * want: they become `bigint` here and never pass through `number`.
  */
-import type { AccountEntity, AccountOpening, Allocation, AssetId, DecisionRecord, DecisionSnapshot, DeliveryAttempt, Entity, ExceptionRecord, Expectation, InternalTransferLink, JournalEntry, JournalLine, Json, Memo, Movement, MovementValuation, OpeningBalance, OutboxEvent, Rewind, Schedule } from '@nostro-labs/nostro'
+import type { AccountEntity, AccountOpening, Allocation, AssetId, ClaimableBalance, DecisionRecord, DecisionSnapshot, DeliveryAttempt, Entity, ExceptionRecord, Expectation, InternalTransferLink, JournalEntry, JournalLine, Json, Memo, Movement, MovementConfirmation, MovementOrigin, MovementValuation, OpeningBalance, OutboxEvent, Rewind, Schedule, TokenRegistration } from '@nostro-labs/nostro'
 import { Money, parseAsset } from '@nostro-labs/nostro'
 
 export interface MovementRow {
@@ -30,6 +30,13 @@ export interface MovementRow {
   memo_type: Memo['type'] | null
   memo_value: string | null
   memo_text: Buffer | null
+  origin_balance_id: string | null
+  origin_creator: string | null
+  origin_memo_type: Memo['type'] | null
+  origin_memo_value: string | null
+  origin_memo_text: Buffer | null
+  origin_tx_hash: string | null
+  origin_ledger: string | null
   ledger: string
   tx_hash: string | null
   operation_id: string | null
@@ -310,6 +317,137 @@ function memoOf(row: Pick<MovementRow, 'memo_type' | 'memo_value' | 'memo_text'>
   }
 }
 
+/** The origin columns of a movement row (#179). */
+function originOf(r: Pick<MovementRow, 'origin_balance_id' | 'origin_creator' | 'origin_memo_type' | 'origin_memo_value' | 'origin_memo_text' | 'origin_tx_hash' | 'origin_ledger'>): MovementOrigin | null {
+  if (
+    r.origin_balance_id === null &&
+    r.origin_creator === null &&
+    r.origin_memo_type === null &&
+    r.origin_tx_hash === null &&
+    r.origin_ledger === null
+  ) {
+    return null
+  }
+  let memo: Memo | null = null
+  switch (r.origin_memo_type) {
+    case null:
+      memo = null
+      break
+    case 'text':
+      memo = Object.freeze({ type: 'text', value: (r.origin_memo_text ?? Buffer.alloc(0)).toString('utf8') })
+      break
+    case 'id':
+      memo = Object.freeze({ type: 'id', value: BigInt(r.origin_memo_value!) })
+      break
+    default:
+      memo = Object.freeze({ type: r.origin_memo_type, value: r.origin_memo_value! })
+  }
+  return Object.freeze({
+    balanceId: r.origin_balance_id,
+    creator: r.origin_creator,
+    memo,
+    txHash: r.origin_tx_hash,
+    ledger: r.origin_ledger === null ? null : Number(r.origin_ledger),
+  })
+}
+
+export interface TokenRegistrationRow {
+  network: string
+  asset: string
+  canonical_asset: string | null
+  contract_id: string | null
+  decimals: number
+  symbol: string | null
+  name: string | null
+  created_at: Date
+  updated_at: Date
+}
+
+export function toTokenRegistration(r: TokenRegistrationRow): TokenRegistration {
+  return Object.freeze({
+    network: r.network,
+    asset: parseAsset(r.asset) as AssetId,
+    canonicalAsset: r.canonical_asset === null ? null : (parseAsset(r.canonical_asset) as AssetId),
+    contractId: r.contract_id,
+    decimals: r.decimals,
+    symbol: r.symbol,
+    name: r.name,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  })
+}
+
+export interface ClaimableBalanceRow {
+  seq: string
+  id: string
+  tenant_id: string
+  network: string
+  account: string
+  balance_id: string
+  asset: string
+  decimals: number
+  amount: string
+  creator: string | null
+  memo_type: Memo['type'] | null
+  memo_value: string | null
+  memo_text: Buffer | null
+  tx_hash: string | null
+  ledger: string | null
+  claimable_from: Date | null
+  claimable_until: Date | null
+  conditions: Json | null
+  status: ClaimableBalance['status']
+  created_at: Date
+  updated_at: Date
+}
+
+export function toClaimableBalance(r: ClaimableBalanceRow): ClaimableBalance {
+  return Object.freeze({
+    id: r.id,
+    tenantId: r.tenant_id,
+    seq: Number(r.seq),
+    network: r.network,
+    account: r.account,
+    balanceId: r.balance_id,
+    asset: parseAsset(r.asset) as AssetId,
+    amount: money(r.amount, r.asset, r.decimals),
+    creator: r.creator,
+    memo: memoOf(r),
+    txHash: r.tx_hash,
+    ledger: r.ledger === null ? null : Number(r.ledger),
+    claimableFrom: r.claimable_from,
+    claimableUntil: r.claimable_until,
+    conditions: r.conditions,
+    status: r.status,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  })
+}
+
+export interface MovementConfirmationRow {
+  tenant_id: string
+  movement_id: string
+  status: MovementConfirmation['status']
+  horizon: string
+  checked_at: Date
+  first_attempt_at: Date
+  attempts: number
+  evidence: Json | null
+}
+
+export function toMovementConfirmation(r: MovementConfirmationRow): MovementConfirmation {
+  return Object.freeze({
+    tenantId: r.tenant_id,
+    movementId: r.movement_id,
+    status: r.status,
+    horizon: r.horizon,
+    checkedAt: r.checked_at,
+    firstAttemptAt: r.first_attempt_at,
+    attempts: r.attempts,
+    evidence: r.evidence,
+  })
+}
+
 export function toMovement(r: MovementRow): Movement {
   return Object.freeze({
     id: r.id,
@@ -331,6 +469,7 @@ export function toMovement(r: MovementRow): Movement {
     counterparty: r.counterparty,
     muxedId: r.muxed_id === null ? null : BigInt(r.muxed_id),
     memo: memoOf(r),
+    origin: originOf(r),
     ledger: Number(r.ledger),
     txHash: r.tx_hash,
     operationId: r.operation_id,

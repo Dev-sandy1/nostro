@@ -25,6 +25,8 @@
  * owing, which the engine already refuses; no engine change is needed.
  */
 import { recogniseRefund } from './refunds.js'
+import type { ConfirmAboveRule, MovementConfirmer } from '../ingest/confirm.js'
+import { confirmPendingMovements, needsConfirmation } from '../ingest/confirm.js'
 import type { PostOptions } from '../journal/index.js'
 import { postMovement } from '../journal/index.js'
 import type { Direction, ExceptionCode, Expectation, Movement } from '../model/index.js'
@@ -45,6 +47,11 @@ export interface ReconcileOptions extends DecideOptions, PostOptions {
   readonly tenantId: string
   /** Pending movements to take per call. Default 100. */
   readonly limit?: number
+  /** Optional second-Horizon confirmer and threshold rules (#182). */
+  readonly confirmer?: MovementConfirmer
+  readonly confirmAbove?: readonly ConfirmAboveRule[]
+  readonly network?: string
+  readonly now?: () => Date
 }
 
 export interface ReconcileReport {
@@ -157,7 +164,6 @@ class ExpectationCache {
       }
     }
   }
-
   async openFor(tx: StoreTx, account: string, direction: Direction): Promise<Map<string, Candidate>> {
     const key = `${account}\0${direction}`
     if (!this.loaded.has(key)) {
@@ -210,17 +216,23 @@ async function candidatesFor(tx: StoreTx, movement: Movement, cache?: Expectatio
   if (movement.muxedId !== null) {
     addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: movement.muxedId }), true)
   }
-  if (movement.memo?.type === 'id') {
-    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'id', value: movement.memo.value } }), true)
-    addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: movement.memo.value }), true)
-    addExtra(await tx.getExpectationsByNormalizedReference(tenantId, movement.memo.value.toString()), true)
-  }
-  if (movement.memo?.type === 'hash') {
-    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'hash', value: movement.memo.value } }), true)
-  }
-  if (movement.memo?.type === 'text') {
-    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'text', value: movement.memo.value } }), true)
-    const normalized = normalizeReference(movement.memo.value)
+  // A claimed balance's creation memo is tried first, unless the account claimed its own balance back (#179).
+  const memos = [
+    ...(movement.origin?.memo != null && movement.origin.creator !== account ? [movement.origin.memo] : []),
+    ...(movement.memo != null ? [movement.memo] : []),
+  ]
+  for (const memo of memos) {
+    if (memo.type === 'id') {
+      addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'id', value: memo.value } }), true)
+      addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: memo.value }), true)
+      addExtra(await tx.getExpectationsByNormalizedReference(tenantId, memo.value.toString()), true)
+    }
+    if (memo.type === 'hash') {
+      addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'hash', value: memo.value } }), true)
+    }
+    if (memo.type !== 'text') continue
+    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'text', value: memo.value } }), true)
+    const normalized = normalizeReference(memo.value)
     if (normalized !== '') {
       addExtra(await tx.getExpectationsByNormalizedReference(tenantId, normalized), true)
       if (/^\d{1,20}$/.test(normalized)) {
@@ -534,11 +546,54 @@ async function decideOne(
 
 export async function reconcile(options: ReconcileOptions): Promise<ReconcileReport> {
   const { store, tenantId } = options
-  const pending = await store.listMovements({
-    tenantId,
-    disposition: 'pending',
-    limit: options.limit ?? 100,
-  })
+  const limit = options.limit ?? 100
+  const confirmRules = options.confirmAbove ?? []
+
+  if (options.confirmer !== undefined && confirmRules.length > 0) {
+    await confirmPendingMovements({
+      store,
+      confirmer: options.confirmer,
+      tenantId,
+      ...(options.network === undefined ? {} : { network: options.network }),
+      rules: confirmRules,
+      limit,
+      ...(options.now === undefined ? {} : { now: options.now }),
+    })
+  }
+
+  let pending: Movement[]
+  if (confirmRules.length === 0) {
+    pending = await store.listMovements({ tenantId, disposition: 'pending', limit })
+  } else {
+    // Waiting unconfirmed movements must not fill the page of pending ones (#182):
+    // scan with `afterSeq` until we collect `limit` movements ready to decide.
+    pending = []
+    for (let afterSeq: number | undefined; pending.length < limit; ) {
+      const page = await store.listMovements({
+        tenantId,
+        disposition: 'pending',
+        limit,
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+      })
+      if (page.length === 0) break
+      const needsCheck = page.filter((m) => needsConfirmation(m, confirmRules))
+      const confMap = new Map<string, string>()
+      if (needsCheck.length > 0) {
+        const confirmations = await store.listMovementConfirmations({
+          tenantId,
+          movementIds: needsCheck.map((m) => m.id),
+        })
+        for (const c of confirmations) confMap.set(c.movementId, c.status)
+      }
+      for (const m of page) {
+        if (needsConfirmation(m, confirmRules) && confMap.get(m.id) !== 'confirmed') continue
+        pending.push(m)
+        if (pending.length >= limit) break
+      }
+      if (page.length < limit) break
+      afterSeq = page[page.length - 1]!.seq
+    }
+  }
   const counts = { allocated: 0, partial: 0, ignored: 0, skipped: 0 }
   let journalEntries = 0
   let processed = 0

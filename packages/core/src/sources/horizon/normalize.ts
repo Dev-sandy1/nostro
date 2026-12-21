@@ -26,7 +26,7 @@
  * - Zero-amount effects exist (a sponsored `create_account` with a zero
  *   starting balance) and carry no value, so they produce no movement.
  */
-import type { Memo, MovementKind, NewMovement } from '../../model/index.js'
+import type { Memo, MovementKind, MovementOrigin, NewMovement } from '../../model/index.js'
 import { Money, NATIVE, asset, issuerOf, parseAsset, poolAsset } from '../../money/index.js'
 import type { AssetId } from '../../money/index.js'
 import type { HorizonEffect, HorizonOperation, HorizonTransaction } from './records.js'
@@ -158,6 +158,10 @@ function describe(
     case 'clawback_claimable_balance':
       kind = 'clawback'
       break
+    case 'claim_claimable_balance':
+      // The payer is the balance's sponsor; the origin enrichment says so.
+      counterparty = address(op?.sponsor)
+      break
     case 'invoke_host_function': {
       const changes = op.asset_balance_changes ?? []
       const index = changes.findIndex(
@@ -199,6 +203,12 @@ export function normalizeEffects(
   const mine = effects.filter((e) => e.account === ctx.account)
   const debitedIn = new Set(mine.filter((e) => e.type === 'account_debited').map(operationIdOf))
   const creditedIn = new Set(mine.filter((e) => e.type === 'account_credited').map(operationIdOf))
+  const claimedBalanceByOp = new Map<string, string>()
+  for (const e of mine) {
+    if (e.type === 'claimable_balance_claimed' && e.balance_id !== undefined) {
+      claimedBalanceByOp.set(operationIdOf(e), e.balance_id)
+    }
+  }
   const usedChanges = new Map<string, Set<number>>()
   const out: NewMovement[] = []
 
@@ -213,6 +223,7 @@ export function normalizeEffects(
       account: ctx.account,
       muxedId: effect.account_muxed_id === undefined ? null : BigInt(effect.account_muxed_id),
       memo: memoOf(tx),
+      origin: null,
       ledger: tx?.ledger ?? ledgerOfToid(opId),
       txHash: op?.transaction_hash ?? null,
       operationId: opId,
@@ -225,9 +236,10 @@ export function normalizeEffects(
       direction: 'credit' | 'debit',
       amount: Money,
       described: Described,
+      origin?: MovementOrigin | null,
     ): void => {
       if (amount.isZero()) return
-      out.push({ ...base, externalId, direction, amount, ...described })
+      out.push({ ...base, externalId, direction, amount, origin: origin ?? null, ...described })
     }
     const used = usedChanges.get(opId) ?? new Set<number>()
     usedChanges.set(opId, used)
@@ -238,6 +250,18 @@ export function normalizeEffects(
         const direction = effect.type === 'account_credited' ? 'credit' : 'debit'
         const assetId = assetOf(effect.asset_type, effect.asset_code, effect.asset_issuer)
         const amount = effect.amount ?? '0'
+        const balanceId = direction === 'credit'
+          ? (claimedBalanceByOp.get(opId) ?? (op?.type === 'claim_claimable_balance' ? op.balance_id : undefined) ?? null)
+          : null
+        const origin: MovementOrigin | null = balanceId === null
+          ? null
+          : {
+              balanceId,
+              creator: address(op?.sponsor),
+              memo: null,
+              txHash: null,
+              ledger: null,
+            }
         const parsedAmount = Money.parse(amount, assetId)
         const counterAmount = pathCounterAmount(op, direction, parsedAmount)
         push(
@@ -247,6 +271,28 @@ export function normalizeEffects(
           {
             ...describe(op, ctx.account, direction, assetId, amount, used),
             ...(counterAmount === null ? {} : { counterAmount }),
+          },
+          origin,
+        )
+        break
+      }
+      case 'claimable_balance_claimed': {
+        if (creditedIn.has(opId)) break
+        const assetId = effect.asset !== undefined
+          ? parseAsset(effect.asset)
+          : assetOf(effect.asset_type, effect.asset_code, effect.asset_issuer)
+        const amount = effect.amount ?? '0'
+        push(
+          effect.id,
+          'credit',
+          Money.parse(amount, assetId),
+          describe(op, ctx.account, 'credit', assetId, amount, used),
+          {
+            balanceId: effect.balance_id ?? op?.balance_id ?? null,
+            creator: address(op?.sponsor),
+            memo: null,
+            txHash: null,
+            ledger: null,
           },
         )
         break

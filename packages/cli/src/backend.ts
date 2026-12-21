@@ -6,6 +6,7 @@
  */
 import type {
   Allocation,
+  AssetId,
   ExceptionDecision,
   ExceptionRecord,
   Expectation,
@@ -20,16 +21,21 @@ import {
   NATIVE,
   NotFoundError,
   PrecisionError,
+  UnregisteredTokenError,
   ValidationError,
   allocationJson,
+  contractAsset,
   decideException,
   decideExceptions,
   exceptionJson,
+  isContractAsset,
+  isValidContractAddress,
   journalCsvRows,
   journalEntryJson,
   movementDetail,
   movementJson,
   parseAsset,
+  resolveAssetForAmount,
   sumAmounts,
 } from '@nostro-labs/nostro'
 import type { MigratableStore, Store } from '@nostro-labs/nostro'
@@ -136,6 +142,7 @@ export interface ExceptionDetailResult {
 
 export interface Backend {
   readonly kind: 'local' | 'remote'
+  resolveAsset(rawAsset: string | undefined, network?: string): Promise<{ readonly asset: AssetId; readonly decimals: number }>
   listExpectations(filter: ExpectationFilter): Promise<readonly Expectation[]>
   getExpectation(tenantId: string, id: string): Promise<Expectation | null>
   getExpectationByReference(tenantId: string, reference: string): Promise<Expectation | null>
@@ -216,6 +223,15 @@ export function problemError(err: unknown): unknown {
 class LocalBackend implements Backend {
   readonly kind = 'local' as const
   constructor(private readonly store: MigratableStore) {}
+
+  async resolveAsset(rawAsset: string | undefined, network?: string): Promise<{ readonly asset: AssetId; readonly decimals: number }> {
+    try {
+      return await resolveAssetForAmount(this.store, rawAsset, network)
+    } catch (err) {
+      if (err instanceof UnregisteredTokenError) throw new UsageError(err.message)
+      throw err
+    }
+  }
 
   listExpectations(filter: ExpectationFilter): Promise<readonly Expectation[]> {
     const assetId = filter.asset === undefined ? undefined : (filter.asset === 'native' ? NATIVE : parseAsset(filter.asset))
@@ -454,6 +470,23 @@ class ApiBackend implements Backend {
       baseUrl: remoteConfig.url,
       apiKey: remoteConfig.key,
     })
+  }
+
+  async resolveAsset(rawAsset: string | undefined, network?: string): Promise<{ readonly asset: AssetId; readonly decimals: number }> {
+    if (rawAsset === undefined || rawAsset === 'native' || rawAsset.toUpperCase() === 'XLM') {
+      return { asset: 'native' as AssetId, decimals: 7 }
+    }
+    const candidate = isValidContractAddress(rawAsset) ? contractAsset(rawAsset) : (rawAsset as AssetId)
+    if (!isContractAsset(candidate)) {
+      return { asset: candidate, decimals: 7 }
+    }
+    const { data } = await this.client.listTokens(network === undefined ? {} : { network })
+    const matches = data.filter((t) => t.asset === candidate)
+    if (matches.length === 0) {
+      throw new UsageError(new UnregisteredTokenError(candidate, network ?? null).message)
+    }
+    const match = matches[0]!
+    return { asset: (match.canonicalAsset ?? match.asset) as AssetId, decimals: match.decimals }
   }
 
   /** Collect up to `limit` rows, following `next` when a page is short. */

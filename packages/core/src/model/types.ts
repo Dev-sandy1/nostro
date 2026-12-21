@@ -163,6 +163,7 @@ export interface Movement {
   /** The uint64 id of a muxed (`M...`) destination or source, when present. */
   readonly muxedId: bigint | null
   readonly memo: Memo | null
+  readonly origin: MovementOrigin | null
   readonly ledger: number
   /** `null` only when enrichment is missing: the source could not say which transaction. */
   readonly txHash: string | null
@@ -190,6 +191,7 @@ export interface NewMovement {
   readonly counterparty?: string | null
   readonly muxedId?: bigint | null
   readonly memo?: Memo | null
+  readonly origin?: MovementOrigin | null
   readonly ledger: number
   readonly txHash?: string | null
   readonly operationId?: string | null
@@ -618,6 +620,152 @@ export interface NewJournalEntry {
 export function signedAmount(movement: Pick<Movement, 'amount' | 'direction'>): Money {
   return movement.direction === 'credit' ? movement.amount : movement.amount.negate()
 }
+
+/**
+ * Where a movement came from, when its ledger event itself names another (#179).
+ *
+ * A claimable balance is paid in two steps: the payer creates it, quoting the
+ * invoice in the memo of that transaction; the payee claims it later, in a
+ * transaction whose memo is the claimer's. The claim's movement keeps its own
+ * `memo` and `txHash`; `origin` carries the create side beside them, so
+ * matching can use the payer's memo and `counterparty` can name the payer.
+ */
+export interface MovementOrigin {
+  /** The claimable balance the movement settled, when it settled one. */
+  readonly balanceId: string | null
+  /** Who created the claimable balance: the payer. */
+  readonly creator: string | null
+  /** The memo the payer wrote on the create transaction. */
+  readonly memo: Memo | null
+  readonly txHash: string | null
+  readonly ledger: number | null
+}
+
+/** The four outcomes a confirming Horizon can report for a movement (#182). */
+export type ConfirmationStatus = 'confirmed' | 'different' | 'absent' | 'unavailable'
+
+/** What a second Horizon said about one movement, stored per movement (#182). */
+export interface MovementConfirmation {
+  readonly tenantId: string
+  readonly movementId: string
+  readonly status: ConfirmationStatus
+  /** The confirming server's host name. */
+  readonly horizon: string
+  readonly checkedAt: Date
+  /** When confirmation of this movement was first attempted; drives the deadline. */
+  readonly firstAttemptAt: Date
+  readonly attempts: number
+  readonly evidence: Json | null
+}
+
+/** A confirmation attempt to record; the store keeps `firstAttemptAt` and counts `attempts`. */
+export interface NewMovementConfirmation {
+  readonly tenantId: string
+  readonly movementId: string
+  readonly status: ConfirmationStatus
+  readonly horizon: string
+  readonly checkedAt?: Date
+  readonly evidence?: Json | null
+}
+
+/** A registered token: one identity, real decimals, and where it lives (#178). */
+export interface TokenRegistration {
+  readonly network: string
+  /** Canonical asset id: `CODE:ISSUER` for a classic asset or its SAC, `contract:C...` otherwise. */
+  readonly asset: AssetId
+  /**
+   * The asset id movements of this token are recorded under: the classic
+   * `CODE:ISSUER` for a Stellar Asset Contract, so a payment naming the SAC
+   * and one naming the classic asset are the same money; `null` means
+   * `asset` itself is already canonical.
+   */
+  readonly canonicalAsset: AssetId | null
+  /** The contract address: the token's own, or the SAC id of a classic asset. */
+  readonly contractId: string | null
+  readonly decimals: number
+  /** Display only; never matches anything. */
+  readonly symbol: string | null
+  readonly name: string | null
+  readonly createdAt: Date
+  readonly updatedAt: Date
+}
+
+export interface NewTokenRegistration {
+  readonly network: string
+  readonly asset: AssetId
+  readonly canonicalAsset?: AssetId | null
+  readonly contractId?: string | null
+  readonly decimals: number
+  readonly symbol?: string | null
+  readonly name?: string | null
+}
+
+/** Whether a waiting claimable balance is still waiting, was claimed, or was taken back (#180). */
+export type ClaimableStatus = 'waiting' | 'claimed' | 'gone'
+
+export const CLAIMABLE_STATUSES: readonly ClaimableStatus[] = ['waiting', 'claimed', 'gone']
+
+/**
+ * A claimable balance waiting for one watched account (#180).
+ *
+ * It is not a movement: it never touches balances or the journal, and it
+ * settles nothing by existing. It says money could arrive, from whom, with
+ * which memo, and until when it must be claimed.
+ */
+export interface ClaimableBalance {
+  readonly id: string
+  readonly tenantId: string
+  /** Store-assigned order, for paging. */
+  readonly seq: number
+  readonly network: string
+  /** The account that can claim it. */
+  readonly account: string
+  readonly balanceId: string
+  readonly asset: AssetId
+  readonly amount: Money
+  /** The payer who created it. */
+  readonly creator: string | null
+  /** The memo the payer wrote when creating it. */
+  readonly memo: Memo | null
+  readonly txHash: string | null
+  readonly ledger: number | null
+  readonly claimableFrom: Date | null
+  /** The last instant it can still be claimed at, when the conditions say. */
+  readonly claimableUntil: Date | null
+  /** The raw claimant conditions, kept when the window could not be reduced. */
+  readonly conditions: Json | null
+  readonly status: ClaimableStatus
+  readonly createdAt: Date
+  readonly updatedAt: Date
+}
+
+export interface NewClaimableBalance {
+  readonly tenantId: string
+  readonly network: string
+  readonly account: string
+  readonly balanceId: string
+  readonly asset: AssetId
+  readonly amount: Money
+  readonly creator?: string | null
+  readonly memo?: Memo | null
+  readonly txHash?: string | null
+  readonly ledger?: number | null
+  readonly claimableFrom?: Date | null
+  readonly claimableUntil?: Date | null
+  readonly conditions?: Json | null
+  readonly status?: ClaimableStatus
+}
+
+export interface ClaimableBalanceQuery {
+  readonly tenantId: string
+  readonly network?: string
+  readonly account?: string
+  readonly status?: readonly ClaimableStatus[]
+  readonly asset?: AssetId
+  readonly afterSeq?: number
+  readonly limit?: number
+}
+
 
 export interface PriceFraction {
   readonly n: bigint

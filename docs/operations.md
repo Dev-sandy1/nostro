@@ -244,6 +244,27 @@ payment data.
 > those backups expire or are rotated. Checking legal retention obligations and
 > handling backups is the operator's responsibility.
 
+## Second-Horizon confirmation for large payments
+
+For high-value credits, pass `--confirm-horizon <url>` and repeatable
+`--confirm-above <asset>=<amount>` to `nostro reconcile` or `nostro serve`:
+
+```bash
+nostro serve --account G... \
+  --horizon https://horizon.stellar.org \
+  --confirm-horizon https://horizon-backup.example.org \
+  --confirm-above native=10000 \
+  --confirm-above USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN=50000
+```
+
+Startup refuses a confirming Horizon with the same host or a differing
+`network_passphrase`. Large credits remain `pending` until confirmed (never
+settling, posting, or emitting `movement.decided` on an unconfirmed or forged
+report); mismatched facts open `SOURCE_GAP_DETECTED` immediately, and
+persistent `absent`/`unavailable` responses open `SOURCE_GAP_DETECTED` after
+15 minutes so an operator can inspect and apply or ignore them by hand. Without
+these flags, `reconcile()` makes no extra network requests.
+
 ## Moving to another host
 
 Stop writers on the source database, dump the tenant to NDJSON, migrate the

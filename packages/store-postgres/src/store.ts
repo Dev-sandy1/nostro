@@ -34,6 +34,10 @@ import type {
   WatchedAccountRow,
   Allocation,
   AllocationQuery,
+  ClaimableBalance,
+  ClaimableBalanceQuery,
+  ClaimableUpsertResult,
+  ClaimableStatus,
   SumAllocationsQuery,
   CursorKey,
   DecisionQuery,
@@ -41,6 +45,13 @@ import type {
   Schedule,
   ScheduleQuery,
   DecisionRecord,
+  MovementConfirmation,
+  MovementConfirmationQuery,
+  NewClaimableBalance,
+  NewMovementConfirmation,
+  NewTokenRegistration,
+  TokenQuery,
+  TokenRegistration,
   DeliveryAttempt,
   DeliveryAttemptQuery,
   Disposition,
@@ -135,7 +146,10 @@ import {
   assertValidNewExpectation,
   assertValidNewJournalEntry,
   assertValidNewMovement,
+  assertValidNewClaimableBalance,
+  assertValidConfirmationStatus,
   assertValidNewDiscoveryRule,
+  assertValidNewToken,
   assertValidNewWalletLimit,
   DELIVERY_ATTEMPT_LIMIT,
   DELIVERY_ATTEMPT_TTL_MS,
@@ -151,6 +165,7 @@ import {
   checkJournalPeriodClose,
   checkJournalPeriodReopen,
   checkResolution,
+  claimableBalanceWaiting,
   exceptionChanged,
   fingerprintedAmount,
   issueMuxedId,
@@ -190,10 +205,13 @@ import type {
   JournalLineRow,
   MovementRow,
   MovementValuationRow,
+  ClaimableBalanceRow,
+  MovementConfirmationRow,
+  TokenRegistrationRow,
   ScheduleRow,
   RewindRow,
 } from './rows.js'
-import { memoColumns, storedOpeningBalance, toAccountEntity, toAccountOpening, toAllocation, toDecisionRecord, toDeliveryAttempt, toEntity, toEvent, toException, toExpectation, toInternalTransferLink, toJournalEntry, toMovement, toRewind, toSchedule, toValuation } from './rows.js'
+import { memoColumns, storedOpeningBalance, toAccountEntity, toAccountOpening, toAllocation, toClaimableBalance, toDecisionRecord, toDeliveryAttempt, toEntity, toEvent, toException, toExpectation, toInternalTransferLink, toJournalEntry, toMovement, toMovementConfirmation, toRewind, toSchedule, toTokenRegistration, toValuation } from './rows.js'
 import { MIGRATIONS, MIGRATION_CHECKSUMS, isAcceptedMigrationChecksum, quoteSchema, rlsPolicySql, RLS_BYPASS_SETTING, RLS_TENANT_SETTING } from './schema.js'
 
 export interface PostgresRlsOptions {
@@ -233,7 +251,7 @@ export interface TenantScopedStore {
 
 type Run = <R extends QueryResultRow>(sql: string, params?: readonly unknown[]) => Promise<R[]>
 
-const tenantlessMethods = new Set(['pruneIdempotencyKeys', 'findApiKeyByDigest', 'revokeApiKey', 'replaceApiKey', 'recordApiKeyUse', 'migrate', 'schemaVersion', 'checkSchema', 'close', 'transaction', 'forTenant', 'listTenants'])
+const tenantlessMethods = new Set(['pruneIdempotencyKeys', 'findApiKeyByDigest', 'revokeApiKey', 'replaceApiKey', 'recordApiKeyUse', 'getTokenRegistration', 'listTokenRegistrations', 'migrate', 'schemaVersion', 'checkSchema', 'close', 'transaction', 'forTenant', 'listTenants'])
 
 function tenantOf(method: string, args: readonly unknown[]): string | undefined {
   if (tenantlessMethods.has(method)) return undefined
@@ -442,6 +460,71 @@ class PgReader implements StoreReader {
     const orderBy = order === 'newest' ? 'ledger DESC, seq DESC' : `seq${desc ? ' DESC' : ''}`
     const sql = `SELECT * FROM ${this.s}.movements${w} ORDER BY ${orderBy}${w.limit(q.limit)}`
     return (await this.run<MovementRow>(sql, w.params)).map(toMovement)
+  }
+
+  async findMovementByOriginBalance(tenantId: string, network: string, balanceId: string): Promise<Movement | null> {
+    const [row] = await this.run<MovementRow>(
+      `SELECT * FROM ${this.s}.movements
+        WHERE tenant_id = $1 AND network = $2 AND origin_balance_id = $3 AND direction = 'credit'
+        ORDER BY seq LIMIT 1`,
+      [tenantId, network, balanceId],
+    )
+    return row === undefined ? null : toMovement(row)
+  }
+
+  async getTokenRegistration(network: string, asset: AssetId): Promise<TokenRegistration | null> {
+    const [row] = await this.run<TokenRegistrationRow>(
+      `SELECT * FROM ${this.s}.token_registrations WHERE network = $1 AND asset = $2`,
+      [network, asset],
+    )
+    return row === undefined ? null : toTokenRegistration(row)
+  }
+
+  async listTokenRegistrations(q: TokenQuery): Promise<TokenRegistration[]> {
+    const w = new Where().add((p) => `network = ${p}`, q.network)
+    const sql = `SELECT * FROM ${this.s}.token_registrations${w} ORDER BY network, asset${w.limit(q.limit)}`
+    return (await this.run<TokenRegistrationRow>(sql, w.params)).map(toTokenRegistration)
+  }
+
+  async getClaimableBalance(tenantId: string, network: string, balanceId: string): Promise<ClaimableBalance | null> {
+    const [row] = await this.run<ClaimableBalanceRow>(
+      `SELECT * FROM ${this.s}.claimable_balances WHERE tenant_id = $1 AND network = $2 AND balance_id = $3`,
+      [tenantId, network, balanceId],
+    )
+    return row === undefined ? null : toClaimableBalance(row)
+  }
+
+  async listClaimableBalances(q: ClaimableBalanceQuery): Promise<ClaimableBalance[]> {
+    const w = new Where()
+      .add((p) => `tenant_id = ${p}`, q.tenantId)
+      .add((p) => `network = ${p}`, q.network)
+      .add((p) => `account = ${p}`, q.account)
+      .add((p) => `asset = ${p}`, q.asset)
+      .add((p) => `status = ANY(${p})`, q.status === undefined ? undefined : [...q.status])
+      .add((p) => `seq > ${p}`, q.afterSeq)
+    const sql = `SELECT * FROM ${this.s}.claimable_balances${w} ORDER BY seq${w.limit(q.limit)}`
+    return (await this.run<ClaimableBalanceRow>(sql, w.params)).map(toClaimableBalance)
+  }
+
+  async getMovementConfirmation(tenantId: string, movementId: string): Promise<MovementConfirmation | null> {
+    const [row] = await this.run<MovementConfirmationRow>(
+      `SELECT * FROM ${this.s}.movement_confirmations WHERE tenant_id = $1 AND movement_id = $2`,
+      [tenantId, movementId],
+    )
+    return row === undefined ? null : toMovementConfirmation(row)
+  }
+
+  async listMovementConfirmations(q: MovementConfirmationQuery): Promise<MovementConfirmation[]> {
+    if (q.movementIds?.length === 0) return []
+    const w = new Where()
+      .add((p) => `c.tenant_id = ${p}`, q.tenantId)
+      .add((p) => `c.movement_id = ANY(${p}::text[])`, q.movementIds === undefined ? undefined : [...q.movementIds])
+      .add((p) => `c.status = ANY(${p})`, q.status === undefined ? undefined : [...q.status])
+      .add((p) => `c.first_attempt_at < ${p}`, q.firstAttemptBefore)
+    const join = q.network === undefined ? '' : ` JOIN ${this.s}.movements m ON m.id = c.movement_id AND m.network = $${w.params.length + 1}`
+    const params = q.network === undefined ? [...w.params] : [...w.params, q.network]
+    const sql = `SELECT c.* FROM ${this.s}.movement_confirmations c${join}${w} ORDER BY c.first_attempt_at, c.movement_id${w.limit(q.limit)}`
+    return (await this.run<MovementConfirmationRow>(sql, params)).map(toMovementConfirmation)
   }
 
   async getExpectation(tenantId: string, id: string): Promise<Expectation | null> {
@@ -1930,6 +2013,7 @@ class PgTx extends PgReader implements StoreTx {
     const inputRows = batch.map((movement, ordinal) => {
       const key = JSON.stringify([movement.tenantId, movement.network, movement.source, movement.externalId])
       const [memoType, memoValue, memoText] = memoColumns(movement.memo)
+      const [originMemoType, originMemoValue, originMemoText] = memoColumns(movement.origin?.memo ?? null)
       const row = {
         ordinal,
         id: this.ids(),
@@ -1953,6 +2037,13 @@ class PgTx extends PgReader implements StoreTx {
         memo_type: memoType,
         memo_value: memoValue,
         memo_text: memoText === null ? null : memoText.toString('base64'),
+        origin_balance_id: movement.origin?.balanceId ?? null,
+        origin_creator: movement.origin?.creator ?? null,
+        origin_memo_type: originMemoType,
+        origin_memo_value: originMemoValue,
+        origin_memo_text: originMemoText === null ? null : originMemoText.toString('base64'),
+        origin_tx_hash: movement.origin?.txHash ?? null,
+        origin_ledger: movement.origin?.ledger ?? null,
         ledger: movement.ledger,
         tx_hash: movement.txHash ?? null,
         operation_id: movement.operationId ?? null,
@@ -1978,17 +2069,24 @@ class PgTx extends PgReader implements StoreTx {
         `INSERT INTO ${this.s}.movements (
            id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
            asset, decimals, amount, counter_asset, counter_decimals, counter_amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
+           origin_balance_id, origin_creator, origin_memo_type, origin_memo_value, origin_memo_text,
+           origin_tx_hash, origin_ledger,
            ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at
          )
          SELECT id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
                 asset, decimals, amount, counter_asset, counter_decimals, counter_amount, counterparty, muxed_id, memo_type, memo_value,
                 CASE WHEN memo_text IS NULL THEN NULL ELSE decode(memo_text, 'base64') END,
+                origin_balance_id, origin_creator, origin_memo_type, origin_memo_value,
+                CASE WHEN origin_memo_text IS NULL THEN NULL ELSE decode(origin_memo_text, 'base64') END,
+                origin_tx_hash, origin_ledger,
                 ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at
            FROM jsonb_to_recordset($1::jsonb) AS x(
              ordinal integer, id text, tenant_id text, network text, source text, external_id text,
              revision integer, account text, entity_id text, direction text, kind text, asset text, decimals integer,
              amount numeric, counter_asset text, counter_decimals integer, counter_amount numeric, counterparty text, muxed_id numeric, memo_type text, memo_value text,
-             memo_text text, ledger bigint, tx_hash text, operation_id text, occurred_at timestamptz,
+             memo_text text, origin_balance_id text, origin_creator text, origin_memo_type text,
+             origin_memo_value text, origin_memo_text text, origin_tx_hash text, origin_ledger bigint,
+             ledger bigint, tx_hash text, operation_id text, occurred_at timestamptz,
              enrichment text, disposition text, ignored_reason text, created_at timestamptz
            )
           ORDER BY ordinal
@@ -2048,6 +2146,114 @@ class PgTx extends PgReader implements StoreTx {
     }
     await this.emitAll(inserted.map(movementRecorded))
     return { inserted, duplicates, conflicts }
+  }
+
+  async upsertTokenRegistration(n: NewTokenRegistration): Promise<TokenRegistration> {
+    assertValidNewToken(n)
+    const at = this.now().toISOString()
+    const [row] = await this.run<TokenRegistrationRow>(
+      `INSERT INTO ${this.s}.token_registrations
+         (network, asset, canonical_asset, contract_id, decimals, symbol, name, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+       ON CONFLICT (network, asset) DO UPDATE SET
+         contract_id = coalesce(excluded.contract_id, ${this.s}.token_registrations.contract_id),
+         symbol = coalesce(excluded.symbol, ${this.s}.token_registrations.symbol),
+         name = coalesce(excluded.name, ${this.s}.token_registrations.name),
+         updated_at = excluded.updated_at
+       RETURNING *`,
+      [n.network, n.asset, n.canonicalAsset ?? null, n.contractId ?? null, n.decimals, n.symbol ?? null, n.name ?? null, at],
+    )
+    return toTokenRegistration(row!)
+  }
+
+  async upsertClaimableBalance(
+    n: NewClaimableBalance,
+    options?: { readonly announce?: boolean },
+  ): Promise<ClaimableUpsertResult> {
+    assertValidNewClaimableBalance(n)
+    const at = this.now().toISOString()
+    const existing = await this.getClaimableBalance(n.tenantId, n.network, n.balanceId)
+    if (existing !== null && existing.status !== 'waiting') return { record: existing, announced: false }
+    const [memoType, memoValue, memoText] = memoColumns(n.memo)
+    if (existing === null) {
+      const [row] = await this.run<ClaimableBalanceRow>(
+        `INSERT INTO ${this.s}.claimable_balances
+           (id, tenant_id, network, account, balance_id, asset, decimals, amount, creator,
+            memo_type, memo_value, memo_text, tx_hash, ledger, claimable_from, claimable_until,
+            conditions, status, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                 CASE WHEN $17::jsonb IS NULL THEN NULL ELSE $17::jsonb END, $18, $19, $19)
+         RETURNING *`,
+        [
+          this.ids(), n.tenantId, n.network, n.account, n.balanceId, n.amount.asset, n.amount.decimals,
+          n.amount.raw.toString(), n.creator ?? null, memoType, memoValue, memoText,
+          n.txHash ?? null, n.ledger, n.claimableFrom, n.claimableUntil,
+          n.conditions === undefined || n.conditions === null ? null : JSON.stringify(n.conditions),
+          n.status ?? 'waiting', at,
+        ],
+      )
+      const record = toClaimableBalance(row!)
+      const announced = options?.announce === true && record.status === 'waiting'
+      if (announced) await this.emit(claimableBalanceWaiting(record))
+      return { record, announced }
+    }
+    const [row] = await this.run<ClaimableBalanceRow>(
+      `UPDATE ${this.s}.claimable_balances SET
+         amount = $1, decimals = $2, creator = coalesce($3, creator),
+         memo_type = $4, memo_value = $5, memo_text = $6, tx_hash = coalesce($7, tx_hash),
+         ledger = coalesce($8, ledger), claimable_from = $9, claimable_until = $10,
+         conditions = CASE WHEN $11::jsonb IS NULL THEN NULL ELSE $11::jsonb END, updated_at = $12
+       WHERE tenant_id = $13 AND network = $14 AND balance_id = $15
+       RETURNING *`,
+      [
+        n.amount.raw.toString(), n.amount.decimals, n.creator ?? null, memoType, memoValue, memoText,
+        n.txHash ?? null, n.ledger, n.claimableFrom, n.claimableUntil,
+        n.conditions === undefined || n.conditions === null ? null : JSON.stringify(n.conditions),
+        at, n.tenantId, n.network, n.balanceId,
+      ],
+    )
+    return { record: toClaimableBalance(row!), announced: false }
+  }
+
+  async setClaimableBalanceStatus(
+    tenantId: string,
+    network: string,
+    balanceId: string,
+    status: ClaimableStatus,
+  ): Promise<ClaimableBalance> {
+    const [row] = await this.run<ClaimableBalanceRow>(
+      `UPDATE ${this.s}.claimable_balances SET status = $1, updated_at = $2
+       WHERE tenant_id = $3 AND network = $4 AND balance_id = $5
+       RETURNING *`,
+      [status, this.now().toISOString(), tenantId, network, balanceId],
+    )
+    if (row === undefined) throw new NotFoundError('claimable_balance', balanceId)
+    return toClaimableBalance(row)
+  }
+
+  async recordMovementConfirmation(n: NewMovementConfirmation): Promise<MovementConfirmation> {
+    assertValidConfirmationStatus(n.status)
+    if (await this.getMovement(n.tenantId, n.movementId) === null) {
+      throw new NotFoundError('movement', n.movementId)
+    }
+    const at = (n.checkedAt ?? this.now()).toISOString()
+    const [row] = await this.run<MovementConfirmationRow>(
+      `INSERT INTO ${this.s}.movement_confirmations
+         (tenant_id, movement_id, status, horizon, checked_at, first_attempt_at, attempts, evidence)
+       VALUES ($1, $2, $3, $4, $5, $5, 1, CASE WHEN $6::jsonb IS NULL THEN NULL ELSE $6::jsonb END)
+       ON CONFLICT (tenant_id, movement_id) DO UPDATE SET
+         status = excluded.status,
+         horizon = excluded.horizon,
+         checked_at = excluded.checked_at,
+         attempts = ${this.s}.movement_confirmations.attempts + 1,
+         evidence = excluded.evidence
+       RETURNING *`,
+      [
+        n.tenantId, n.movementId, n.status, n.horizon, at,
+        n.evidence === undefined || n.evidence === null ? null : JSON.stringify(n.evidence),
+      ],
+    )
+    return toMovementConfirmation(row!)
   }
 
   async setDisposition(

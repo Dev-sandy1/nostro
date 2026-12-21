@@ -34,6 +34,7 @@ import {
   TransactionClosedError,
   ValidationError,
   asset,
+  contractAsset,
   doctor,
   eventCursorKey,
   failureReason,
@@ -2756,6 +2757,139 @@ export function describeStoreConformance(
         ])
         await expect(post({ amount: usdc('9') })).rejects.toBeInstanceOf(ValidationError)
         await expect(post({ reference: 'INV-OTHER' })).rejects.toBeInstanceOf(ValidationError)
+      })
+    })
+
+    describe('token registrations and decimals (#178)', () => {
+      it('stores and preserves amounts at 0, 7 and 18 decimals and keeps first-registration decimals', async () => {
+        const tok0 = contractAsset(`C${'A'.repeat(55)}`)
+        const tok7 = contractAsset(`C${'B'.repeat(55)}`)
+        const tok18 = contractAsset(`C${'C'.repeat(55)}`)
+
+        await store.transaction(async (tx) => {
+          await tx.upsertTokenRegistration({ network: 'testnet', asset: tok0, contractId: tok0.slice(9), decimals: 0, symbol: 'ZERO', name: 'Zero Token' })
+          await tx.upsertTokenRegistration({ network: 'testnet', asset: tok7, contractId: tok7.slice(9), decimals: 7, symbol: 'SEVEN', name: 'Seven Token' })
+          await tx.upsertTokenRegistration({ network: 'testnet', asset: tok18, contractId: tok18.slice(9), decimals: 18, symbol: 'ETH', name: 'Eighteen Token' })
+          // Re-registering with different decimals never changes decimals or canonicalAsset.
+          await tx.upsertTokenRegistration({ network: 'testnet', asset: tok18, contractId: tok18.slice(9), decimals: 6, symbol: 'WETH', name: 'Wrapped ETH' })
+        })
+
+        const reg18 = await store.getTokenRegistration('testnet', tok18)
+        expect(reg18).toMatchObject({ decimals: 18, symbol: 'WETH', name: 'Wrapped ETH', canonicalAsset: null })
+        expect((await store.listTokenRegistrations({ network: 'testnet' })).length).toBeGreaterThanOrEqual(3)
+
+        for (const [tok, dec, val] of [[tok0, 0, '5'], [tok7, 7, '5.1234567'], [tok18, 18, '5.000000000000000001']] as const) {
+          const amt = Money.parse(val, tok, dec)
+          const exp = await store.transaction((tx) =>
+            tx.insertExpectation({ tenantId: T, reference: `DEC-${dec}`, account: ACCOUNT, amount: amt }),
+          )
+          const mov = await record({ amount: amt, memo: { type: 'text', value: `DEC-${dec}` } })
+          expect(mov.amount.decimals).toBe(dec)
+          expect(mov.amount.toString()).toBe(amt.toString())
+          expect(exp.amount.decimals).toBe(dec)
+        }
+        await reconcile({ store, tenantId: T })
+        for (const dec of [0, 7, 18]) {
+          expect((await store.getExpectationByReference(T, `DEC-${dec}`))!.status).toBe('settled')
+        }
+      })
+    })
+
+    describe('movement origins, claimable balances and confirmations (#179, #180, #182)', () => {
+      it('stores and reads movement origin and finds movements by origin balance id', async () => {
+        const balanceId = '00000000'.padEnd(72, 'a')
+        const m = await record({
+          counterparty: PAYER,
+          memo: { type: 'text', value: 'claimer-memo' },
+          origin: {
+            balanceId,
+            creator: PAYER,
+            memo: { type: 'text', value: 'INV-ORIG-1' },
+            txHash: 'e'.repeat(64),
+            ledger: 42,
+          },
+        })
+        const read = await store.getMovement(T, m.id)
+        expect(read!.origin).toEqual({
+          balanceId,
+          creator: PAYER,
+          memo: { type: 'text', value: 'INV-ORIG-1' },
+          txHash: 'e'.repeat(64),
+          ledger: 42,
+        })
+        const byOrigin = await store.findMovementByOriginBalance(T, 'testnet', balanceId)
+        expect(byOrigin?.id).toBe(m.id)
+        expect(await store.findMovementByOriginBalance(T2, 'testnet', balanceId)).toBeNull()
+      })
+
+      it('stores claimable balances, writes claimable_balance.waiting once, and transitions status', async () => {
+        const balanceId = '00000000'.padEnd(72, 'b')
+        const first = await store.transaction((tx) =>
+          tx.upsertClaimableBalance(
+            {
+              tenantId: T,
+              network: 'testnet',
+              account: ACCOUNT,
+              balanceId,
+              asset: USDC,
+              amount: usdc('25'),
+              creator: PAYER,
+              memo: { type: 'text', value: 'INV-CB-1' },
+              txHash: 'c'.repeat(64),
+              ledger: 123,
+              status: 'waiting',
+            },
+            { announce: true },
+          ),
+        )
+        expect(first.announced).toBe(true)
+        expect(first.record.status).toBe('waiting')
+
+        const again = await store.transaction((tx) =>
+          tx.upsertClaimableBalance(
+            { tenantId: T, network: 'testnet', account: ACCOUNT, balanceId, asset: USDC, amount: usdc('25'), status: 'waiting' },
+            { announce: true },
+          ),
+        )
+        expect(again.announced).toBe(false)
+
+        const events = (await store.listEvents({ tenantId: T })).filter((e) => e.type === 'claimable_balance.waiting')
+        expect(events).toHaveLength(1)
+
+        const claimed = await store.transaction((tx) => tx.setClaimableBalanceStatus(T, 'testnet', balanceId, 'claimed'))
+        expect(claimed.status).toBe('claimed')
+        await expect(store.transaction((tx) => tx.setClaimableBalanceStatus(T, 'testnet', 'missing', 'gone'))).rejects.toMatchObject({ code: 'NOT_FOUND' })
+      })
+
+      it('records movement confirmations keeping firstAttemptAt and incrementing attempts', async () => {
+        const m = await record()
+        const t1 = new Date('2026-10-01T12:00:00Z')
+        const t2 = new Date('2026-10-01T12:16:00Z')
+        const c1 = await store.transaction((tx) =>
+          tx.recordMovementConfirmation({
+            tenantId: T,
+            movementId: m.id,
+            status: 'unavailable',
+            horizon: 'horizon2.test',
+            checkedAt: t1,
+            evidence: { reason: 'timeout' },
+          }),
+        )
+        expect(c1).toMatchObject({ status: 'unavailable', horizon: 'horizon2.test', attempts: 1 })
+        const c2 = await store.transaction((tx) =>
+          tx.recordMovementConfirmation({
+            tenantId: T,
+            movementId: m.id,
+            status: 'confirmed',
+            horizon: 'horizon2.test',
+            checkedAt: t2,
+          }),
+        )
+        expect(c2.attempts).toBe(2)
+        expect(c2.firstAttemptAt.getTime()).toBe(t1.getTime())
+        expect(c2.checkedAt.getTime()).toBe(t2.getTime())
+        expect(c2.status).toBe('confirmed')
+        expect(await store.getMovementConfirmation(T2, m.id)).toBeNull()
       })
     })
 

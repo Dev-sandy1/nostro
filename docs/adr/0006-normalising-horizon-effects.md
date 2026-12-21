@@ -24,7 +24,7 @@ all of an account's effects in the operation):
 
 | Effect | Movement |
 |---|---|
-| `account_credited` / `account_debited` | one credit / debit; value leaving its issuer is `mint`, reaching it is `burn` |
+| `account_credited` / `account_debited` | one credit / debit; value leaving its issuer is `mint`, reaching it is `burn`; claims carry `origin` (balance id, creator, memo, tx hash, ledger) from `/claimable_balances/{id}/operations` |
 | `account_created` | credit of `starting_balance` — *unless* the account was also credited in the same operation (CAP-73 SAC transfers that create the destination emit both) |
 | `trade` | debit `sold_*`, credit `bought_*` (account's perspective) — *unless* the account was debited in the same operation: those are a path payment's intermediate hops, already covered by its debit |
 | `liquidity_pool_trade` | same skip rule; amounts are from the **pool's** perspective, so the account paid `bought` and received `sold` |

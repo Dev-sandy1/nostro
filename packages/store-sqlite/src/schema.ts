@@ -85,6 +85,7 @@ const EVENT_TYPES = [
   'expectation.created',
   'movement.recorded',
   'journal.posted',
+  'claimable_balance.waiting',
 ]
 const appendOnly = (table: string) => `
     CREATE TRIGGER ${table}_no_update BEFORE UPDATE ON ${table}

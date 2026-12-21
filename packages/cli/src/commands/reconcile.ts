@@ -1,7 +1,15 @@
-import { pairInternalTransfers, rematch } from '@nostro-labs/nostro'
-import { UsageError, COMMON, flag, integer, positionals, tenant } from '../args.js'
+import {
+  HorizonClient,
+  HorizonMovementConfirmer,
+  assertIndependentHorizons,
+  pairInternalTransfers,
+  parseConfirmAbove,
+  rematch,
+} from '@nostro-labs/nostro'
+import type { ConfirmAboveRule, MovementConfirmer } from '@nostro-labs/nostro'
+import { COMMON, UsageError, flag, integer, network, positionals, string, strings, tenant } from '../args.js'
 import type { Command } from '../command.js'
-import { COMMON_HELP, withStore } from '../command.js'
+import { COMMON_HELP, horizonClient, withStore } from '../command.js'
 import { clean, json, write } from '../io.js'
 import { reconcileAll } from '../work.js'
 
@@ -15,16 +23,63 @@ to the journal in the same transaction. Runs until nothing is pending. Safe to r
 another reconcile: each movement is decided once.
 
 Options:
-  --rematch           Retry waiting payments after invoice creation or amendment
-  --all               With --rematch, scan the entire open queue once
-  --batch <n>         Movements per round (default 100)
-  --pair-transfers    Pair internal transfers already in the exceptions queue
+  --rematch                    Retry waiting payments after invoice creation or amendment
+  --all                        With --rematch, scan the entire open queue once
+  --batch <n>                  Movements per round (default 100)
+  --confirm-horizon <url>      Second Horizon to confirm large credits before settling
+  --confirm-above <asset=amt>  Threshold per asset (repeatable, e.g. native=1000 or USDC:G...=5000)
+  --network <name>             Network label (used with --confirm-horizon; default testnet)
+  --horizon <url>              Primary Horizon URL (checked against --confirm-horizon)
+  --pair-transfers             Pair internal transfers already in the exceptions queue
 ${COMMON_HELP}`,
-  options: { ...COMMON, rematch: { type: 'boolean' }, all: { type: 'boolean' }, batch: { type: 'string' }, 'pair-transfers': { type: 'boolean' } },
+  options: {
+    ...COMMON,
+    rematch: { type: 'boolean' },
+    all: { type: 'boolean' },
+    batch: { type: 'string' },
+    'confirm-horizon': { type: 'string' },
+    'confirm-above': { type: 'string', multiple: true },
+    network: { type: 'string' },
+    horizon: { type: 'string' },
+    'pair-transfers': { type: 'boolean' },
+  },
   async run(args, io) {
     positionals(args, 0)
     const tenantId = tenant(args, io)
     const limit = integer(args, 'batch', 100, 1, 10_000)
+    const confirmUrl = string(args, 'confirm-horizon')
+    const confirmSpecs = strings(args, 'confirm-above')
+    if (confirmUrl !== undefined && confirmSpecs.length === 0) {
+      throw new UsageError('--confirm-horizon requires at least one --confirm-above <asset>=<amount>.')
+    }
+    if (confirmUrl === undefined && confirmSpecs.length > 0) {
+      throw new UsageError('--confirm-above requires --confirm-horizon <url>.')
+    }
+    let confirm: { readonly confirmer: MovementConfirmer; readonly confirmAbove: readonly ConfirmAboveRule[]; readonly network: string } | undefined
+    if (confirmUrl !== undefined) {
+      let rules: readonly ConfirmAboveRule[]
+      try {
+        rules = parseConfirmAbove(confirmSpecs)
+      } catch (err) {
+        throw new UsageError((err as Error).message)
+      }
+      const net = network(args, io)
+      const primaryClient = horizonClient(net, io)
+      const confirmClient = new HorizonClient({
+        url: confirmUrl,
+        ...(io.fetch === undefined ? {} : { fetch: io.fetch }),
+      })
+      try {
+        await assertIndependentHorizons(primaryClient, confirmClient)
+      } catch (err) {
+        throw new UsageError((err as Error).message)
+      }
+      confirm = {
+        confirmer: new HorizonMovementConfirmer({ client: confirmClient, network: net.name }),
+        confirmAbove: rules,
+        network: net.name,
+      }
+    }
 
     if (flag(args, 'pair-transfers')) {
       const report = await withStore(args, io, (store) => pairInternalTransfers({ store, tenantId, limit }))
@@ -53,8 +108,8 @@ ${COMMON_HELP}`,
     }
 
     if (flag(args, 'all') && !flag(args, 'rematch')) throw new UsageError('--all requires --rematch')
-    const { exceptions, errors, ...totals } = await withStore(args, io, async store => {
-      const result = await reconcileAll(store, tenantId, limit, io.signal)
+    const { exceptions, errors, ...totals } = await withStore(args, io, async (store) => {
+      const result = await reconcileAll(store, tenantId, limit, io.signal, confirm)
       if (!flag(args, 'rematch') || io.signal?.aborted) return { ...result, rematched: undefined }
       const rematched = await rematch({ store, tenantId, limit, all: flag(args, 'all') })
       return { ...result, rematched }

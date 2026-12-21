@@ -348,6 +348,23 @@ describe('the OpenAPI document', () => {
     })
     expect(reversal.statusCode, reversal.body).toBe(200)
     expect(reversal.json().reversalReason).toBe('wrong invoice')
+    // 12. upsertClaimableBalance -> claimable_balance.waiting
+    await store.transaction((tx) =>
+      tx.upsertClaimableBalance(
+        {
+          tenantId: 'acme',
+          network: 'testnet',
+          account: A,
+          balanceId: '00000000'.padEnd(72, 'a'),
+          asset: NATIVE,
+          amount: Money.parse('10', NATIVE),
+          creator: B,
+          memo: { type: 'text', value: 'INV-EVENT-1' },
+          status: 'waiting',
+        },
+        { announce: true },
+      ),
+    )
 
     // Fetch all events via API
     const eventsRes = await server.inject({ method: 'GET', url: '/v1/events?limit=50', headers })
@@ -367,6 +384,7 @@ describe('the OpenAPI document', () => {
       'expectation.created': 'ExpectationCreatedEvent',
       'movement.recorded': 'MovementRecordedEvent',
       'journal.posted': 'JournalPostedEvent',
+      'claimable_balance.waiting': 'ClaimableBalanceWaitingEvent',
     }
 
     const seen = new Set(events.map((e) => e.type))
@@ -416,6 +434,7 @@ describe('the OpenAPI document', () => {
           counterparty: null,
           muxedId: null,
           memo: null,
+          origin: null,
           ledger: 100,
           txHash: null,
           operationId: null,

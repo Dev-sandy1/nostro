@@ -9,6 +9,7 @@
  */
 import type { ExceptionCode, JournalEntryKind } from '../model/index.js'
 import type { Store } from '../store/index.js'
+import type { ConfirmAboveRule, MovementConfirmer } from './confirm.js'
 import type { MovementSource } from './source.js'
 import { sync } from './sync.js'
 import { reconcile } from '../matching/reconcile.js'
@@ -136,6 +137,10 @@ export interface ReconcileUntilDoneOptions {
   readonly limit?: number
   /** Abort between rounds; the current round finishes first. */
   readonly signal?: AbortSignal
+  /** Optional second-Horizon confirmer and threshold rules (#182). */
+  readonly confirmer?: MovementConfirmer
+  readonly confirmAbove?: readonly ConfirmAboveRule[]
+  readonly network?: string
 }
 
 export interface ReconcileUntilDoneReport extends ReconcileTotals {
@@ -157,9 +162,20 @@ export async function reconcileUntilDone(options: ReconcileUntilDoneOptions): Pr
     errors: new Map(),
   }
   await sweepExpectations({ store, tenantId })
+  let firstRound = true
   for (;;) {
     if (options.signal?.aborted === true) return { ...totals, aborted: true }
-    const report = await reconcile({ store, tenantId, limit })
+    const report = await reconcile({
+      store,
+      tenantId,
+      limit,
+      // Confirm at most once per reconcileUntilDone run; unconfirmed movements
+      // wait for the next round without looping endlessly.
+      ...(firstRound && options.confirmer !== undefined ? { confirmer: options.confirmer } : {}),
+      ...(options.confirmAbove !== undefined ? { confirmAbove: options.confirmAbove } : {}),
+      ...(options.network !== undefined ? { network: options.network } : {}),
+    })
+    firstRound = false
     totals.decided += report.processed
     totals.allocated += report.allocated
     totals.partial += report.partial

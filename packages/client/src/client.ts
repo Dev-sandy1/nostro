@@ -28,6 +28,7 @@ import type {
   AgingReportParams,
   AgingReportResult,
   CancelExpectationBody,
+  ClaimableBalanceEntry,
   CheckPeriodParams,
   ClosePeriodBody,
   ClosePeriodResult,
@@ -54,6 +55,7 @@ import type {
   JournalCsvParams,
   JournalPeriodAction,
   JsonObject,
+  ListClaimableBalancesParams,
   ListAuditParams,
   ListExceptionsParams,
   ListExpectationsParams,
@@ -62,6 +64,7 @@ import type {
   ListOpeningsParams,
   ListOperatorKeysParams,
   ListSchedulesParams,
+  ListTokensParams,
   MovementJson,
   MovementsCsvParams,
   MoveAccountBody,
@@ -74,6 +77,7 @@ import type {
   PostJournalEntryBody,
   ReverseJournalEntryBody,
   Query,
+  RegisterTokenBody,
   ReopenPeriodBody,
   ReopenPeriodResult,
   ReportChangesParams,
@@ -89,6 +93,7 @@ import type {
   ExceptionJson,
   ExpectationJson,
   JournalEntryJson,
+  TokenRegistrationJson,
   TrialBalanceParams,
   TrialBalanceReport,
   TriggerRoundBody,
@@ -128,6 +133,9 @@ export interface NostroClient {
   listAccounts(): PageIterable<WatchedAccountJson>
   watchAccount(body: WatchAccountBody): Promise<WatchedAccountJson>
   unwatchAccount(account: string, params?: UnwatchAccountParams): Promise<void>
+  listClaimableBalances(params?: ListClaimableBalancesParams): PageIterable<ClaimableBalanceEntry>
+  listTokens(params?: ListTokensParams): Promise<{ readonly data: TokenRegistrationJson[] }>
+  registerToken(body: RegisterTokenBody): Promise<TokenRegistrationJson>
   listWalletLimits(params?: ListWalletLimitsParams): Promise<{ readonly data: readonly WalletLimitJson[] }>
   setWalletLimit(body: SetWalletLimitBody): Promise<WalletLimitJson>
   removeWalletLimit(params: RemoveWalletLimitParams): Promise<void>
@@ -351,6 +359,18 @@ class Client implements NostroClient {
 
   unwatchAccount(account: string, params: UnwatchAccountParams = {}): Promise<void> {
     return this.request({ method: 'DELETE', path: `/v1/accounts/${encodeURIComponent(account)}`, query: { ...params } })
+  }
+
+  listClaimableBalances(params: ListClaimableBalancesParams = {}): PageIterable<ClaimableBalanceEntry> {
+    return this.paged('/v1/claimable-balances', { ...params })
+  }
+
+  listTokens(params: ListTokensParams = {}): Promise<{ readonly data: TokenRegistrationJson[] }> {
+    return this.request({ method: 'GET', path: '/v1/tokens', query: { ...params } })
+  }
+
+  registerToken(body: RegisterTokenBody): Promise<TokenRegistrationJson> {
+    return this.request({ method: 'POST', path: '/v1/tokens', body })
   }
 
   listWalletLimits(params: ListWalletLimitsParams = {}): Promise<{ readonly data: readonly WalletLimitJson[] }> {

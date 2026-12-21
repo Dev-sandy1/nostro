@@ -9,11 +9,19 @@
  * Tenant ids are left out: whoever is asking already knows which tenant.
  */
 import type { RefundLink } from '../store/store.js'
-import type { Schedule } from './types.js'
+import type {
+  ClaimableBalance,
+  ConfirmationStatus,
+  MovementConfirmation,
+  MovementOrigin,
+  Schedule,
+  TokenRegistration,
+} from './types.js'
 import type { AssetId } from '../money/index.js'
 import { moneyFromJson } from '../money/money.js'
 import type {
   Allocation,
+  ClaimableStatus,
   DecisionSnapshot,
   Direction,
   Disposition,
@@ -59,6 +67,7 @@ export interface MovementJson {
   readonly counterparty: string | null
   readonly muxedId: string | null
   readonly memo: MemoJson | null
+  readonly origin: MovementOriginJson | null
   readonly ledger: number
   readonly txHash: string | null
   readonly operationId: string | null
@@ -176,6 +185,7 @@ export function movementJson(m: Movement): MovementJson {
     counterparty: m.counterparty,
     muxedId: m.muxedId === null ? null : m.muxedId.toString(),
     memo: memoJson(m.memo),
+    origin: originJson(m.origin),
     ledger: m.ledger,
     txHash: m.txHash,
     operationId: m.operationId,
@@ -355,6 +365,7 @@ export function movementFromJson(j: MovementJson, tenantId = ''): Movement {
     counterparty: j.counterparty,
     muxedId: j.muxedId === null ? null : BigInt(j.muxedId),
     memo: memoFromJson(j.memo),
+    origin: originFromJson(j.origin),
     ledger: j.ledger,
     txHash: j.txHash,
     operationId: j.operationId,
@@ -486,6 +497,188 @@ export interface WalletLimitJson {
   readonly maxAmount: string | null
   readonly createdAt: string
   readonly updatedAt: string
+}
+
+export interface MovementOriginJson {
+  readonly balanceId: string | null
+  readonly creator: string | null
+  readonly memo: MemoJson | null
+  readonly txHash: string | null
+  readonly ledger: number | null
+}
+
+/** Where a movement came from, when its ledger event names another (#179). */
+export function originJson(o: MovementOrigin | null): MovementOriginJson | null {
+  return o === null ? null : {
+    balanceId: o.balanceId,
+    creator: o.creator,
+    memo: memoJson(o.memo),
+    txHash: o.txHash,
+    ledger: o.ledger,
+  }
+}
+
+/** The inverse of `originJson`. */
+export function originFromJson(j: MovementOriginJson | null): MovementOrigin | null {
+  return j === null ? null : {
+    balanceId: j.balanceId,
+    creator: j.creator,
+    memo: memoFromJson(j.memo),
+    txHash: j.txHash,
+    ledger: j.ledger,
+  }
+}
+
+export interface TokenRegistrationJson {
+  readonly network: string
+  readonly asset: AssetId
+  readonly canonicalAsset: AssetId | null
+  readonly contractId: string | null
+  readonly decimals: number
+  readonly symbol: string | null
+  readonly name: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** A registered token (#178). */
+export function tokenJson(t: TokenRegistration): TokenRegistrationJson {
+  return {
+    network: t.network,
+    asset: t.asset,
+    canonicalAsset: t.canonicalAsset,
+    contractId: t.contractId,
+    decimals: t.decimals,
+    symbol: t.symbol,
+    name: t.name,
+    createdAt: t.createdAt.toISOString(),
+    updatedAt: t.updatedAt.toISOString(),
+  }
+}
+
+/** The inverse of `tokenJson`; the tenant is the caller's to supply. */
+export function tokenFromJson(j: TokenRegistrationJson): TokenRegistration {
+  return {
+    network: j.network,
+    asset: j.asset,
+    canonicalAsset: j.canonicalAsset,
+    contractId: j.contractId,
+    decimals: j.decimals,
+    symbol: j.symbol,
+    name: j.name,
+    createdAt: new Date(j.createdAt),
+    updatedAt: new Date(j.updatedAt),
+  }
+}
+
+export interface ClaimableBalanceJson {
+  readonly id: string
+  readonly seq: number
+  readonly network: string
+  readonly account: string
+  readonly balanceId: string
+  readonly amount: string
+  readonly asset: AssetId
+  readonly creator: string | null
+  readonly memo: MemoJson | null
+  readonly txHash: string | null
+  readonly ledger: number | null
+  readonly claimableFrom: string | null
+  readonly claimableUntil: string | null
+  readonly conditions: Json | null
+  readonly status: ClaimableStatus
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** A waiting claimable balance (#180). */
+export function claimableBalanceJson(c: ClaimableBalance): ClaimableBalanceJson {
+  return {
+    id: c.id,
+    seq: c.seq,
+    network: c.network,
+    account: c.account,
+    balanceId: c.balanceId,
+    amount: c.amount.toString(),
+    asset: c.asset,
+    creator: c.creator,
+    memo: memoJson(c.memo),
+    txHash: c.txHash,
+    ledger: c.ledger,
+    claimableFrom: iso(c.claimableFrom),
+    claimableUntil: iso(c.claimableUntil),
+    conditions: c.conditions,
+    status: c.status,
+    createdAt: c.createdAt.toISOString(),
+    updatedAt: c.updatedAt.toISOString(),
+  }
+}
+
+/** The inverse of `claimableBalanceJson`. */
+export function claimableBalanceFromJson(j: ClaimableBalanceJson, tenantId = ''): ClaimableBalance {
+  return {
+    id: j.id,
+    tenantId,
+    seq: j.seq,
+    network: j.network,
+    account: j.account,
+    balanceId: j.balanceId,
+    amount: moneyFromJson(j.amount, j.asset),
+    asset: j.asset,
+    creator: j.creator,
+    memo: memoFromJson(j.memo),
+    txHash: j.txHash,
+    ledger: j.ledger,
+    claimableFrom: dateOrNull(j.claimableFrom),
+    claimableUntil: dateOrNull(j.claimableUntil),
+    conditions: j.conditions,
+    status: j.status,
+    createdAt: new Date(j.createdAt),
+    updatedAt: new Date(j.updatedAt),
+  }
+}
+
+export interface MovementConfirmationJson {
+  readonly status: ConfirmationStatus
+  readonly horizon: string
+  readonly checkedAt: string
+  readonly firstAttemptAt: string
+  readonly attempts: number
+  readonly evidence: Json | null
+}
+
+/** What a second Horizon said about a movement (#182). */
+export function confirmationJson(c: MovementConfirmation | null): MovementConfirmationJson | null {
+  return c === null
+    ? null
+    : {
+        status: c.status,
+        horizon: c.horizon,
+        checkedAt: c.checkedAt.toISOString(),
+        firstAttemptAt: c.firstAttemptAt.toISOString(),
+        attempts: c.attempts,
+        evidence: c.evidence,
+      }
+}
+
+/** The inverse of `confirmationJson`; the tenant and movementId are the caller's to supply. */
+export function confirmationFromJson(
+  j: MovementConfirmationJson | null,
+  tenantId = '',
+  movementId = '',
+): MovementConfirmation | null {
+  return j === null
+    ? null
+    : {
+        tenantId,
+        movementId,
+        status: j.status,
+        horizon: j.horizon,
+        checkedAt: new Date(j.checkedAt),
+        firstAttemptAt: new Date(j.firstAttemptAt),
+        attempts: j.attempts,
+        evidence: j.evidence,
+      }
 }
 
 export function walletLimitJson(l: WalletLimit): WalletLimitJson {

@@ -5,6 +5,7 @@
  * in core); a test checks real responses against them.
  */
 import {
+  CLAIMABLE_STATUSES,
   DISPOSITIONS,
   EXCEPTION_CODES,
   EXPECTATION_STATUSES,
@@ -231,6 +232,20 @@ export const query = {
       limit: { type: 'integer', minimum: 1, maximum: 5000 },
     },
   },
+  claimableBalances: listQuery({
+    account: { type: 'string', pattern: ACCOUNT },
+    network: { type: 'string', minLength: 1, maxLength: 64 },
+    status: { enum: [...CLAIMABLE_STATUSES] },
+    all: { type: 'string', enum: ['true', 'false'] },
+  }),
+  tokens: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      network: { type: 'string', minLength: 1, maxLength: 64 },
+      limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, default: DEFAULT_LIMIT },
+    },
+  } as const,
 } as const
 
 export const expectationBody = {
@@ -492,6 +507,21 @@ const PROBLEM_CODES: readonly ProblemCode[] = [
   'too_many_requests',
 ]
 
+export const createTokenBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['network', 'asset', 'decimals'],
+  properties: {
+    network: { type: 'string', minLength: 1, maxLength: 64 },
+    asset: { type: 'string', minLength: 1, maxLength: 128 },
+    decimals: { type: 'integer', minimum: 0, maximum: 38 },
+    canonicalAsset: { type: 'string', minLength: 1, maxLength: 128 },
+    contractId: { type: 'string', pattern: '^C[A-Z2-7]{55}$' },
+    symbol: { type: 'string', minLength: 1, maxLength: 64 },
+    name: { type: 'string', minLength: 1, maxLength: 128 },
+  },
+} as const
+
 export const createRoundBody = {
   type: 'object',
   additionalProperties: false,
@@ -559,6 +589,21 @@ export const components = {
   PostJournalBody: postJournalBody,
   ReverseJournalBody: reverseJournalBody,
   Memo: record({ type: { enum: ['text', 'id', 'hash', 'return'] }, value: str }),
+  MovementOrigin: record({
+    balanceId: nullable(str),
+    creator: nullable(str),
+    memo: nullable(ref('Memo')),
+    txHash: nullable(str),
+    ledger: nullable(int),
+  }),
+  MovementConfirmation: record({
+    status: { enum: ['confirmed', 'different', 'absent', 'unavailable'] },
+    horizon: str,
+    checkedAt: time,
+    firstAttemptAt: time,
+    attempts: int,
+    evidence: nullable({}),
+  }),
   Movement: record({
     id: str,
     seq: int,
@@ -577,6 +622,7 @@ export const components = {
     counterparty: nullable(str),
     muxedId: nullable({ type: 'string', pattern: UINT64 }),
     memo: nullable(ref('Memo')),
+    origin: nullable(ref('MovementOrigin')),
     ledger: int,
     txHash: nullable(str),
     operationId: nullable(str),
@@ -787,6 +833,79 @@ export const components = {
       entry: ref('JournalEntry'),
     }),
   }),
+  ClaimableBalance: record({
+    id: str,
+    seq: int,
+    network: str,
+    account: str,
+    balanceId: str,
+    amount,
+    asset: str,
+    creator: nullable(str),
+    memo: nullable(ref('Memo')),
+    txHash: nullable(str),
+    ledger: nullable(int),
+    claimableFrom: nullable(time),
+    claimableUntil: nullable(time),
+    conditions: nullable({}),
+    status: { enum: [...CLAIMABLE_STATUSES] },
+    createdAt: time,
+    updatedAt: time,
+  }),
+  ClaimableBalanceEntry: record({
+    id: str,
+    seq: int,
+    network: str,
+    account: str,
+    balanceId: str,
+    amount,
+    asset: str,
+    creator: nullable(str),
+    memo: nullable(ref('Memo')),
+    txHash: nullable(str),
+    ledger: nullable(int),
+    claimableFrom: nullable(time),
+    claimableUntil: nullable(time),
+    conditions: nullable({}),
+    status: { enum: [...CLAIMABLE_STATUSES] },
+    createdAt: time,
+    updatedAt: time,
+    matchingExpectation: nullable(record({
+      id: str,
+      reference: str,
+      amount,
+      asset: str,
+      status: { enum: [...EXPECTATION_STATUSES] },
+    })),
+  }),
+  ClaimableBalancePage: record({
+    data: { type: 'array', items: ref('ClaimableBalanceEntry') },
+    next: nullable(int),
+  }),
+  TokenRegistration: record({
+    network: str,
+    asset: str,
+    canonicalAsset: nullable(str),
+    contractId: nullable(str),
+    decimals: int,
+    symbol: nullable(str),
+    name: nullable(str),
+    createdAt: time,
+    updatedAt: time,
+  }),
+  TokenList: record({
+    data: { type: 'array', items: ref('TokenRegistration') },
+  }),
+  ClaimableBalanceWaitingEvent: record({
+    id: str,
+    seq: int,
+    type: { const: 'claimable_balance.waiting' },
+    subjectId: str,
+    createdAt: time,
+    data: record({
+      claimableBalance: ref('ClaimableBalance'),
+    }),
+  }),
   Event: {
     type: 'object',
     oneOf: [
@@ -802,6 +921,7 @@ export const components = {
       ref('ExpectationCreatedEvent'),
       ref('MovementRecordedEvent'),
       ref('JournalPostedEvent'),
+      ref('ClaimableBalanceWaitingEvent'),
     ],
     discriminator: {
       propertyName: 'type',
@@ -818,6 +938,7 @@ export const components = {
         'expectation.created': '#/components/schemas/ExpectationCreatedEvent',
         'movement.recorded': '#/components/schemas/MovementRecordedEvent',
         'journal.posted': '#/components/schemas/JournalPostedEvent',
+        'claimable_balance.waiting': '#/components/schemas/ClaimableBalanceWaitingEvent',
       },
     },
   },
@@ -861,6 +982,7 @@ export const components = {
     journal: { type: 'array', items: ref('JournalEntry') },
     refunds: { type: 'array', items: ref('RefundLink') },
     decision: nullable({ description: 'The recorded engine decision snapshot for this movement, or null.' }),
+    confirmation: nullable(ref('MovementConfirmation')),
   }),
   SourceRecord: record({
     network: str,
