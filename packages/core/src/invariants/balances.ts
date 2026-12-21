@@ -49,9 +49,8 @@ export interface BalanceSource {
    * the source cannot report it. Used to attest an issuer's own asset (I2),
    * which a balance line cannot cover.
    */
-  // In BalanceSource, replace supply? with:
-supplies?(account: string): Promise<readonly AssetSupply[]>
-
+  supply?(account: string, asset: AssetId): Promise<AssetSupply | null>
+}
 
 /** The total outstanding supply of an issued asset. */
 export interface AssetSupply {
@@ -63,6 +62,7 @@ export interface AssetSupply {
 }
 
 export interface BalanceCheck {
+  readonly account: string
   readonly asset: AssetId
   /** What the chain reports; zero for an asset it shows no balance in. */
   readonly chain: Money
@@ -86,17 +86,20 @@ export interface BalanceCheck {
    *   no supply was read to attest against.
    * `supply_match`: the issuer's signed movements net to minus the outstanding supply.
    * `supply_mismatch`: they do not.
-   * `not_attested`: a contract token whose balance could not be attested (no `--rpc`).
+   * `not_attested`: a contract token / legacy pool share whose balance could not be attested.
+   * `supply_missing_issue`: recorded exceeds expected issuance (missing issue movement).
+   * `supply_short`: recorded is short of expected issuance.
    */
-  readonly status: 'match' | 'mismatch' | 'issuer' | 'supply_match' | 'supply_mismatch' | 'not_attested' | 'supply_missing_issue' | 'supply_short'
-  readonly reason?: string,
-  
-// Add to AssetSupply:
-  readonly accounts: Money
-  readonly claimableBalances: Money
-  readonly pools: Money
-  readonly contracts: Money
-}
+  readonly status:
+    | 'match'
+    | 'mismatch'
+    | 'issuer'
+    | 'supply_match'
+    | 'supply_mismatch'
+    | 'not_attested'
+    | 'supply_missing_issue'
+    | 'supply_short'
+  readonly reason?: string
 }
 
 /**
@@ -124,24 +127,52 @@ export function compareBalances(
   }
 
   const checks: BalanceCheck[] = []
-  const movementAssets = new Set(movements.filter(m => m.account === account).map(m => m.amount.asset))
-  const openingAssets = new Set(opening?.balances.map(b => b.amount.asset) ?? [])
+  const movementAssets = new Set(movements.filter((m) => m.account === account).map((m) => m.amount.asset))
+  const openingAssets = new Set(opening?.balances.map((b) => b.amount.asset) ?? [])
   for (const line of snapshot.balances) {
     const asset = line.amount.asset
     const sum = recorded.get(asset) ?? Money.zero(asset, line.amount.decimals)
     recorded.delete(asset)
-    const legacyPool = isPoolAsset(asset) && !movementAssets.has(asset) && !openingAssets.has(asset) &&
-      !movements.some(m => m.account === account && m.ledger >= line.lastModifiedLedger)
+    const legacyPool =
+      isPoolAsset(asset) &&
+      !movementAssets.has(asset) &&
+      !openingAssets.has(asset) &&
+      !movements.some((m) => m.account === account && m.ledger >= line.lastModifiedLedger)
     const status = legacyPool ? 'not_attested' : sum.equals(line.amount) ? 'match' : 'mismatch'
-    checks.push({ account, asset, chain: line.amount, recorded: sum, ledger: line.lastModifiedLedger, outstanding: null, status, ...(legacyPool ? {reason: 'Pool shares were already held before share movements were recorded.'} : {}) })
+    checks.push({
+      account,
+      asset,
+      chain: line.amount,
+      recorded: sum,
+      ledger: line.lastModifiedLedger,
+      outstanding: null,
+      status,
+      ...(legacyPool ? { reason: 'Pool shares were already held before share movements were recorded.' } : {}),
+    })
   }
   for (const [asset, sum] of recorded) {
     if (isContractAsset(asset)) {
-      checks.push({ account, asset, chain: Money.zero(asset, sum.decimals), recorded: sum, ledger: snapshot.ledger, outstanding: null, status: 'not_attested' })
+      checks.push({
+        account,
+        asset,
+        chain: Money.zero(asset, sum.decimals),
+        recorded: sum,
+        ledger: snapshot.ledger,
+        outstanding: null,
+        status: 'not_attested',
+      })
       continue
     }
     const status = issuerOf(asset) === account ? 'issuer' : sum.isZero() ? 'match' : 'mismatch'
-    checks.push({ account, asset, chain: Money.zero(asset, sum.decimals), recorded: sum, ledger: snapshot.ledger, outstanding: null, status })
+    checks.push({
+      account,
+      asset,
+      chain: Money.zero(asset, sum.decimals),
+      recorded: sum,
+      ledger: snapshot.ledger,
+      outstanding: null,
+      status,
+    })
   }
   return checks
 }
@@ -185,62 +216,6 @@ export async function attestBalances(options: AttestOptions): Promise<BalanceChe
   const registeredTokens = (await store.listTokenRegistrations({ network: balances.network })).filter(
     (t) => t.canonicalAsset === null && isContractAsset(t.asset) && t.contractId !== null,
   )
-  // In attestBalances(), read supplies before catching sources up, then use the
-// supply ledger to include only movements at or before that ledger:
-const supplies = balances.supplies === undefined ? [] : await balances.supplies(account)
-
-for (let attempt = 1; ; attempt++) {
-  for (const source of sources) await catchUp(store, source, tenantId, account)
-
-  const opening = await store.getAccountOpening(tenantId, balances.network, account)
-  const movements = await recorded(store, tenantId, balances.network, account)
-  let found = compareBalances(snapshot, movements, opening)
-
-  for (const supply of supplies) {
-    const issuer = issuerOf(supply.asset)
-    if (issuer !== account) continue
-
-    const atSupplyLedger = movements.filter(
-      (m) => m.account === account &&
-        m.amount.asset === supply.asset &&
-        (supply.ledger === null || m.ledger <= supply.ledger),
-    )
-    let sum = Money.zero(supply.asset, supply.outstanding.decimals)
-    for (const movement of atSupplyLedger) sum = sum.add(signedAmount(movement))
-
-    const expected = supply.outstanding.negate()
-    const opened = opening !== null
-    const status = opened
-      ? 'issuer' as const
-      : sum.equals(expected)
-        ? 'supply_match' as const
-        : sum.compare(expected) > 0
-          ? 'supply_missing_issue' as const
-          : 'supply_short' as const
-
-    found = found.filter((check) => check.asset !== supply.asset)
-    found.push({
-      account,
-      asset: supply.asset,
-      chain: Money.zero(supply.asset, supply.outstanding.decimals),
-      recorded: sum,
-      ledger: supply.ledger,
-      outstanding: supply.outstanding,
-      status,
-      ...(opened ? { reason: 'Account opening balances include pre-nostro issuer history.' } : {}),
-    })
-  }
-
-  const hasMismatch = found.some(
-    (check) => check.status === 'mismatch' || check.status === 'supply_missing_issue',
-  )
-  if (attempt >= attempts || !hasMismatch) {
-    checks.push(...found)
-    break
-  }
-  await sleep(retryDelayMs)
-}
-  
   const checks: BalanceCheck[] = []
   for (const account of options.accounts) {
     const snapshot = await balances.snapshot(account)
@@ -287,7 +262,11 @@ for (let attempt = 1; ; attempt++) {
               const supply = await balances.supply!(account, c.asset)
               if (supply === null) return c
               const expected = supply.outstanding.negate()
-              const status = c.recorded.equals(expected) ? 'supply_match' as const : 'supply_mismatch' as const
+              const status = c.recorded.equals(expected)
+                ? ('supply_match' as const)
+                : c.recorded.compare(expected) > 0
+                  ? ('supply_missing_issue' as const)
+                  : ('supply_short' as const)
               return { ...c, outstanding: supply.outstanding, ledger: supply.ledger ?? c.ledger, status }
             } catch {
               return c
@@ -296,7 +275,9 @@ for (let attempt = 1; ; attempt++) {
         )
       }
 
-      const hasMismatch = found.some((c) => c.status === 'mismatch' || c.status === 'supply_mismatch')
+      const hasMismatch = found.some(
+        (c) => c.status === 'mismatch' || c.status === 'supply_mismatch' || c.status === 'supply_missing_issue',
+      )
       if (attempt >= attempts || !hasMismatch) {
         checks.push(...found)
         break
