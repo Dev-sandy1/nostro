@@ -26,10 +26,11 @@ function reportJson(r: DoctorReport) {
       r.balances === null
         ? null
         : r.balances.map((c) => ({ ...c, chain: c.chain.toString(), recorded: c.recorded.toString(), outstanding: c.outstanding === null ? null : c.outstanding.toString() })),
+    events: r.events,
   }
 }
 
-function summary(r: DoctorReport, attested: boolean): string {
+function summary(r: DoctorReport, attested: boolean, checkEvents: boolean): string {
   const { total, byDisposition, oldestPending } = r.movements
   const decided = Object.entries(byDisposition)
     .filter(([d, n]) => d !== 'pending' && n > 0)
@@ -46,6 +47,7 @@ function summary(r: DoctorReport, attested: boolean): string {
         (assets === 0 ? '' : balanced ? `, debits equal credits in every asset (${assets})` : ', debits and credits differ'),
     ],
     ['balances', attested ? `checked against the chain for ${new Set(r.balances!.map((c) => c.account)).size} account(s)` : 'not checked; run with --attest'],
+    ...(checkEvents ? [['events', `${r.events.checked} checked, ${r.events.notChecked} not checked (history pruned)`]] : []),
   ]
   return table(lines)
 }
@@ -60,7 +62,8 @@ ledger that balance last changed in (I2); that catches the sources up first, rec
 movements as sync would. For an account that issues an asset, the chain shows no balance for that
 asset, so the issuer's signed movements are attested against the asset's outstanding supply instead.
 With --events it also checks the event log (I4): every decided movement has a movement.decided event,
-and the chain ends at the movement's current disposition. Exits 1 if any invariant does not hold.
+the complete chain is valid, and it ends at the movement's current disposition. Movements whose
+events were all pruned are reported as not checked. Exits 1 if any invariant does not hold.
 Warnings, such as a decision not posted to the journal yet, are listed but do not fail the check.
 
 It reads every record in the tenant, so run it as a batch job, not per request. It is safe to run
@@ -125,7 +128,7 @@ ${COMMON_HELP}`,
       return report.ok ? 0 : 1
     }
 
-    let out = summary(report, attest)
+    let out = summary(report, attest, checkEvents)
     if (report.balances !== null && report.balances.length > 0) {
       out += `\n${table([
         ['ACCOUNT', 'ASSET', 'CHAIN', 'RECORDED', 'OUTSTANDING', 'AT LEDGER', 'RESULT'],
@@ -139,12 +142,12 @@ ${COMMON_HELP}`,
           c.status === 'issuer'
             ? 'issuer: not attested'
             : c.status === 'not_attested'
-              ? 'not attested'
-              : c.status === 'supply_match'
-                ? 'supply match'
-                : c.status === 'supply_mismatch'
-                  ? 'supply mismatch'
-                  : c.status,
+              ? `not attested: ${c.reason ?? 'legacy pool shares'}`
+            : c.status === 'supply_match'
+              ? 'supply match'
+              : c.status === 'supply_mismatch'
+                ? 'supply mismatch'
+                : c.status,
         ]),
       ])}`
     }
@@ -159,7 +162,10 @@ ${COMMON_HELP}`,
     }
     const errors = report.findings.filter((f) => f.severity === 'error').length
     const warnings = report.findings.length - errors
-    const held = attest ? 'I1, I2 and I3 hold' : 'I1 and I3 hold; I2 was not checked (run with --attest)'
+    const checkedInvariants = checkEvents
+      ? attest ? 'I1, I2, I3 and I4 hold' : 'I1, I3 and I4 hold; I2 was not checked (run with --attest)'
+      : attest ? 'I1, I2 and I3 hold' : 'I1 and I3 hold; I2 was not checked (run with --attest)'
+    const held = checkedInvariants
     out += report.ok
       ? `\nOK: ${held}${warnings === 0 ? '' : `, with ${warnings} warning(s)`}.\n`
       : `\nFAILED: ${errors} error(s)${warnings === 0 ? '' : ` and ${warnings} warning(s)`}. What each means and what to do: https://github.com/nostro-labs/nostro/blob/main/docs/invariants.md\n`

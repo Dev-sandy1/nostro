@@ -71,11 +71,13 @@ const CURRENT_LINE_ROLES = list([
   'other',
 ])
 const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+const ACCRUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening', 'accrual'])
 const EVENT_TYPES = [
   'movement.decided',
   'expectation.partially_paid',
   'expectation.settled',
   'expectation.cancelled',
+  'allocation.reversed',
   'expectation.amended',
   'exception.opened',
   'exception.resolved',
@@ -970,6 +972,269 @@ PRIMARY KEY (tenant_id, destination)
     ALTER TABLE schedules ADD COLUMN expires_after_days INTEGER;
     ALTER TABLE schedules ADD COLUMN generated_through INTEGER;
     UPDATE expectations SET schedule_id = json_extract(metadata, '$.scheduleId'), schedule_period = json_extract(metadata, '$.schedulePeriod');
+  `,
+  `
+    ALTER TABLE allocations RENAME TO old_allocations;
+    CREATE TABLE allocations (
+      seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+      id             TEXT NOT NULL UNIQUE,
+      tenant_id      TEXT NOT NULL,
+      movement_id    TEXT NOT NULL REFERENCES movements (id),
+      expectation_id TEXT NOT NULL REFERENCES expectations (id),
+      asset          TEXT NOT NULL,
+      decimals       INTEGER NOT NULL,
+      amount         TEXT NOT NULL ${positive('amount')},
+      strategy       TEXT NOT NULL,
+      score          REAL CHECK (score BETWEEN 0 AND 1),
+      created_at     INTEGER NOT NULL,
+      decision       TEXT CHECK (decision IS NULL OR json_valid(decision)),
+      reversed_at    INTEGER,
+      reversal_reason TEXT,
+      CHECK ((reversed_at IS NULL) = (reversal_reason IS NULL))
+    );
+    INSERT INTO allocations (seq, id, tenant_id, movement_id, expectation_id, asset, decimals, amount, strategy, score, created_at, decision)
+      SELECT seq, id, tenant_id, movement_id, expectation_id, asset, decimals, amount, strategy, score, created_at, decision FROM old_allocations;
+    DROP TABLE old_allocations;
+    CREATE INDEX allocations_expectation ON allocations (expectation_id);
+    CREATE UNIQUE INDEX allocations_unique ON allocations (movement_id, expectation_id) WHERE reversed_at IS NULL;
+    CREATE TABLE events_new (
+      seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+      id         TEXT NOT NULL UNIQUE,
+      tenant_id  TEXT NOT NULL,
+      type       TEXT NOT NULL CHECK (type IN (${list(EVENT_TYPES)})),
+      subject_id TEXT NOT NULL,
+      payload    TEXT NOT NULL CHECK (json_valid(payload)),
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO events_new (seq, id, tenant_id, type, subject_id, payload, created_at)
+      SELECT seq, id, tenant_id, type, subject_id, payload, created_at FROM events;
+    DROP TABLE events;
+    ALTER TABLE events_new RENAME TO events;
+    CREATE INDEX events_tenant ON events (tenant_id, seq);
+    CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+      BEGIN SELECT RAISE(ABORT, 'the event log is append-only'); END;
+    CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+      WHEN nostro_event_prune_allowed() = 0 AND nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the event log is append-only'); END;
+    INSERT INTO sqlite_sequence (name, seq)
+      SELECT 'events', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'events');
+    UPDATE sqlite_sequence
+       SET seq = max(seq, (SELECT coalesce(max(pruned_through), 0) FROM event_prune_state))
+     WHERE name = 'events';
+  `,
+  // Query indexes for movements (asset, seq) and expectations (due_at), plus append-only api_writes audit table.
+  `
+    CREATE INDEX movements_tenant_asset_seq ON movements (tenant_id, asset, seq);
+    CREATE INDEX expectations_tenant_due_at ON expectations (tenant_id, due_at);
+
+    CREATE TABLE api_writes (
+      seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id   TEXT NOT NULL,
+      phase        TEXT NOT NULL CHECK (phase IN ('started', 'finished')),
+      tenant_id    TEXT NOT NULL,
+      occurred_at  INTEGER NOT NULL,
+      key_id       TEXT NOT NULL,
+      key_label    TEXT,
+      method       TEXT NOT NULL CHECK (method IN ('POST', 'DELETE')),
+      operation_id TEXT NOT NULL,
+      subject_id   TEXT,
+      body_sha256  TEXT,
+      status_code  INTEGER,
+      problem_code TEXT
+    );
+    CREATE INDEX api_writes_tenant_seq ON api_writes (tenant_id, seq);
+    CREATE INDEX api_writes_tenant_request ON api_writes (tenant_id, request_id);
+    CREATE INDEX api_writes_tenant_key ON api_writes (tenant_id, key_id, seq);
+    CREATE INDEX api_writes_tenant_subject ON api_writes (tenant_id, subject_id, seq);
+    CREATE INDEX api_writes_tenant_operation ON api_writes (tenant_id, operation_id, seq);
+    CREATE TRIGGER api_writes_no_update BEFORE UPDATE ON api_writes
+      BEGIN SELECT RAISE(ABORT, 'api_writes is append-only'); END;
+    CREATE TRIGGER api_writes_no_delete BEFORE DELETE ON api_writes
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'api_writes is append-only'); END;
+  `,
+  // A period close records the blockers it accepted and why (issue #220).
+  `
+    ALTER TABLE journal_period_actions ADD COLUMN accepted_open TEXT;
+    ALTER TABLE journal_period_actions ADD COLUMN blocker_counts TEXT;
+  `,
+  `
+    CREATE TABLE source_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id TEXT NOT NULL, network TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('effect','operation','transaction')),
+      horizon_id TEXT NOT NULL, digest TEXT NOT NULL, json TEXT NOT NULL CHECK (json_valid(json)),
+      first_seen_at INTEGER NOT NULL,
+      UNIQUE (tenant_id, network, kind, horizon_id, digest)
+    );
+    CREATE TABLE movement_source_records (
+      tenant_id TEXT NOT NULL,
+      movement_id TEXT NOT NULL REFERENCES movements(id),
+      source_record_id INTEGER NOT NULL REFERENCES source_records(id),
+      PRIMARY KEY (movement_id, source_record_id)
+    );
+    CREATE INDEX movement_source_records_record ON movement_source_records(source_record_id);
+    CREATE INDEX movement_source_records_tenant ON movement_source_records(tenant_id, movement_id);
+  `,
+  `
+    -- Each network label is pinned to one chain, shared by all tenants (#167).
+    CREATE TABLE networks (
+      label      TEXT PRIMARY KEY,
+      passphrase TEXT NOT NULL,
+      pinned_at  INTEGER NOT NULL
+    );
+  `,
+  // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
+  // Existing keys get NULL in each: they never expire and use the server's default rate.
+  `
+    ALTER TABLE api_keys ADD COLUMN expires_at INTEGER;
+    ALTER TABLE api_keys ADD COLUMN rate_per_minute INTEGER CHECK (rate_per_minute IS NULL OR rate_per_minute > 0);
+    ALTER TABLE api_keys ADD COLUMN replaced_by TEXT;
+  `,
+  // Find a payment by its memo, of any type (issue #258).
+  `
+    CREATE INDEX IF NOT EXISTS movements_memo_value ON movements (tenant_id, memo_value) WHERE memo_value IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS movements_memo_text ON movements (tenant_id, memo_text) WHERE memo_text IS NOT NULL;
+  `,
+  // Accrual entries belong to an expectation and have their own posting sequence.
+  `
+    CREATE TABLE saved_journal_lines AS SELECT * FROM journal_lines;
+    DROP TABLE journal_lines;
+    CREATE TABLE journal_entries_accrual (
+      seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+      id            TEXT NOT NULL UNIQUE,
+      tenant_id     TEXT NOT NULL,
+      movement_id   TEXT REFERENCES movements (id),
+      expectation_id TEXT REFERENCES expectations (id),
+      posting_no    INTEGER CHECK (posting_no >= 1),
+      kind          TEXT NOT NULL CHECK (kind IN (${ACCRUAL_ENTRY_KINDS})),
+      effective_at  INTEGER NOT NULL,
+      posted_at     INTEGER NOT NULL,
+      description   TEXT NOT NULL,
+      CHECK (
+        (movement_id IS NOT NULL AND expectation_id IS NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NOT NULL AND posting_no IS NOT NULL) OR
+        (movement_id IS NULL AND expectation_id IS NULL AND posting_no IS NULL)
+      ),
+      UNIQUE (movement_id, posting_no),
+      UNIQUE (tenant_id, expectation_id, posting_no)
+    );
+    INSERT INTO journal_entries_accrual (seq, id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description)
+      SELECT seq, id, tenant_id, movement_id, NULL, posting_no, kind, effective_at, posted_at, description
+      FROM journal_entries;
+    DROP TABLE journal_entries;
+    ALTER TABLE journal_entries_accrual RENAME TO journal_entries;
+    CREATE INDEX journal_entries_effective ON journal_entries (tenant_id, effective_at);
+    CREATE INDEX journal_entries_movement ON journal_entries (tenant_id, movement_id, seq);
+    CREATE INDEX journal_entries_expectation ON journal_entries (tenant_id, expectation_id, seq);
+    CREATE TABLE journal_lines (
+      entry_id       TEXT NOT NULL REFERENCES journal_entries (id) DEFERRABLE INITIALLY DEFERRED,
+      line_no        INTEGER NOT NULL CHECK (line_no >= 1),
+      tenant_id      TEXT NOT NULL,
+      account        TEXT NOT NULL,
+      role           TEXT NOT NULL CHECK (role IN (${CURRENT_LINE_ROLES})),
+      side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
+      asset          TEXT NOT NULL,
+      decimals       INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
+      amount         TEXT NOT NULL ${positive('amount')},
+      expectation_id TEXT REFERENCES expectations (id),
+      exception_id   TEXT REFERENCES exceptions (id),
+      entity_id      TEXT,
+      PRIMARY KEY (entry_id, line_no)
+    );
+    INSERT INTO journal_lines (entry_id, line_no, tenant_id, account, role, side, asset, decimals, amount, expectation_id, exception_id, entity_id)
+      SELECT entry_id, line_no, tenant_id, account, role, side, asset, decimals, amount, expectation_id, exception_id, entity_id
+      FROM saved_journal_lines;
+    CREATE TEMP TABLE legacy_accrual_entries AS
+      SELECT grouped.id, grouped.expectation_id,
+             row_number() OVER (PARTITION BY grouped.tenant_id, grouped.expectation_id ORDER BY grouped.seq) AS posting_no
+        FROM (
+          SELECT e.id, e.tenant_id, e.seq, min(l.expectation_id) AS expectation_id
+            FROM journal_entries e
+            JOIN saved_journal_lines l ON l.entry_id = e.id
+           WHERE e.kind = 'manual'
+             AND e.description LIKE 'Accrual for expectation %'
+             AND l.expectation_id IS NOT NULL
+           GROUP BY e.id, e.tenant_id, e.seq
+        ) grouped;
+    UPDATE journal_entries
+       SET expectation_id = (SELECT expectation_id FROM legacy_accrual_entries WHERE id = journal_entries.id),
+           posting_no = (SELECT posting_no FROM legacy_accrual_entries WHERE id = journal_entries.id),
+           kind = 'accrual'
+     WHERE id IN (SELECT id FROM legacy_accrual_entries);
+    DROP TABLE legacy_accrual_entries;
+    DROP TABLE saved_journal_lines;
+    ${appendOnly('journal_entries')}
+    CREATE INDEX journal_lines_account ON journal_lines (tenant_id, account, asset);
+    CREATE INDEX journal_lines_entity ON journal_lines (tenant_id, entity_id, entry_id);
+    ${appendOnly('journal_lines')}
+    -- Keep main's tenant removal: the rebuilt tables must still let removeTenant delete them.
+    DROP TRIGGER journal_entries_no_delete;
+    CREATE TRIGGER journal_entries_no_delete BEFORE DELETE ON journal_entries
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
+    DROP TRIGGER journal_lines_no_delete;
+    CREATE TRIGGER journal_lines_no_delete BEFORE DELETE ON journal_lines
+      WHEN nostro_tenant_removal_allowed(OLD.tenant_id) = 0
+      BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
+    CREATE INDEX journal_entries_tenant_seq ON journal_entries (tenant_id, seq);
+    CREATE TRIGGER journal_entries_checked AFTER INSERT ON journal_entries
+    BEGIN
+      ${journalChecks('NEW.id')}
+    END;
+    CREATE TRIGGER journal_lines_checked AFTER INSERT ON journal_lines
+      WHEN EXISTS (SELECT 1 FROM journal_entries WHERE id = NEW.entry_id)
+    BEGIN
+      ${journalChecks('NEW.entry_id')}
+    END;
+  `,
+  // Reversal links and frozen dimension snapshots (issues #216, #217).
+  `
+    ALTER TABLE journal_entries ADD COLUMN reverses_entry_id TEXT REFERENCES journal_entries (id);
+    CREATE UNIQUE INDEX journal_entries_reversal ON journal_entries (tenant_id, reverses_entry_id) WHERE reverses_entry_id IS NOT NULL;
+    ALTER TABLE journal_lines ADD COLUMN dimensions TEXT;
+  `,
+  // Webhook retry state, parked events and idempotency keys (issues #246, #249).
+  `
+    CREATE TABLE IF NOT EXISTS webhook_retry_states (
+      tenant_id            TEXT NOT NULL,
+      consumer             TEXT NOT NULL,
+      consecutive_failures INTEGER NOT NULL CHECK (consecutive_failures >= 0),
+      next_attempt_at      INTEGER NOT NULL,
+      last_failure_reason  TEXT,
+      PRIMARY KEY (tenant_id, consumer)
+    );
+    CREATE TABLE IF NOT EXISTS webhook_parked_events (
+      id            TEXT PRIMARY KEY,
+      tenant_id     TEXT NOT NULL,
+      consumer      TEXT NOT NULL,
+      event_seq     INTEGER NOT NULL CHECK (event_seq >= 0),
+      parked_at     INTEGER NOT NULL,
+      parked_reason TEXT NOT NULL,
+      refusal_count INTEGER NOT NULL CHECK (refusal_count >= 1)
+    );
+    CREATE INDEX IF NOT EXISTS webhook_parked_events_consumer ON webhook_parked_events (tenant_id, consumer, event_seq);
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      id            TEXT NOT NULL,
+      tenant_id     TEXT NOT NULL,
+      fingerprint   TEXT NOT NULL,
+      status_code   INTEGER NOT NULL CHECK (status_code BETWEEN 100 AND 599),
+      response_body TEXT NOT NULL,
+      created_at    INTEGER NOT NULL,
+      expires_at    INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id, fingerprint)
+    );
+    CREATE INDEX IF NOT EXISTS idempotency_keys_expiry ON idempotency_keys (expires_at);
+  `,
+  // Tenant-local sequence indexes keep every paginated list bounded by the tenant.
+  `
+    CREATE INDEX IF NOT EXISTS movements_tenant_seq ON movements (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS expectations_tenant_seq ON expectations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS allocations_tenant_seq ON allocations (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS decisions_tenant_seq ON decisions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS exceptions_tenant_seq ON exceptions (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS journal_entries_tenant_seq ON journal_entries (tenant_id, seq);
+    CREATE INDEX IF NOT EXISTS refund_links_tenant_seq ON refund_links (tenant_id, seq);
   `,
 ]
 

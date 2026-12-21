@@ -30,6 +30,7 @@ import { confirmPendingMovements, needsConfirmation } from '../ingest/confirm.js
 import type { PostOptions } from '../journal/index.js'
 import { postMovement } from '../journal/index.js'
 import type { Direction, ExceptionCode, Expectation, Movement } from '../model/index.js'
+import { tradeLeg } from '../model/index.js'
 import { Money } from '../money/index.js'
 import type { Store, StoreTx } from '../store/index.js'
 import { ConstraintError } from '../store/index.js'
@@ -38,6 +39,7 @@ import { decide } from './engine.js'
 import { snapshotDecision } from './decisions.js'
 import type { Candidate } from './types.js'
 import { normalizeReference } from './reference.js'
+import { isPoolAsset } from '../money/index.js'
 
 export interface ReconcileOptions extends DecideOptions, PostOptions {
   readonly store: Store
@@ -65,7 +67,10 @@ export interface ReconcileReport {
   readonly journalEntries: number
   /** Already handled by another reconciler by the time this one got to it. */
   readonly skipped: number
-  readonly errors: readonly { readonly movementId: string; readonly error: Error }[]
+  readonly errors: readonly {
+    readonly movementId: string
+    readonly error: Error
+  }[]
 }
 
 const EXPECTATION_EVENTS = new Set([
@@ -194,24 +199,48 @@ async function candidatesFor(tx: StoreTx, movement: Movement, cache?: Expectatio
     for (const e of open) extraById.set(e.id, e)
   }
 
-  const addExtra = (list: readonly Expectation[]) => {
+  const addExtra = (list: readonly Expectation[], includeCancelled = false) => {
     for (const e of list) {
       // A muxed id only means something on its own base account.
-      if (e.status !== 'cancelled' && e.account === account && e.direction === direction && !candidatesById.has(e.id)) {
+      if (
+        (includeCancelled || e.status !== 'cancelled') &&
+        e.account === account &&
+        e.direction === direction &&
+        !candidatesById.has(e.id)
+      ) {
         extraById.set(e.id, e)
       }
     }
   }
-  if (movement.muxedId !== null) addExtra(await tx.listExpectations({ tenantId, muxedId: movement.muxedId }))
+  if (movement.muxedId !== null) {
+    addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: movement.muxedId }), true)
+  }
+  // A claimed balance's creation memo is tried first, unless the account claimed its own balance back (#179).
   const memos = [
     ...(movement.origin?.memo != null && movement.origin.creator !== account ? [movement.origin.memo] : []),
     ...(movement.memo != null ? [movement.memo] : []),
   ]
-  for (const m of memos) {
-    if (m.type === 'id') addExtra(await tx.listExpectations({ tenantId, muxedId: m.value }))
-    if (m.type === 'text') {
-      const normalized = normalizeReference(m.value)
-      if (normalized !== '') addExtra(await tx.getExpectationsByNormalizedReference(tenantId, normalized))
+  for (const memo of memos) {
+    if (memo.type === 'id') {
+      addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'id', value: memo.value } }), true)
+      addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: memo.value }), true)
+      addExtra(await tx.getExpectationsByNormalizedReference(tenantId, memo.value.toString()), true)
+    }
+    if (memo.type === 'hash') {
+      addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'hash', value: memo.value } }), true)
+    }
+    if (memo.type !== 'text') continue
+    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'text', value: memo.value } }), true)
+    const normalized = normalizeReference(memo.value)
+    if (normalized !== '') {
+      addExtra(await tx.getExpectationsByNormalizedReference(tenantId, normalized), true)
+      if (/^\d{1,20}$/.test(normalized)) {
+        const asId = BigInt(normalized)
+        if (asId <= 18446744073709551615n) {
+          addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'id', value: asId } }), true)
+          addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: asId }), true)
+        }
+      }
     }
   }
 
@@ -226,7 +255,89 @@ async function candidatesFor(tx: StoreTx, movement: Movement, cache?: Expectatio
 
 type Outcome = 'allocated' | 'partial' | 'ignored' | 'skipped' | ExceptionCode
 
+function tradeLegReason(movement: Movement): string {
+  const trade = tradeLeg(movement)!
+  return `Horizon trade ${trade.tradeId} (${trade.side} leg) recorded as a conversion.`
+}
+
+async function reclassifyLegacyTrade(
+  tx: StoreTx,
+  tenantId: string,
+  movementId: string,
+  options: ReconcileOptions,
+): Promise<number | null> {
+  const movement = await tx.getMovement(tenantId, movementId)
+  if (movement === null || movement.disposition !== 'exception' || tradeLeg(movement) === null) return null
+  if ((await tx.listAllocations({ tenantId, movementId })).length > 0) return null
+  const reason = tradeLegReason(movement)
+  const exceptions = await tx.listExceptions({ tenantId, movementId, status: 'open' })
+  const tradeExceptions = exceptions.filter((e) => e.code === 'UNEXPECTED_DEBIT' || e.code === 'UNEXPECTED_CREDIT')
+  if (tradeExceptions.length === 0) return null
+  for (const exception of tradeExceptions) {
+    await tx.resolveException(tenantId, exception.id, { status: 'dismissed', note: reason })
+  }
+  await tx.setDisposition(tenantId, movementId, 'ignored', reason)
+  return Number((await postMovement(tx, tenantId, movementId, options)) !== null)
+}
+
+async function legacyTradeMovementIds(store: Store, tenantId: string, limit: number): Promise<string[]> {
+  const ids = new Set<string>()
+  for (const code of ['UNEXPECTED_DEBIT', 'UNEXPECTED_CREDIT'] as const) {
+    let afterSeq = 0
+    while (ids.size < limit) {
+      const page = await store.listExceptions({ tenantId, status: 'open', code, afterSeq, limit: 100 })
+      if (page.length === 0) break
+      afterSeq = page[page.length - 1]!.seq
+      const movements = await store.listMovements({
+        tenantId,
+        ids: page.flatMap((exception) => (exception.movementId === null ? [] : [exception.movementId])),
+      })
+      const allocated = new Set(
+        (await store.listAllocations({ tenantId, movementIds: movements.map((movement) => movement.id) })).map(
+          (allocation) => allocation.movementId,
+        ),
+      )
+      for (const movement of movements) {
+        if (movement.disposition === 'exception' && tradeLeg(movement) !== null && !allocated.has(movement.id))
+          ids.add(movement.id)
+      }
+    }
+    if (ids.size >= limit) break
+  }
+  return [...ids].slice(0, limit)
+}
+
 const INTERNAL_TRANSFER_REASON = 'internal transfer between watched accounts'
+const POOL_REASON = 'liquidity pool'
+
+/**
+ * A pool deposit, withdrawal or revocation (issue #174): when any movement of
+ * the operation is in pool shares, every movement of it is ignored with the
+ * reason `liquidity pool` and posted against the conversion role. None of them
+ * reaches matching or opens an exception. Returns the ids it decided, or null.
+ */
+async function recognisePoolOperation(
+  tx: StoreTx,
+  movement: Movement,
+  options: ReconcileOptions,
+): Promise<{ ids: string[]; posted: number } | null> {
+  const tenantId = movement.tenantId
+  const group = movement.operationId === null
+    ? [movement]
+    : (await tx.listMovements({ tenantId, account: movement.account })).filter(
+        (m) => m.network === movement.network && m.operationId === movement.operationId,
+      )
+  if (!group.some((m) => isPoolAsset(m.amount.asset))) return null
+  const ids: string[] = []
+  let posted = 0
+  for (const m of group) {
+    if (m.disposition !== 'pending') continue
+    await tx.setDisposition(tenantId, m.id, 'ignored', POOL_REASON)
+    ids.push(m.id)
+    if ((await postMovement(tx, tenantId, m.id, options)) !== null) posted++
+  }
+  return { ids, posted }
+}
 
 async function recogniseInternalTransfer(
   tx: StoreTx,
@@ -234,15 +345,24 @@ async function recogniseInternalTransfer(
   options: ReconcileOptions,
   cache?: ExpectationCache,
 ): Promise<number | null> {
-  if (movement.txHash === null || movement.kind !== 'transfer') return null
+  if (movement.txHash === null || movement.kind !== 'transfer' || tradeLeg(movement) !== null) return null
   const tenantId = movement.tenantId
   if ((await candidatesFor(tx, movement, cache)).length > 0) return null
   if ((await tx.listAllocations({ tenantId, movementId: movement.id })).length > 0) return null
-  if ((await tx.listInternalTransferLinks({ tenantId, movementIds: [movement.id] })).length > 0) return null
+  if (
+    (
+      await tx.listInternalTransferLinks({
+        tenantId,
+        movementIds: [movement.id],
+      })
+    ).length > 0
+  )
+    return null
   const partners = (await tx.listMovements({ tenantId, txHash: movement.txHash })).filter(
     (m) =>
       m.id !== movement.id &&
       m.kind === 'transfer' &&
+      tradeLeg(m) === null &&
       (m.disposition === 'pending' || m.disposition === 'ignored' || m.disposition === 'exception') &&
       m.network === movement.network &&
       m.account === movement.counterparty &&
@@ -256,7 +376,15 @@ async function recogniseInternalTransfer(
   const partner = partners[0]!
   if ((await candidatesFor(tx, partner, cache)).length > 0) return null
   if ((await tx.listAllocations({ tenantId, movementId: partner.id })).length > 0) return null
-  if ((await tx.listInternalTransferLinks({ tenantId, movementIds: [partner.id] })).length > 0) return null
+  if (
+    (
+      await tx.listInternalTransferLinks({
+        tenantId,
+        movementIds: [partner.id],
+      })
+    ).length > 0
+  )
+    return null
 
   await tx.linkInternalTransfer({
     tenantId,
@@ -270,7 +398,10 @@ async function recogniseInternalTransfer(
   for (const id of [movement.id, partner.id]) {
     const open = (await tx.listExceptions({ tenantId, movementId: id })).filter((e) => e.status === 'open')
     for (const exception of open) {
-      await tx.resolveException(tenantId, exception.id, { status: 'dismissed', note: INTERNAL_TRANSFER_REASON })
+      await tx.resolveException(tenantId, exception.id, {
+        status: 'dismissed',
+        note: INTERNAL_TRANSFER_REASON,
+      })
     }
   }
   let posted = 0
@@ -285,10 +416,12 @@ async function reconcileOne(
   id: string,
   options: ReconcileOptions,
   cache?: ExpectationCache,
-): Promise<{ outcome: Outcome; posted: number }> {
+): Promise<{ outcome: Outcome; posted: number; group?: readonly string[] }> {
   await cache?.sync(tx)
   const movement = await tx.getMovement(tenantId, id)
   if (movement === null || movement.disposition !== 'pending') return { outcome: 'skipped', posted: 0 }
+  const pool = await recognisePoolOperation(tx, movement, options)
+  if (pool !== null) return { outcome: 'ignored', posted: pool.posted, group: pool.ids }
   const internal = await recogniseInternalTransfer(tx, movement, options, cache)
   if (internal !== null) return { outcome: 'ignored', posted: internal }
 
@@ -297,7 +430,10 @@ async function reconcileOne(
     extraPostings++
   }, cache)
   if (outcome === 'skipped') return { outcome, posted: 0 }
-  return { outcome, posted: extraPostings + Number((await postMovement(tx, tenantId, id, options)) !== null) }
+  return {
+    outcome,
+    posted: extraPostings + Number((await postMovement(tx, tenantId, id, options)) !== null),
+  }
 }
 
 async function decideOne(
@@ -310,6 +446,23 @@ async function decideOne(
 ): Promise<Outcome> {
   const movement = await tx.getMovement(tenantId, id)
   if (movement === null || movement.disposition !== 'pending') return 'skipped'
+
+  const trade = tradeLeg(movement)
+  const alreadyAllocated = trade !== null && (await tx.listAllocations({ tenantId, movementId: id })).length > 0
+  if (trade !== null && !alreadyAllocated) {
+    const reason = tradeLegReason(movement)
+    const candidates = await candidatesFor(tx, movement, cache)
+    const decision = { outcome: 'ignore' as const, reason }
+    const decidedAt = new Date()
+    await tx.recordDecision({
+      tenantId,
+      movementId: id,
+      decidedAt,
+      snapshot: snapshotDecision(movement, candidates, decision, options, decidedAt),
+    })
+    await tx.setDisposition(tenantId, id, 'ignored', reason)
+    return 'ignored'
+  }
 
   if (movement.direction === 'debit' && movement.kind === 'transfer' && movement.memo?.type === 'return') {
     return recogniseRefund(
@@ -404,14 +557,17 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRep
   }
   const counts = { allocated: 0, partial: 0, ignored: 0, skipped: 0 }
   let journalEntries = 0
+  let processed = 0
   const exceptions: Partial<Record<ExceptionCode, number>> = {}
   const errors: { movementId: string; error: Error }[] = []
+  const handledByGroup = new Set<string>()
 
   const cache = new ExpectationCache(tenantId)
 
   for (const { id } of pending) {
+    if (handledByGroup.has(id)) continue
     try {
-      let result: { outcome: Outcome; posted: number }
+      let result: { outcome: Outcome; posted: number; group?: readonly string[] }
       try {
         result = await store.transaction((tx) => reconcileOne(tx, tenantId, id, options, cache))
       } catch (err) {
@@ -423,15 +579,37 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRep
         }
       }
       journalEntries += result.posted
+      if (result.group !== undefined) {
+        // A pool operation decides its other movements too; count each once.
+        for (const other of result.group) if (other !== id) handledByGroup.add(other)
+        counts.ignored += result.group.filter((other) => other !== id).length
+      }
       if (result.outcome in counts) counts[result.outcome as keyof typeof counts] += 1
       else exceptions[result.outcome as ExceptionCode] = (exceptions[result.outcome as ExceptionCode] ?? 0) + 1
+    } catch (err) {
+      errors.push({
+        movementId: id,
+        error: err instanceof Error ? err : new Error(String(err)),
+      })
+    }
+  }
+
+  processed += pending.length - counts.skipped - errors.length
+  const legacyTradeIds = await legacyTradeMovementIds(store, tenantId, options.limit ?? 100)
+  for (const id of legacyTradeIds) {
+    try {
+      const posted = await store.transaction((tx) => reclassifyLegacyTrade(tx, tenantId, id, options))
+      if (posted === null) continue
+      counts.ignored++
+      processed++
+      journalEntries += posted
     } catch (err) {
       errors.push({ movementId: id, error: err instanceof Error ? err : new Error(String(err)) })
     }
   }
 
   return {
-    processed: pending.length - counts.skipped - errors.length,
+    processed,
     ...counts,
     journalEntries,
     exceptions,

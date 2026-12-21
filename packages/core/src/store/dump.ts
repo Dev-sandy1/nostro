@@ -5,6 +5,9 @@
  * Lines 2..N-1: one record per line (`{ kind: <type>, data: ... }`)
  * Line N: footer (`{ kind: 'footer', counts: Record<string, number>, sha256: string }`)
  *
+ * API keys are omitted (their digests must not travel), and so are idempotency
+ * keys: they are a 24-hour cache of responses, not books.
+ *
  * Reads page-by-page so memory does not grow with the tenant. Fails if the
  * tenant's event tail changes during the dump, or if the file is truncated,
  * tampered with, or targets an already-populated tenant.
@@ -47,11 +50,14 @@ import { eventCursorKey } from './events.js'
 import type {
   ExportBatch,
   JournalPeriod,
+  MovementSourceRecord,
+  ParkedEvent,
   RefundLink,
   Store,
   StoreReader,
   SyncStateRow,
   WatchedAccountRow,
+  WebhookRetryState,
 } from './store.js'
 
 export const DUMP_FORMAT_VERSION = 1
@@ -66,6 +72,7 @@ export const DUMP_RECORD_TYPES = [
   'expectation',
   'movement',
   'allocation',
+  'movement_source_record',
   'exception',
   'decision',
   'internal_transfer_link',
@@ -80,6 +87,8 @@ export const DUMP_RECORD_TYPES = [
   'cursor',
   'delivery_attempt',
   'rewind',
+  'webhook_retry_state',
+  'parked_event',
 ] as const
 
 export type DumpRecordType = (typeof DUMP_RECORD_TYPES)[number]
@@ -94,6 +103,7 @@ export type DumpRecord =
   | { readonly kind: 'expectation'; readonly data: Expectation }
   | { readonly kind: 'movement'; readonly data: Movement }
   | { readonly kind: 'allocation'; readonly data: Allocation }
+  | { readonly kind: 'movement_source_record'; readonly data: Omit<MovementSourceRecord, 'tenantId'> & { readonly tenantId?: string } }
   | { readonly kind: 'exception'; readonly data: ExceptionRecord }
   | { readonly kind: 'decision'; readonly data: DecisionRecord }
   | { readonly kind: 'internal_transfer_link'; readonly data: InternalTransferLink }
@@ -108,6 +118,8 @@ export type DumpRecord =
   | { readonly kind: 'cursor'; readonly data: { readonly network: string; readonly source: string; readonly account: string; readonly value: string } }
   | { readonly kind: 'delivery_attempt'; readonly data: DeliveryAttempt }
   | { readonly kind: 'rewind'; readonly data: Rewind }
+  | { readonly kind: 'webhook_retry_state'; readonly data: WebhookRetryState }
+  | { readonly kind: 'parked_event'; readonly data: ParkedEvent }
 
 export interface LoadSummary {
   readonly tenantId: string
@@ -178,6 +190,16 @@ function serializeRecord(record: DumpRecord): unknown {
       return movementJson(record.data)
     case 'allocation':
       return allocationJson(record.data)
+    case 'movement_source_record':
+      return {
+        movementId: record.data.movementId,
+        network: record.data.network,
+        kind: record.data.kind,
+        id: record.data.id,
+        digest: record.data.digest,
+        json: record.data.json,
+        firstSeenAt: record.data.firstSeenAt.toISOString(),
+      }
     case 'exception':
       return exceptionJson(record.data)
     case 'decision':
@@ -268,6 +290,22 @@ function serializeRecord(record: DumpRecord): unknown {
         actor: record.data.actor,
         at: record.data.at.toISOString(),
       }
+    case 'webhook_retry_state':
+      return {
+        consumer: record.data.consumer,
+        consecutiveFailures: record.data.consecutiveFailures,
+        nextAttemptAt: record.data.nextAttemptAt.toISOString(),
+        lastFailureReason: record.data.lastFailureReason ?? null,
+      }
+    case 'parked_event':
+      return {
+        id: record.data.id,
+        consumer: record.data.consumer,
+        eventSeq: record.data.eventSeq,
+        parkedAt: record.data.parkedAt.toISOString(),
+        parkedReason: record.data.parkedReason,
+        refusalCount: record.data.refusalCount,
+      }
   }
 }
 
@@ -329,6 +367,20 @@ function deserializeRecord(kind: DumpRecordType, raw: any, tenantId: string): Du
       return { kind, data: movementFromJson(raw, tenantId) }
     case 'allocation':
       return { kind, data: allocationFromJson(raw, tenantId) }
+    case 'movement_source_record':
+      return {
+        kind,
+        data: {
+          tenantId,
+          movementId: raw.movementId,
+          network: raw.network,
+          kind: raw.kind,
+          id: raw.id,
+          digest: raw.digest,
+          json: raw.json,
+          firstSeenAt: new Date(raw.firstSeenAt),
+        },
+      }
     case 'exception':
       return { kind, data: exceptionFromJson(raw, tenantId) }
     case 'decision':
@@ -444,6 +496,30 @@ function deserializeRecord(kind: DumpRecordType, raw: any, tenantId: string): Du
           at: new Date(raw.at),
         },
       }
+    case 'webhook_retry_state':
+      return {
+        kind,
+        data: {
+          tenantId,
+          consumer: raw.consumer,
+          consecutiveFailures: raw.consecutiveFailures,
+          nextAttemptAt: new Date(raw.nextAttemptAt),
+          ...(raw.lastFailureReason == null ? {} : { lastFailureReason: raw.lastFailureReason }),
+        },
+      }
+    case 'parked_event':
+      return {
+        kind,
+        data: {
+          id: raw.id,
+          tenantId,
+          consumer: raw.consumer,
+          eventSeq: raw.eventSeq,
+          parkedAt: new Date(raw.parkedAt),
+          parkedReason: raw.parkedReason,
+          refusalCount: raw.refusalCount,
+        },
+      }
   }
 }
 
@@ -508,6 +584,12 @@ export async function* dumpTenant(options: DumpTenantOptions): AsyncIterable<str
       for (const data of page) yield emitRecord({ kind: 'movement', data })
       const allocs = await store.listAllocations({ tenantId, movementIds: page.map((m) => m.id) })
       for (const data of allocs) yield emitRecord({ kind: 'allocation', data })
+      // Retained Horizon source records, with the movement each one is linked to (issue #176).
+      for (const m of page) {
+        for (const r of await store.listMovementSourceRecords(tenantId, m.id)) {
+          yield emitRecord({ kind: 'movement_source_record', data: { ...r, movementId: m.id } })
+        }
+      }
     }
     if (page.length < pageSize) break
     afterSeq = page[page.length - 1]!.seq
@@ -566,6 +648,9 @@ export async function* dumpTenant(options: DumpTenantOptions): AsyncIterable<str
       beforeSeq = page[page.length - 1]!.seq
     }
     for (const data of await store.listRewinds({ tenantId, consumer })) yield emitRecord({ kind: 'rewind', data })
+    const retryState = await store.getWebhookRetryState(tenantId, consumer)
+    if (retryState !== null) yield emitRecord({ kind: 'webhook_retry_state', data: retryState })
+    for (const data of await store.getParkedEvents(tenantId, consumer)) yield emitRecord({ kind: 'parked_event', data })
   }
 
   const endSeq = await store.getLatestEventSeq(tenantId)

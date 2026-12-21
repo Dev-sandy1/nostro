@@ -1,6 +1,7 @@
 import type { AssetId, NewSchedule } from '@nostro-labs/nostro'
 import { ConstraintError, Money, NATIVE, ValidationError, parseAsset, scheduleJson } from '@nostro-labs/nostro'
 import { COMMON, CliError, UsageError, date, flag, positionals, string, tenant } from '../args.js'
+import { isAccountId, isValidAccountId } from '@nostro-labs/nostro'
 import type { Command } from '../command.js'
 import { COMMON_HELP, withStore } from '../command.js'
 import { money } from '../format.js'
@@ -8,7 +9,7 @@ import { json, table, write } from '../io.js'
 
 function assetOf(raw: string): AssetId {
   if (raw === 'native' || raw.toUpperCase() === 'XLM') return NATIVE
-  try { return parseAsset(raw) } catch { throw new UsageError(`--asset must be native (or XLM) or CODE:ISSUER, not ${JSON.stringify(raw)}.`) }
+  try { return parseAsset(raw) } catch { throw new UsageError(`--asset must be native (or XLM), CODE:ISSUER, contract:C..., or pool:<64 lowercase hex>, not ${JSON.stringify(raw)}.`) }
 }
 
 function parseCadence(raw: string): NewSchedule['cadence'] {
@@ -33,7 +34,7 @@ const create: Command = {
 Options:
   --account <G...>    Destination account
   --amount <amount>   Amount
-  --asset <asset>     native (default) or CODE:ISSUER
+  --asset <asset>     native, CODE:ISSUER, contract:C..., or pool:<64 lowercase hex>
   --direction <dir>   credit (default) or debit
   --cadence <c>       daily, weekly:<0-6>, monthly:<1-31>
   --start-at <date>   Start date/time (UTC recommended)
@@ -49,6 +50,7 @@ ${COMMON_HELP}`,
     if (!referencePattern || !referencePattern.includes('{period}')) throw new UsageError('reference pattern is required and must include {period}')
     const account = string(args, 'account')
     if (!account) throw new UsageError('--account is required')
+    if (!isAccountId(account) || !isValidAccountId(account)) throw new UsageError('--account has an invalid checksum; check the account id.')
     const rawAmount = string(args, 'amount')
     if (!rawAmount) throw new UsageError('--amount is required')
     const asset = assetOf(string(args, 'asset') ?? 'native')
@@ -70,7 +72,9 @@ ${COMMON_HELP}`,
     const memo = string(args, 'memo')
     if (memo && Buffer.byteLength(memo) > 28) throw new UsageError('--memo exceeds 28 bytes')
     const payers = string(args, 'payers')?.split(',').map(p => p.trim()) ?? []
-    if (payers.some(p => !/^G[A-Z2-7]{55}$/.test(p))) throw new UsageError('Invalid payer account')
+    for (const p of payers) {
+      if (!isAccountId(p) || !isValidAccountId(p)) throw new UsageError(`Invalid payer account ${JSON.stringify(p)}.`)
+    }
     const n: NewSchedule = {
       dueAfterDays: days('due-after-days') ?? 0, expiresAfterDays: days('expires-after-days'),
       payers, ...(memo ? { memo: { type: 'text', value: memo } } : {}),
@@ -134,7 +138,7 @@ Subcommands:
 Options for create:
   --account <G...>    Destination account
   --amount <amount>   Amount
-  --asset <asset>     native (default) or CODE:ISSUER
+  --asset <asset>     native, CODE:ISSUER, contract:C..., or pool:<64 lowercase hex>
   --direction <dir>   credit (default) or debit
   --cadence <c>       daily, weekly:<0-6>, monthly:<1-31>
   --start-at <date>   First period's date

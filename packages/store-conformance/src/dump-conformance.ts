@@ -147,6 +147,10 @@ export function describeDumpLoadConformance(
           tenantId: T, movementId: paid!.id, reportingAsset: USDC, value: usdc('10'), priceNumerator: 1n, priceDenominator: 1n,
           priceSource: 'manual', priceTimestamp: AT, valuedAt: AT,
         }])
+        await tx.insertMovementSourceRecords([{
+          tenantId: T, movementId: paid!.id, network: 'testnet', kind: 'effect', id: 'effect-pay-1', digest: 'd'.repeat(64),
+          json: { id: 'effect-pay-1', type: 'account_credited', amount: '10.0000000' }, firstSeenAt: AT,
+        }])
         await tx.closeJournalPeriod(T, new Date('2026-09-30T23:59:59Z'), 'September closed')
       })
       const entries = await store.listJournalEntries({ tenantId: T })
@@ -162,6 +166,13 @@ export function describeDumpLoadConformance(
       const events = await store.listEvents({ tenantId: T })
       await rewindConsumer(store, { tenantId: T, consumer: 'webhook', expectedSeq: position, toSeq: events.at(-2)!.seq, actor: 'ops', at: AT })
       await deliverWebhooks({ store, tenantId: T, url: 'https://hooks.example/wh', secret: SECRET, fetch })
+      // A second destination that keeps failing: its backoff and a parked event travel with the tenant.
+      await store.transaction(async (tx) => {
+        await tx.setWebhookRetryState(T, 'billing', {
+          tenantId: T, consumer: 'billing', consecutiveFailures: 3, nextAttemptAt: AT, lastFailureReason: 'http_503: Service Unavailable',
+        })
+        await tx.parkEvent(T, 'billing', events[0]!.seq, 'refusal_after_3_attempts_http_422: Unprocessable Entity')
+      })
       return delivered
     }
 
@@ -187,8 +198,8 @@ export function describeDumpLoadConformance(
       const kinds = new Set(first.map((line) => (JSON.parse(line) as { kind: string }).kind))
       for (const kind of [
         'entity', 'account_entity', 'account_opening', 'watched_account', 'sync_state', 'cursor', 'schedule', 'expectation',
-        'movement', 'allocation', 'exception', 'decision', 'refund_link', 'movement_valuation', 'journal_period',
-        'journal_entry', 'export_batch', 'event', 'delivery_attempt', 'rewind',
+        'movement', 'allocation', 'movement_source_record', 'exception', 'decision', 'refund_link', 'movement_valuation', 'journal_period',
+        'journal_entry', 'export_batch', 'event', 'delivery_attempt', 'rewind', 'webhook_retry_state', 'parked_event',
       ]) {
         expect(kinds, kind).toContain(kind)
       }
@@ -206,6 +217,15 @@ export function describeDumpLoadConformance(
       expect(comparable(second)).toEqual(comparable(first))
       expect((await doctor({ store: dst, tenantId: T })).findings).toEqual((await doctor({ store: src, tenantId: T })).findings)
       expect(await dst.getJournalPeriod(T)).toEqual(await src.getJournalPeriod(T))
+      expect(await dst.getWebhookRetryState(T, 'billing')).toEqual(await src.getWebhookRetryState(T, 'billing'))
+      const [parkedSrc] = await src.getParkedEvents(T, 'billing')
+      const [parkedDst] = await dst.getParkedEvents(T, 'billing')
+      expect(parkedDst).toMatchObject({ id: parkedSrc!.id, parkedReason: parkedSrc!.parkedReason, parkedAt: parkedSrc!.parkedAt })
+      // The parked seq follows its event into the new store's numbering.
+      const [firstDst] = await dst.listEvents({ tenantId: T, limit: 1 })
+      expect(parkedDst!.eventSeq).toBe(firstDst!.seq)
+      const [paidSrc] = await src.listMovements({ tenantId: T, limit: 1 })
+      expect(await dst.listMovementSourceRecords(T, paidSrc!.id)).toEqual(await src.listMovementSourceRecords(T, paidSrc!.id))
       expect(await dst.exportGetMark(T, 'ledger.csv')).toBe(String((await dst.listJournalEntries({ tenantId: T })).at(-1)!.seq))
 
       // The webhook consumer resumes where it stopped: nothing is resent, and new events are delivered.

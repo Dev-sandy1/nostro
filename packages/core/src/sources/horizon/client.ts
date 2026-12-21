@@ -106,6 +106,8 @@ export interface Resource<T> {
 export interface HorizonRoot {
   readonly history_elder_ledger: number
   readonly history_latest_ledger: number
+  /** The chain's passphrase. Fakes and some proxies leave it out. */
+  readonly network_passphrase?: string
 }
 
 export type QueryValue = string | number | boolean | undefined
@@ -214,6 +216,7 @@ export class HorizonClient {
   async page<T extends { paging_token: string }>(
     path: string,
     query: Readonly<Record<string, QueryValue>> = {},
+    readonly latestLedger: number | null
   ): Promise<Page<T>> {
     const body = (await this.request(this.url(path, query))).body as {
       _embedded?: { records?: T[] }
@@ -223,7 +226,8 @@ export class HorizonClient {
       throw new HorizonError(`Expected a collection from ${path}`, 200, null, null, false)
     }
     const last = records[records.length - 1]
-    return { records, lastCursor: last === undefined ? null : last.paging_token }
+    const { body, latestLedger } = await this.request(this.url(path, query))
+    return { records, lastCursor: last === undefined ? null : last.paging_token , latestLedger}
   }
 
   private async request(url: string): Promise<Resource<unknown>> {

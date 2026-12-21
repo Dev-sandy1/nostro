@@ -170,8 +170,20 @@ export function integer(
 
 export const DEFAULT_DB = "nostro.db";
 
-export const database = (args: Args, io: Io): string =>
-  stringSetting("db", args, io, DEFAULT_DB).value!;
+export const database = (args: Args, io: Io): string => {
+  // --db/--api are mutually exclusive only when both are supplied as flags (same level).
+  // Otherwise higher-precedence source wins; env-level conflict means API (remote) wins.
+  const db = stringSetting("db", args, io)
+  const api = stringSetting("api", args, io)
+  if (db.source === "flag" && api.source === "flag") {
+    throw new UsageError("Use --db or --api, not both.")
+  }
+  if (db.source !== "default" && api.source !== "default" && db.source === api.source) {
+    // same lower level (profile/profile or env/env): api wins as per issue decision
+    // but do not error; remote() will pick api.
+  }
+  return db.value ?? DEFAULT_DB
+}
 
 export function tenant(args: Args, io: Io): string {
   const id = stringSetting("tenant", args, io, "default").value!;

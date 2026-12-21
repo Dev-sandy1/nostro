@@ -25,6 +25,7 @@ import type {
   DecisionRecord,
   Direction,
   Disposition,
+  DiscoveryRule,
   Entity,
   EntityQuery,
   ExceptionCode,
@@ -35,12 +36,14 @@ import type {
   InternalTransferLink,
   InternalTransferQuery,
   JournalEntry,
+  Memo,
   Movement,
   MovementConfirmation,
   MovementKind,
   NewAllocation,
   NewClaimableBalance,
   NewDecisionSnapshot,
+  NewDiscoveryRule,
   NewException,
   ExpectationChanges,
   NewExpectation,
@@ -49,6 +52,7 @@ import type {
   NewMovement,
   NewMovementConfirmation,
   NewTokenRegistration,
+  NewWalletLimit,
   MovementValuation,
   MovementOrigin,
   NewAccountEntity,
@@ -58,8 +62,10 @@ import type {
   NewMovementValuation,
   TokenRegistration,
   ValuationQuery,
+  WalletLimit,
 } from '../model/index.js'
 import type { Money } from '../money/index.js'
+import { ValidationError } from '../model/validate.js'
 import type { AssetId } from '../money/index.js'
 import type { EventQuery, OutboxEvent, PruneEventsResult } from './events.js'
 import type { SchemaCheckResult } from './schema-manifest.js'
@@ -85,7 +91,13 @@ export interface MovementQuery {
   readonly account?: string
   readonly entityId?: string
   readonly counterparty?: string
+  readonly counterAsset?: AssetId
   readonly kind?: MovementKind
+  readonly asset?: AssetId
+  readonly direction?: Direction
+  readonly amount?: Money
+  readonly minAmount?: Money
+  readonly maxAmount?: Money
   /** Inclusive lower bound for ledger. */
   readonly fromLedger?: number
   /** Exclusive upper bound for ledger. */
@@ -94,9 +106,35 @@ export interface MovementQuery {
   readonly occurredFrom?: Date
   /** Occurred strictly before this instant. */
   readonly occurredBefore?: Date
-  /** Return movements with `seq` greater than this; for paging in ingest order. */
+  /**
+   * Exact match on the stored memo value, of any memo type: a text memo's
+   * text, an id memo's decimal digits, or a hash or return memo's hex.
+   */
+  readonly memo?: string
+  /** Return movements with `seq` greater than this (or less than this when `order` is `'desc'`). */
   readonly afterSeq?: number
+  /**
+   * `asc` (or its synonym `seq`) and `desc` order by `seq`. `newest` orders by
+   * ledger descending, then `seq` descending: the most recent payment first,
+   * even when movements were recorded out of ledger order. `newest` cannot be
+   * combined with `afterSeq`, which pages in `seq` order.
+   */
+  readonly order?: 'asc' | 'desc' | 'seq' | 'newest'
   readonly limit?: number
+}
+
+/**
+ * How a movement list is ordered, from its query. Every store calls this, so
+ * all of them refuse `newest` with `afterSeq` the same way.
+ */
+export function movementOrder(q: Pick<MovementQuery, 'order' | 'afterSeq'>): 'asc' | 'desc' | 'newest' {
+  if (q.order === 'newest') {
+    if (q.afterSeq !== undefined) {
+      throw new ValidationError('order', "'newest' cannot be combined with afterSeq; page in seq order instead.")
+    }
+    return 'newest'
+  }
+  return q.order === 'desc' ? 'desc' : 'asc'
 }
 
 export interface AccountOpeningQuery {
@@ -115,14 +153,27 @@ export interface ExpectationQuery {
   readonly account?: string
   readonly asset?: AssetId
   readonly direction?: Direction
+  readonly amount?: Money
+  readonly minAmount?: Money
+  readonly maxAmount?: Money
+  readonly dueFrom?: Date
+  readonly dueTo?: Date
+  /** When set, return only open or partially_paid expectations with `dueAt < overdueBefore`. */
+  readonly overdueBefore?: Date
+  readonly referencePrefix?: string
   readonly status?: readonly ExpectationStatus[]
   readonly muxedId?: bigint
-  /** Return expectations with `seq` greater than this; for paging in creation order. */
+  /** Match expectations carrying this exact requested memo (type + value). */
+  readonly memo?: Memo
+  /** Return expectations with `seq` greater than this (or less than this when `order` is `'desc'`). */
   readonly afterSeq?: number
+  readonly order?: 'asc' | 'desc'
   readonly limit?: number
 }
 
 export interface AllocationQuery {
+  readonly id?: string
+  readonly includeReversed?: boolean
   readonly tenantId: string
   readonly movementId?: string
   readonly movementIds?: readonly string[]
@@ -145,8 +196,9 @@ export interface ExceptionQuery {
   readonly movementIds?: readonly string[]
   readonly expectationId?: string
   readonly expectationIds?: readonly string[]
-  /** Return exceptions with `seq` greater than this; for paging in opening order. */
+  /** Return exceptions with `seq` greater than this (or less than this when `order` is `'desc'`). */
   readonly afterSeq?: number
+  readonly order?: 'asc' | 'desc'
   readonly limit?: number
 }
 
@@ -156,6 +208,18 @@ export interface MovementConflict {
   readonly incoming: NewMovement
 }
 
+export interface SourceRecord {
+  readonly tenantId: string
+  readonly network: string
+  readonly kind: 'effect' | 'operation' | 'transaction'
+  readonly id: string
+  readonly digest: string
+  readonly json: import('../model/index.js').Json
+  readonly firstSeenAt: Date
+}
+
+export interface MovementSourceRecord extends SourceRecord { readonly movementId: string }
+
 export interface InsertMovementsResult {
   /** Newly recorded movements, in ingest order. */
   readonly inserted: readonly Movement[]
@@ -163,8 +227,9 @@ export interface InsertMovementsResult {
   readonly duplicates: readonly Movement[]
   /**
    * Re-deliveries that disagree with the recorded facts. The recorded row is
-   * left untouched; the caller decides whether this is a source correction
-   * (bump `revision` via reingest) or a `SOURCE_GAP_DETECTED` exception.
+   * left untouched; the caller decides whether to record a
+   * `SOURCE_GAP_DETECTED` exception. Reingest reports changed facts but does
+   * not rewrite movements or their journal entries.
    */
   readonly conflicts: readonly MovementConflict[]
 }
@@ -181,6 +246,27 @@ export interface JournalPeriod {
   readonly through: Date
   readonly note: string | null
   readonly closedAt: Date
+}
+
+/**
+ * One action from the append-only period history: a close or a reopen, as it
+ * was recorded. Closes may carry a note and, when blockers were accepted, the
+ * acceptance reason and the blocker counts the close ran with.
+ */
+export interface JournalPeriodAction {
+  readonly tenantId: string
+  readonly action: 'close' | 'reopen'
+  /** The close's inclusive upper bound; `null` for a reopen. */
+  readonly through: Date | null
+  /** A free-text close note; `null` when absent. */
+  readonly note: string | null
+  /** A reopen's reason; `null` for closes. */
+  readonly reason: string | null
+  /** Why blockers were accepted at close time; `null` when the close ran clean or pre-dates this field. */
+  readonly acceptedOpen: string | null
+  /** Blocker counts recorded with the close; empty for clean closes and reopens. */
+  readonly blockerCounts: Readonly<Record<string, number>>
+  readonly at: Date
 }
 
 /** An immutable return of money to its original credit, in that credit's asset. */
@@ -242,6 +328,12 @@ export interface ApiKeyRow {
   readonly createdAt: Date
   readonly revokedAt: Date | null
   readonly lastUsedAt: Date | null
+  /** From this instant the key is refused, as a wrong key is. Null: it never expires. */
+  readonly expiresAt: Date | null
+  /** Requests a minute this key may send; null uses the server's default. */
+  readonly ratePerMinute: number | null
+  /** The id of the key that replaced this one in a rotation, or null. */
+  readonly replacedBy: string | null
 }
 
 export interface NewApiKeyRow {
@@ -251,14 +343,72 @@ export interface NewApiKeyRow {
   readonly digest: string
   readonly scopes: readonly string[]
   readonly createdAt: Date
+  readonly expiresAt?: Date | null
+  /** A positive whole number, or null for the server's default. */
+  readonly ratePerMinute?: number | null
 }
 
-/** An account the tenant's worker syncs: from the config file (`config`) or added through the API. */
+export type ApiWritePhase = 'started' | 'finished'
+
+export interface NewApiWriteRow {
+  readonly requestId: string
+  readonly phase: ApiWritePhase
+  readonly tenantId: string
+  readonly occurredAt: Date
+  readonly keyId: string
+  readonly keyLabel: string | null
+  readonly method: 'POST' | 'DELETE'
+  readonly operationId: string
+  readonly subjectId: string | null
+  readonly bodySha256: string | null
+  readonly statusCode: number | null
+  readonly problemCode: string | null
+}
+
+export interface ApiWriteRow extends NewApiWriteRow {
+  readonly seq: number
+}
+
+export interface ApiWriteAuditEntry {
+  readonly seq: number
+  readonly requestId: string
+  readonly tenantId: string
+  readonly startedAt: Date
+  readonly finishedAt: Date | null
+  readonly keyId: string
+  readonly keyLabel: string | null
+  readonly method: 'POST' | 'DELETE'
+  readonly operationId: string
+  readonly subjectId: string | null
+  readonly bodySha256: string | null
+  readonly statusCode: number | null
+  readonly problemCode: string | null
+}
+
+export interface ApiWriteQuery {
+  readonly tenantId: string
+  readonly keyId?: string
+  readonly subjectId?: string
+  readonly operationId?: string
+  readonly from?: Date
+  readonly to?: Date
+  readonly afterSeq?: number
+  readonly order?: 'asc' | 'desc'
+  readonly limit?: number
+}
+
+/** An account the tenant's worker syncs: from `config`, `api`, or sponsor `discovered`. */
 export interface WatchedAccountRow {
   readonly tenantId: string
   readonly account: string
-  readonly source: 'config' | 'api'
+  readonly source: 'config' | 'api' | 'discovered'
   readonly addedAt: Date
+}
+
+export interface WalletLimitQuery {
+  readonly tenantId: string
+  readonly account?: string
+  readonly asset?: AssetId
 }
 
 /**
@@ -279,8 +429,47 @@ export interface SyncStateRow {
   readonly lastErrorAt: Date | null
 }
 
+/** The chain a network label is pinned to (#167). Shared by all tenants. */
+export interface NetworkPin {
+  readonly label: string
+  readonly passphrase: string
+  readonly pinnedAt: Date
+}
+
 /** Read access. Every lookup is scoped by tenant; ids from another tenant read as absent. */
+/** Issue #246: Webhook retry state */
+export interface WebhookRetryState {
+  readonly tenantId: string
+  readonly consumer: string
+  readonly consecutiveFailures: number
+  readonly nextAttemptAt: Date
+  readonly lastFailureReason?: string
+}
+
+/** Issue #246: Parked event */
+export interface ParkedEvent {
+  readonly id: string
+  readonly tenantId: string
+  readonly consumer: string
+  readonly eventSeq: number
+  readonly parkedAt: Date
+  readonly parkedReason: string
+  readonly refusalCount: number
+}
+
+/** Issue #249: Idempotency key */
+export interface IdempotencyKey {
+  readonly id: string
+  readonly tenantId: string
+  readonly fingerprint: string
+  readonly statusCode: number
+  readonly responseBody: string
+  readonly createdAt: Date
+  readonly expiresAt: Date
+}
+
 export interface StoreReader extends JournalReader {
+  listMovementSourceRecords(tenantId: string, movementId: string): Promise<SourceRecord[]>
   /** Read the private rematch position and latest invoice event in one round trip. */
   rematchWindow(key: CursorKey): Promise<{ position: number | null; latest: number; pruned: number }>
   getEntity(tenantId: string, id: string): Promise<Entity | null>
@@ -296,6 +485,10 @@ export interface StoreReader extends JournalReader {
   /** Every key, or only one tenant's, oldest first. Never returns a plain key. */
   listApiKeys(tenantId?: string): Promise<ApiKeyRow[]>
   listWatchedAccounts(tenantId: string): Promise<WatchedAccountRow[]>
+  listIgnoredDiscoveredAccounts(tenantId: string): Promise<string[]>
+  listDiscoveryRules(tenantId: string): Promise<DiscoveryRule[]>
+  getDiscoveryRule(tenantId: string, sponsor: string): Promise<DiscoveryRule | null>
+  listWalletLimits(query: WalletLimitQuery): Promise<WalletLimit[]>
   listSyncState(tenantId: string): Promise<SyncStateRow[]>
   listRefundLinks(query: RefundQuery): Promise<RefundLink[]>
   accrualGetMode(tenantId: string): Promise<boolean>
@@ -318,6 +511,13 @@ export interface StoreReader extends JournalReader {
   listMovementConfirmations(query: MovementConfirmationQuery): Promise<MovementConfirmation[]>
   getExpectation(tenantId: string, id: string): Promise<Expectation | null>
   getExpectationByReference(tenantId: string, reference: string): Promise<Expectation | null>
+  
+  /** Issue #246: Get webhook retry state for a consumer */
+  getWebhookRetryState(tenantId: string, consumer: string): Promise<WebhookRetryState | null>
+  /** Issue #246: List parked events for a consumer */
+  getParkedEvents(tenantId: string, consumer: string): Promise<ParkedEvent[]>
+  /** Issue #249: Get idempotency key by fingerprint */
+  getIdempotencyKey(tenantId: string, fingerprint: string): Promise<IdempotencyKey | null>
   /**
    * Find expectations indexed under a normalised reference key: the key is
    * compared with both the normalised `reference` and the normalised requested
@@ -339,6 +539,8 @@ export interface StoreReader extends JournalReader {
   getException(tenantId: string, id: string): Promise<ExceptionRecord | null>
   listExceptions(query: ExceptionQuery): Promise<ExceptionRecord[]>
   getJournalPeriod(tenantId: string): Promise<JournalPeriod | null>
+  /** Every close and reopen this tenant has recorded, oldest first, from the append-only history. */
+  listJournalPeriodHistory(tenantId: string): Promise<JournalPeriodAction[]>
   getCursor(key: CursorKey): Promise<string | null>
   /** The event log, in `seq` order. Events are written by the store itself; see `events.ts`. */
   listEvents(query: EventQuery): Promise<OutboxEvent[]>
@@ -354,6 +556,10 @@ export interface StoreReader extends JournalReader {
   listDeliveryConsumers(tenantId: string): Promise<string[]>
   /** Rewind audit records, newest first. */
   listRewinds(query: RewindQuery): Promise<Rewind[]>
+  /** The chain a network label is pinned to, shared by all tenants (#167), or null before its first sync. */
+  getNetwork(label: string): Promise<NetworkPin | null>
+  /** API write audit entries, joining started and finished rows per request. */
+  listApiWrites(query: ApiWriteQuery): Promise<ApiWriteAuditEntry[]>
 }
 
 /**
@@ -368,18 +574,42 @@ export interface StoreReader extends JournalReader {
  * default isolation level.
  */
 export interface StoreTx extends StoreReader, JournalTx {
+  /** Pin a network label to a chain. Does nothing when the label is already pinned. */
+  pinNetwork(pin: { readonly label: string; readonly passphrase: string }): Promise<void>
+  insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void>
   /** Lock the invoice before checking its state for a write. */
   getExpectation(tenantId: string, id: string, lock?: boolean): Promise<Expectation | null>
+  /** Lock the movement and invoice, mark the live allocation reversed and recompute invoice status. */
+  reverseAllocation(tenantId: string, allocationId: string, reason: string): Promise<Allocation>
   insertEntity(entity: NewEntity): Promise<Entity>
   assignAccountEntity(assignment: NewAccountEntity): Promise<AccountEntity>
   linkInternalTransfer(link: NewInternalTransferLink): Promise<InternalTransferLink>
   insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening>
   linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink>
-  postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void>
+  accrualSetMode(tenantId: string, active: boolean): Promise<void>
+  postAccrualExpectation(
+    expectationId: string,
+    tenantId: string,
+    direction: Direction,
+    amount: Money,
+    reference: string,
+  ): Promise<void>
   /** Lock the tenant's close state until this transaction ends, then return it. */
   lockJournalPeriod(tenantId: string): Promise<JournalPeriod | null>
-  /** Append a close action. The implementation acquires the tenant period lock. */
-  closeJournalPeriod(tenantId: string, through: Date, note: string | null): Promise<void>
+  /**
+   * Append a close action. The implementation acquires the tenant period lock.
+   * Refuses `journal_period_backwards` when a close is already active at or
+   * past `through`: reopen, which asks for a reason, is the way back.
+   * `acceptedOpen` records why blockers were accepted, with their counts in
+   * `blockerCounts`.
+   */
+  closeJournalPeriod(
+    tenantId: string,
+    through: Date,
+    note: string | null,
+    acceptedOpen?: string | null,
+    blockerCounts?: Readonly<Record<string, number>>,
+  ): Promise<void>
   /** Append a reopen action. The implementation acquires the tenant period lock. */
   reopenJournalPeriod(tenantId: string, reason: string): Promise<void>
 
@@ -414,13 +644,26 @@ export interface StoreTx extends StoreReader, JournalTx {
    * with `NotFoundError` for an unknown id.
    */
   revokeApiKey(id: string, at: Date): Promise<ApiKeyRow>
+  /**
+   * Record that `replacedBy` replaced key `id` in a rotation, and make `id`
+   * expire at `expiresAt`, or at its own expiry if that is earlier. Fails with
+   * `NotFoundError` for an unknown id.
+   */
+  replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow>
   /** Record that each key was used at its time, keeping the latest per key. Unknown ids are ignored. */
   recordApiKeyUse(uses: readonly { readonly id: string; readonly at: Date }[]): Promise<void>
+  /** Append one API write audit row (`started` or `finished`). */
+  insertApiWrite(row: NewApiWriteRow): Promise<ApiWriteRow>
 
   /** Add a watched account. Idempotent: an account already watched keeps its original row. */
   addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow>
   /** Stop watching an account. Returns false if it was not watched. Its movements and cursor stay. */
   removeWatchedAccount(tenantId: string, account: string): Promise<boolean>
+  addDiscoveryRule(rule: NewDiscoveryRule): Promise<DiscoveryRule>
+  removeDiscoveryRule(tenantId: string, sponsor: string): Promise<boolean>
+  recordDiscoveryRun(tenantId: string, sponsor: string, result: { readonly at: Date; readonly count: number; readonly error: string | null }): Promise<DiscoveryRule | null>
+  setWalletLimit(limit: NewWalletLimit): Promise<WalletLimit>
+  removeWalletLimit(tenantId: string, account: string, asset: AssetId): Promise<boolean>
   /** Insert or replace the sync state for one (tenant, network, source, account). */
   recordSyncState(state: SyncStateRow): Promise<void>
 
@@ -506,23 +749,50 @@ export interface StoreTx extends StoreReader, JournalTx {
    * does not have.
    */
   recordMovementConfirmation(confirmation: NewMovementConfirmation): Promise<MovementConfirmation>
+  
+  /** Issue #246: Set webhook retry state for a consumer */
+  setWebhookRetryState(tenantId: string, consumer: string, state: WebhookRetryState): Promise<void>
+  /** Issue #246: Clear webhook retry state for a consumer */
+  clearWebhookRetryState(tenantId: string, consumer: string): Promise<void>
+  /** Issue #246: Park an event that keeps failing */
+  parkEvent(tenantId: string, consumer: string, eventSeq: number, reason: string): Promise<ParkedEvent>
+  /** Issue #246: Unpark an event to retry it */
+  unparkEvent(tenantId: string, consumer: string, eventSeq: number): Promise<void>
+  /** Issue #246: Clear parked events before a sequence */
+  clearParkedEventsBeforeSeq(tenantId: string, consumer: string, seq: number): Promise<void>
+  
+  /** Issue #249: Store an idempotency key with response */
+  setIdempotencyKey(key: IdempotencyKey): Promise<void>
+  /** Issue #249: Clean up expired idempotency keys */
+  pruneIdempotencyKeys(before: Date): Promise<number>
 }
 
 export interface JournalQuery {
   readonly tenantId: string
+  readonly entryId?: string
   readonly movementId?: string
+  readonly expectationId?: string
+  readonly reversesEntryId?: string
   /** Restrict to entries attached to any of these movements. */
   readonly movementIds?: readonly string[]
   /** Filter lines to this account code (matches any entry that has at least one line on this account). */
   readonly account?: string
   /** Filter entries with at least one line on this entity. */
   readonly entityId?: string
-  /** Entries with `seq` greater than this, for paging in posting order. */
+  /** Entries with `seq` greater than this (or less than this when `order` is `'desc'`). */
   readonly afterSeq?: number
+  readonly order?: 'asc' | 'desc'
   /** Effective on or after this instant. */
   readonly effectiveFrom?: Date
   /** Effective strictly before this instant. */
   readonly effectiveBefore?: Date
+  /**
+   * Posted strictly before this instant (filters by `postedAt`).
+   * Use this to reproduce a report as it was first seen: pass `knownAt + 1ms`
+   * so that only entries the system had already written at `knownAt` are
+   * included, regardless of when their effective date falls.
+   */
+  readonly postedBefore?: Date
   readonly limit?: number
 }
 
@@ -552,6 +822,9 @@ export interface Store extends StoreReader {
    */
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T>
   close(): Promise<void>
+  
+  /** Issue #248: Watch for new events (optional, not all stores support it) */
+  watchEvents?(listener: (tenantId: string, seq: number) => void): () => void
   /** The last journal seq exported to this destination: the newest batch's `lastSeq`, or null. */
   exportGetMark(tenantId: string, destination: string): Promise<string | null>
   /**
@@ -615,6 +888,7 @@ export interface MigratableStore extends Store {
 }
 
 export type ConstraintName =
+  | 'allocation_reversal'
   | 'allocation_unique'
   | 'allocation_asset'
   | 'allocation_direction'
@@ -643,14 +917,18 @@ export type ConstraintName =
   | 'internal_transfer_invalid'
   | 'internal_transfer_duplicate'
   | 'journal_manual_slot'
+  | 'journal_already_reversed'
   | 'journal_unbalanced'
   | 'journal_posting_conflict'
   | 'journal_cash_mismatch'
   | 'journal_asset'
   | 'journal_period_closed'
   | 'journal_period_not_closed'
+  | 'journal_period_backwards'
+  | 'journal_period_has_blockers'
   | 'journal_cash_without_movement'
   | 'api_key_digest_unique'
+  | 'source_record_movement'
 
 export class StoreError extends Error {
   constructor(
@@ -664,7 +942,7 @@ export class StoreError extends Error {
 
 export class NotFoundError extends StoreError {
   constructor(
-    public readonly entity: 'movement' | 'expectation' | 'exception' | 'account_opening' | 'entity' | 'account_entity' | 'internal_transfer_link' | 'api_key' | 'claimable_balance',
+    public readonly entity: 'allocation' | 'movement' | 'expectation' | 'exception' | 'account_opening' | 'entity' | 'account_entity' | 'internal_transfer_link' | 'api_key' | 'journal_entry' | 'claimable_balance',
     public readonly id: string,
   ) {
     super('NOT_FOUND', `${entity} ${id} not found`)

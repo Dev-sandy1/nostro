@@ -18,7 +18,7 @@ Every journal line carries a closed **role** (`cash`, `issued`, `receivable`, `p
 `customer_credit`, `unapplied`, `unexplained`, `network_fees`, `uncategorized_income`,
 `uncategorized_expense`), and a chart of accounts maps roles to account codes.
 
-For each decided movement nostro computes how it *should* be accounted for, compares that with what is
+For each decided movement nostro computes how it _should_ be accounted for, compares that with what is
 already posted per (role, asset, expectation), and posts only the difference:
 
 - **initial** — the first entry, including the cash leg, dated when the money moved;
@@ -28,6 +28,16 @@ already posted per (role, asset, expectation), and posts only the difference:
 Entries are append-only (PostgreSQL and SQLite refuse UPDATE and DELETE). Each balances per asset
 (I3). Posting numbers per movement are a compare-and-set. A movement's cash leg can only ever net to
 zero or exactly its amount, which keeps the journal's cash tied to the chain (I2).
+
+## Addendum — expectation accruals
+
+When a tenant enables accrual mode, the store computes the desired accrual balance from each
+expectation and posts only the difference. Accrual entries use a separate expectation link and
+posting sequence; incoming expectations debit `receivable` and credit `uncategorized_income`, while
+outgoing expectations debit `uncategorized_expense` and credit `payable`. Open and settled
+expectations accrue their full face amount; cancelled expectations accrue zero. Creation uses the
+expectation's creation date, later changes use their update date, and a closed period moves the
+posting to its first open instant. Disabling the mode does not reverse existing accruals.
 
 ## Consequences
 

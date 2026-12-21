@@ -18,6 +18,9 @@ export interface MovementRow {
   asset: string
   decimals: number
   amount: string
+  counter_asset: string | null
+  counter_decimals: number | null
+  counter_amount: string | null
   counterparty: string | null
   muxed_id: string | null
   memo_type: Memo['type'] | null
@@ -242,6 +245,8 @@ export interface ExpectationRow {
 }
 
 export interface AllocationRow {
+  reversed_at: Date | null
+  reversal_reason: string | null
   id: string
   tenant_id: string
   movement_id: string
@@ -288,7 +293,10 @@ function memoOf(row: Pick<MovementRow, 'memo_type' | 'memo_value' | 'memo_text'>
     case null:
       return null
     case 'text':
-      return Object.freeze({ type: 'text', value: (row.memo_text ?? Buffer.alloc(0)).toString('utf8') })
+      return Object.freeze({
+        type: 'text',
+        value: (row.memo_text ?? Buffer.alloc(0)).toString('utf8'),
+      })
     case 'id':
       return Object.freeze({ type: 'id', value: BigInt(row.memo_value!) })
     default:
@@ -440,6 +448,10 @@ export function toMovement(r: MovementRow): Movement {
     direction: r.direction,
     kind: r.kind,
     amount: money(r.amount, r.asset, r.decimals),
+    counterAmount:
+      r.counter_asset !== null && r.counter_decimals !== null && r.counter_amount !== null
+        ? money(r.counter_amount, r.counter_asset, r.counter_decimals)
+        : null,
     counterparty: r.counterparty,
     muxedId: r.muxed_id === null ? null : BigInt(r.muxed_id),
     memo: memoOf(r),
@@ -487,6 +499,7 @@ export function toAllocation(r: AllocationRow): Allocation {
     movementId: r.movement_id,
     expectationId: r.expectation_id,
     amount: money(r.amount, r.asset, r.decimals),
+    ...(r.reversed_at == null ? {} : { reversedAt: r.reversed_at, reversalReason: r.reversal_reason as string }),
     strategy: r.strategy,
     score: r.score,
     decision: r.decision == null ? null : JSON.parse(r.decision) as DecisionSnapshot,
@@ -518,6 +531,8 @@ export interface JournalEntryRow {
   seq: string
   tenant_id: string
   movement_id: string | null
+  expectation_id: string | null
+  reverses_entry_id: string | null
   posting_no: number | null
   kind: JournalEntry['kind']
   effective_at: Date
@@ -530,6 +545,7 @@ export interface JournalLineRow {
   line_no: number
   account: string
   entity_id: string | null
+  dimensions: Record<string, string> | string | null
   role: JournalLine['role']
   side: JournalLine['side']
   asset: string
@@ -545,6 +561,8 @@ export function toJournalEntry(r: JournalEntryRow, lines: readonly JournalLineRo
     tenantId: r.tenant_id,
     seq: Number(r.seq),
     movementId: r.movement_id,
+    expectationId: r.expectation_id,
+    reversesEntryId: r.reverses_entry_id,
     postingNo: r.posting_no,
     kind: r.kind,
     effectiveAt: r.effective_at,
@@ -555,6 +573,7 @@ export function toJournalEntry(r: JournalEntryRow, lines: readonly JournalLineRo
         Object.freeze({
           account: l.account,
           entityId: l.entity_id,
+          dimensions: typeof l.dimensions === 'string' ? JSON.parse(l.dimensions) : (l.dimensions ?? null),
           role: l.role,
           side: l.side,
           amount: money(l.amount, l.asset, l.decimals),

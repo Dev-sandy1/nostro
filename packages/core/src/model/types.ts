@@ -156,6 +156,8 @@ export interface Movement {
   readonly kind: MovementKind
   /** Always positive; the sign lives in `direction`. */
   readonly amount: Money
+  /** The other side's asset and amount in a path payment, when asset or amount differs. */
+  readonly counterAmount: Money | null
   /** The other side of the movement, when there is one (fees have none). */
   readonly counterparty: string | null
   /** The uint64 id of a muxed (`M...`) destination or source, when present. */
@@ -185,6 +187,7 @@ export interface NewMovement {
   readonly direction: Direction
   readonly kind: MovementKind
   readonly amount: Money
+  readonly counterAmount?: Money | null
   readonly counterparty?: string | null
   readonly muxedId?: bigint | null
   readonly memo?: Memo | null
@@ -298,6 +301,8 @@ export interface ExpectationChanges {
 }
 
 export interface Allocation {
+  readonly reversedAt?: Date | null
+  readonly reversalReason?: string | null
   readonly id: string
   readonly tenantId: string
   readonly movementId: string
@@ -366,6 +371,7 @@ export type ExceptionCode =
   | 'BALANCE_ATTESTATION_FAILED'
   | 'SOURCE_GAP_DETECTED'
   | 'ENRICHMENT_MISSING'
+  | 'WALLET_PROBLEM'
 
 export const EXCEPTION_CODES: readonly ExceptionCode[] = [
   'UNMATCHED_NO_CANDIDATE',
@@ -385,6 +391,7 @@ export const EXCEPTION_CODES: readonly ExceptionCode[] = [
   'BALANCE_ATTESTATION_FAILED',
   'SOURCE_GAP_DETECTED',
   'ENRICHMENT_MISSING',
+  'WALLET_PROBLEM',
 ]
 
 export type ExceptionStatus = 'open' | 'resolved' | 'dismissed'
@@ -530,13 +537,23 @@ export type Side = 'debit' | 'credit'
  * `correction`: changes the cash leg itself (a source correction).
  * `manual`: a manual entry not tied to a movement (or a manual adjustment), cash untouched.
  */
-export type JournalEntryKind = 'initial' | 'reclass' | 'correction' | 'conversion' | 'manual' | 'opening'
+export type JournalEntryKind = 'initial' | 'reclass' | 'correction' | 'conversion' | 'manual' | 'opening' | 'accrual'
 
-export const JOURNAL_ENTRY_KINDS: readonly JournalEntryKind[] = ['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening']
+export const JOURNAL_ENTRY_KINDS: readonly JournalEntryKind[] = [
+  'initial',
+  'reclass',
+  'correction',
+  'conversion',
+  'manual',
+  'opening',
+  'accrual',
+]
 
 export interface JournalLine {
   readonly account: string
   readonly entityId?: string | null
+  /** A copy of the linked expectation's metadata at posting time (issue #217). */
+  readonly dimensions?: Readonly<Record<string, string>> | null
   readonly role: LineRole
   readonly side: Side
   /** Always positive; the direction lives in `side`. */
@@ -556,6 +573,10 @@ export interface JournalEntry {
   readonly seq: number
   /** The movement this entry accounts for; `null` for a manual entry. */
   readonly movementId: string | null
+  /** The expectation this entry accrues; `null` for other entries. */
+  readonly expectationId: string | null
+  /** The manual entry this entry reverses; `null` for other entries. */
+  readonly reversesEntryId: string | null
   /** 1 for a movement's first entry, then 2, 3, ...; `null` without a movement. */
   readonly postingNo: number | null
   readonly kind: JournalEntryKind
@@ -570,6 +591,8 @@ export interface JournalEntry {
 export interface NewJournalLine {
   readonly account: string
   readonly entityId?: string | null
+  /** Copied from the linked expectation at posting time; stores may fill it in. */
+  readonly dimensions?: Readonly<Record<string, string>> | null
   readonly role: LineRole
   readonly side: Side
   readonly amount: Money
@@ -581,6 +604,8 @@ export interface NewJournalLine {
 export interface NewJournalEntry {
   readonly tenantId: string
   readonly movementId?: string | null
+  readonly expectationId?: string | null
+  readonly reversesEntryId?: string | null
   readonly postingNo?: number | null
   readonly kind: JournalEntryKind
   /** Defaults to the store's clock. */
@@ -831,4 +856,43 @@ export interface ScheduleQuery {
   readonly tenantId: string
   readonly activeOnly?: boolean
   readonly limit?: number
+}
+
+export type WalletProblemKind = 'frozen' | 'no_trustline' | 'closed' | 'low_balance' | 'high_balance'
+
+export interface WalletLimit {
+  readonly id: string
+  readonly tenantId: string
+  readonly account: string
+  readonly asset: AssetId
+  readonly minAmount: Money | null
+  readonly maxAmount: Money | null
+  readonly createdAt: Date
+  readonly updatedAt: Date
+}
+
+export interface NewWalletLimit {
+  readonly tenantId: string
+  readonly account: string
+  readonly asset: AssetId
+  readonly minAmount?: Money | null
+  readonly maxAmount?: Money | null
+}
+
+export interface DiscoveryRule {
+  readonly id: string
+  readonly tenantId: string
+  readonly sponsor: string
+  readonly maxAccounts: number
+  readonly lastRunAt: Date | null
+  readonly lastCount: number | null
+  readonly lastError: string | null
+  readonly createdAt: Date
+  readonly updatedAt: Date
+}
+
+export interface NewDiscoveryRule {
+  readonly tenantId: string
+  readonly sponsor: string
+  readonly maxAccounts?: number
 }

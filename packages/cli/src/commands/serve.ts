@@ -4,11 +4,15 @@ import type { AddressInfo } from 'node:net'
 import { resolve } from 'node:path'
 import type { ConfirmAboveRule, HorizonRateLimit, MovementConfirmer, MovementSource, Store } from '@nostro-labs/nostro'
 import {
+  DEFAULT_DISCOVERY_INTERVAL_SECONDS,
+  DEFAULT_WALLET_CHECK_INTERVAL_SECONDS,
   HorizonClient,
   HorizonMovementConfirmer,
   StreamWatcher,
   assertIndependentHorizons,
+  checkAllWallets,
   deliverUntilDone,
+  discoverAllRules,
   generateExpectations,
   parseConfirmAbove,
   refreshClaimableBalances,
@@ -146,12 +150,18 @@ Options:
   --port <n>          Port to listen on (env NOSTRO_PORT; default 8080; 0 picks a free one)
   --host <address>    Address to listen on (env NOSTRO_HOST; default 127.0.0.1; 0.0.0.0 in a container)
   --keys-file <file>  API keys, one tenant:key (or tenant[scope,...]:key) per line
+  --api-rate <n>      Requests a minute each API key may send (default 600; 0 turns the default off).
+                      A key created with "nostro keys create --rate <n>" uses its own rate instead;
+                      keys from NOSTRO_API_KEYS or --keys-file use this one. Over the limit is 429 with
+                      Retry-After. Each serve process counts on its own: two behind one load balancer
+                      let a key through at up to twice its rate
   --config <file>     Every tenant to serve, as JSON (see above)
   --interval <s>      Seconds between sync rounds, per tenant (default 30)
   --delivery-interval <s>  Seconds between delivery rounds, per tenant (default 5)
   --concurrency <n>   Rounds that may run at once across all tenants (default 4, 1 to 64)
   --shutdown-timeout <s>   Seconds to wait for rounds in progress on Ctrl-C (default 30; 0 does not wait)
   --sse               Enable Horizon SSE streams to wake a tenant's sync round early (off by default; ADR 0005)
+  --keep-source-records Retain raw Horizon inputs (about 320 MB per 100,000 movements)
   --webhook-url <url> Deliver events here (env NOSTRO_WEBHOOK_URL); the secret comes only from
                       NOSTRO_WEBHOOK_SECRET
   --confirm-horizon <url>      Second Horizon to confirm large credits before settling
@@ -177,6 +187,7 @@ SSE accelerator (--sse):
     port: { type: 'string' },
     host: { type: 'string' },
     'keys-file': { type: 'string' },
+    'api-rate': { type: 'string' },
     config: { type: 'string' },
     profile: { type: 'string' },
     api: { type: 'string' },
@@ -185,6 +196,7 @@ SSE accelerator (--sse):
     concurrency: { type: 'string' },
     'shutdown-timeout': { type: 'string' },
     sse: { type: 'boolean' },
+    'keep-source-records': { type: 'boolean' },
     'webhook-url': { type: 'string' },
     'confirm-horizon': { type: 'string' },
     'confirm-above': { type: 'string', multiple: true },
@@ -206,8 +218,10 @@ SSE accelerator (--sse):
     const interval = numberSetting('interval', args, io, 30, 1, 86_400).value
     const deliveryInterval = integer(args, 'delivery-interval', 5, 1, 86_400)
     const concurrency = integer(args, 'concurrency', 4, 1, 64)
+    const apiRate = integer(args, 'api-rate', 600, 0, 1_000_000)
     const shutdownTimeout = integer(args, 'shutdown-timeout', 30, 0, 86_400)
     const useSse = flag(args, 'sse')
+    const keepSourceRecords = flag(args, 'keep-source-records')
     const plans = tenantPlans(args, io)
     const rate = rateLimit(args)
     const confirmUrl = string(args, 'confirm-horizon')
@@ -263,7 +277,7 @@ SSE accelerator (--sse):
         }
       }
       const roundManager = new RoundManager()
-      const app = createServer({ store, authenticate, roundRunner: roundManager })
+      const app = createServer({ store, authenticate, roundRunner: roundManager, rateLimit: { perMinute: apiRate } })
       await app.listen({ port, host })
       // Fastify reports one loopback address even when bound to every interface; say what was asked for.
       const bound = (app.server.address() as AddressInfo).port
@@ -280,7 +294,7 @@ SSE accelerator (--sse):
         await write(io.stdout, 'No accounts to watch and no webhook: serving the API only.\n')
         await stopped(io.signal)
       } else {
-        await runTenants({ store, plans, interval, deliveryInterval, concurrency, shutdownTimeout, useSse, rate, roundManager, io, args, ...(confirmClient === undefined ? {} : { confirmClient, confirmAbove }) })
+        await runTenants({ store, plans, interval, deliveryInterval, concurrency, shutdownTimeout, useSse, keepSourceRecords, rate, roundManager, io, args, ...(confirmClient === undefined ? {} : { confirmClient, confirmAbove }) })
       }
       await app.close()
       await write(io.stdout, 'Stopped.\n')
@@ -301,6 +315,7 @@ interface RunOptions {
   readonly concurrency: number
   readonly shutdownTimeout: number
   readonly useSse: boolean
+  readonly keepSourceRecords: boolean
   readonly rate: HorizonRateLimit | undefined
   readonly roundManager: RoundManager
   readonly io: Io
@@ -323,23 +338,15 @@ async function runTenants(o: RunOptions): Promise<void> {
   const { store, io } = o
   const limiter = new Limiter(o.concurrency)
   // One client per Horizon, shared by the tenants that use it, so --rate-limit is one budget per Horizon.
-  const sourcesByHorizon = new Map<string, MovementSource[]>()
-  const clientsByHorizon = new Map<string, HorizonClient>()
-  const clientFor = (net: Network) => {
-    let client = clientsByHorizon.get(net.horizon)
-    if (client === undefined) {
-      client = horizonClient(net, io, o.rate)
-      clientsByHorizon.set(net.horizon, client)
+  const sourcesByHorizon = new Map<string, { client: HorizonClient; sources: MovementSource[] }>()
+  const horizonFor = (net: Network) => {
+    let entry = sourcesByHorizon.get(net.horizon)
+    if (entry === undefined) {
+      const client = horizonClient(net, io, o.rate)
+      entry = { client, sources: movementSources(client, net, o.args, io) }
+      sourcesByHorizon.set(net.horizon, entry)
     }
-    return client
-  }
-  const sourcesFor = (net: Network) => {
-    let sources = sourcesByHorizon.get(net.horizon)
-    if (sources === undefined) {
-      sources = movementSources(clientFor(net), net, o.args, io)
-      sourcesByHorizon.set(net.horizon, sources)
-    }
-    return sources
+    return entry
   }
 
   // The configured accounts seed the watch list; accounts added over the API join it on the next round.
@@ -389,10 +396,11 @@ async function runTenants(o: RunOptions): Promise<void> {
                 store,
                 plan,
                 plan.network,
-                clientFor(plan.network),
-                sourcesFor(plan.network),
+                horizonFor(plan.network).client,
+                horizonFor(plan.network).sources,
                 io,
                 activeRound?.account,
+                o.keepSourceRecords,
                 o.confirmClient === undefined || o.confirmAbove === undefined
                   ? undefined
                   : {
@@ -415,6 +423,35 @@ async function runTenants(o: RunOptions): Promise<void> {
     })
     loops.push(sync)
     o.roundManager.registerTenant(id, () => sync.wake())
+
+    if (plan.network !== null) {
+      const net = plan.network
+      const discoveryLoop = startLoop({
+        everySeconds: DEFAULT_DISCOVERY_INTERVAL_SECONDS,
+        signal: io.signal,
+        step: () =>
+          limiter.run(async () => {
+            const reports = await discoverAllRules({ store, client: horizonFor(net).client, tenantId: id })
+            const added = reports.reduce((sum, r) => sum + r.discovered, 0)
+            if (added > 0) await line(io.stdout, id, `Discovered ${added} sponsored account(s).`)
+          }),
+        onError: (err) => void warn(`Sponsor discovery failed: ${clean((err as Error).message)}`),
+      })
+      loops.push(discoveryLoop)
+
+      const walletCheckLoop = startLoop({
+        everySeconds: DEFAULT_WALLET_CHECK_INTERVAL_SECONDS,
+        signal: io.signal,
+        step: () =>
+          limiter.run(async () => {
+            const reports = await checkAllWallets({ store, client: horizonFor(net).client, tenantId: id })
+            const changed = reports.some((r) => r.opened.length > 0 || r.resolved.length > 0)
+            if (changed) delivery?.wake()
+          }),
+        onError: (err) => void warn(`Wallet check failed: ${clean((err as Error).message)}`),
+      })
+      loops.push(walletCheckLoop)
+    }
 
     if (o.useSse && plan.network !== null) {
       await line(io.stdout, id, `SSE accelerator enabled on ${plan.network.horizon}.`)
@@ -462,12 +499,13 @@ async function syncRound(
   sources: readonly MovementSource[],
   io: Io,
   targetAccount?: string | null,
+  keepSourceRecords = false,
   confirm?: { readonly confirmer: MovementConfirmer; readonly confirmAbove: readonly ConfirmAboveRule[]; readonly network: string },
 ): Promise<RoundSummary> {
   const id = plan.id
   const watched = (await store.listWatchedAccounts(id)).map((w) => w.account)
   const accounts = targetAccount ? [targetAccount] : watched
-  const streams = accounts.length === 0 ? [] : await syncAll({ store, tenantId: id, accounts, sources: [...sources] })
+  const streams = accounts.length === 0 ? [] : await syncAll({ store, tenantId: id, accounts, sources: [...sources], sourceRecords: keepSourceRecords })
   if (streams.length > 0) await recordSync(store, id, net, streams)
   for (const account of accounts) {
     await refreshClaimableBalances({ store, tenantId: id, network: net.name, account, client })

@@ -106,6 +106,10 @@ the server instead.
 
 - `getExpectation(id)` and `getExpectationByReference({ reference })` return
   `{ expectation, allocations }`.
+- `getPaymentRequest(id, { network })` returns `{ expectationId, reference,
+  network, account, muxedAddress, memo, amount, asset, uri, warnings }`: what
+  to put on an invoice so the payment settles it. `uri` is an unsigned SEP-7
+  `web+stellar:pay` link, `null` for a contract token.
 - `getMovement(id)` returns `{ movement, allocations, exceptions, journal,
   refunds, decision }`.
 - `getException(id)` returns `{ exception, movement, expectation }`.
