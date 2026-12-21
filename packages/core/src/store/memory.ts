@@ -196,6 +196,12 @@ interface State {
     readonly blockerCounts: Readonly<Record<string, number>>
     readonly at: Date
   }[]
+  /** Issue #246: (tenant, consumer) → retry state */
+  readonly webhookRetryStates: Map<string, import('./store.js').WebhookRetryState>
+  /** Issue #246: id → parked event */
+  readonly parkedEvents: Map<string, import('./store.js').ParkedEvent>
+  /** Issue #249: (tenant, fingerprint) → idempotency key */
+  readonly idempotencyKeys: Map<string, import('./store.js').IdempotencyKey>
 }
 
 function emptyState(): State {
@@ -236,7 +242,9 @@ function emptyState(): State {
     periodActions: [],
     refunds: new Map(),
     valuations: new Map(),
-    accrualModes: new Map(),
+    webhookRetryStates: new Map(),
+    parkedEvents: new Map(),
+    idempotencyKeys: new Map(),
   }
 }
 
@@ -279,7 +287,9 @@ function cloneState(s: State): State {
     periodActions: [...s.periodActions],
     refunds: new Map(s.refunds),
     valuations: new Map(s.valuations),
-    accrualModes: new Map(s.accrualModes),
+    webhookRetryStates: new Map(s.webhookRetryStates),
+    parkedEvents: new Map(s.parkedEvents),
+    idempotencyKeys: new Map(s.idempotencyKeys),
   }
 }
 
@@ -623,6 +633,27 @@ abstract class MemoryReader implements StoreReader {
       .filter((r) => r.tenantId === q.tenantId && (q.consumer === undefined || r.consumer === q.consumer))
       .sort((a, b) => b.seq - a.seq)
       .slice(0, q.limit ?? DELIVERY_ATTEMPT_LIMIT)
+  }
+
+  // Issue #246: Webhook retry state methods
+  async getWebhookRetryState(tenantId: string, consumer: string): Promise<import('./store.js').WebhookRetryState | null> {
+    this.check()
+    const state = this.snapshot().webhookRetryStates.get(key(tenantId, consumer))
+    return state ?? null
+  }
+
+  async getParkedEvents(tenantId: string, consumer: string): Promise<import('./store.js').ParkedEvent[]> {
+    this.check()
+    return [...this.snapshot().parkedEvents.values()]
+      .filter((e) => e.tenantId === tenantId && e.consumer === consumer)
+      .sort((a, b) => a.eventSeq - b.eventSeq)
+  }
+
+  // Issue #249: Idempotency key methods
+  async getIdempotencyKey(tenantId: string, fingerprint: string): Promise<import('./store.js').IdempotencyKey | null> {
+    this.check()
+    const ikey = this.snapshot().idempotencyKeys.get(key(tenantId, fingerprint))
+    return ikey ?? null
   }
 
   async getEntity(tenantId: string, id: string): Promise<Entity | null> {
@@ -1696,6 +1727,85 @@ class MemoryTx extends MemoryReader implements StoreTx {
       this.draft.valuations.set(k, v)
     }
   }
+
+  // Issue #246: Webhook retry state write methods
+  async setWebhookRetryState(tenantId: string, consumer: string, state: import('./store.js').WebhookRetryState): Promise<void> {
+    this.check()
+    const frozen = Object.freeze({
+      ...state,
+      nextAttemptAt: copyDate(state.nextAttemptAt),
+    })
+    this.draft.webhookRetryStates.set(key(tenantId, consumer), frozen)
+  }
+
+  async clearWebhookRetryState(tenantId: string, consumer: string): Promise<void> {
+    this.check()
+    this.draft.webhookRetryStates.delete(key(tenantId, consumer))
+  }
+
+  async parkEvent(tenantId: string, consumer: string, eventSeq: number, reason: string): Promise<import('./store.js').ParkedEvent> {
+    this.check()
+    const id = this.ids()
+    const parked: import('./store.js').ParkedEvent = Object.freeze({
+      id,
+      tenantId,
+      consumer,
+      eventSeq,
+      parkedAt: this.now(),
+      parkedReason: reason,
+      refusalCount: 1,
+    })
+    this.draft.parkedEvents.set(id, parked)
+    return parked
+  }
+
+  async unparkEvent(tenantId: string, consumer: string, eventSeq: number): Promise<void> {
+    this.check()
+    for (const [id, parked] of this.draft.parkedEvents) {
+      if (parked.tenantId === tenantId && parked.consumer === consumer && parked.eventSeq === eventSeq) {
+        this.draft.parkedEvents.delete(id)
+        return
+      }
+    }
+  }
+
+  async clearParkedEventsBeforeSeq(tenantId: string, consumer: string, seq: number): Promise<void> {
+    this.check()
+    const toDelete: string[] = []
+    for (const [id, parked] of this.draft.parkedEvents) {
+      if (parked.tenantId === tenantId && parked.consumer === consumer && parked.eventSeq < seq) {
+        toDelete.push(id)
+      }
+    }
+    for (const id of toDelete) {
+      this.draft.parkedEvents.delete(id)
+    }
+  }
+
+  // Issue #249: Idempotency key write methods
+  async setIdempotencyKey(ikey: import('./store.js').IdempotencyKey): Promise<void> {
+    this.check()
+    const frozen = Object.freeze({
+      ...ikey,
+      createdAt: copyDate(ikey.createdAt),
+      expiresAt: copyDate(ikey.expiresAt),
+    })
+    this.draft.idempotencyKeys.set(key(ikey.tenantId, ikey.fingerprint), frozen)
+  }
+
+  async pruneIdempotencyKeys(before: Date): Promise<number> {
+    this.check()
+    const toDelete: string[] = []
+    for (const [k, ikey] of this.draft.idempotencyKeys) {
+      if (ikey.expiresAt <= before) {
+        toDelete.push(k)
+      }
+    }
+    for (const k of toDelete) {
+      this.draft.idempotencyKeys.delete(k)
+    }
+    return toDelete.length
+  }
 }
 
 export class MemoryStore extends MemoryReader implements LoadableStore, TenantAdminStore {
@@ -1758,7 +1868,17 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
       const tx = new MemoryTx(cloneState(this.committed), this.ids, this.now)
       try {
         const result = await fn(tx)
+        const oldEventSeq = this.committed.eventSeq
         this.committed = tx.draft
+        // Issue #248: Notify listeners of new events after commit
+        if (tx.draft.eventSeq > oldEventSeq) {
+          // Find the events that were added in this transaction
+          for (const event of tx.draft.events.values()) {
+            if (event.seq > oldEventSeq) {
+              this.notifyEventListeners(event.tenantId, event.seq)
+            }
+          }
+        }
         return result
       } finally {
         tx.close()
@@ -2176,5 +2296,22 @@ export class MemoryStore extends MemoryReader implements LoadableStore, TenantAd
     return this.tenantRemovals.map((r) => ({ ...r, counts: { ...r.counts } }))
   }
 
-  async close(): Promise<void> {}
+  // Issue #248: Watch for new events
+  private eventListeners = new Set<(tenantId: string, seq: number) => void>()
+
+  watchEvents(listener: (tenantId: string, seq: number) => void): () => void {
+    this.eventListeners.add(listener)
+    return () => this.eventListeners.delete(listener)
+  }
+
+  private notifyEventListeners(tenantId: string, seq: number): void {
+    for (const listener of this.eventListeners) {
+      // Run listeners async to avoid blocking transaction
+      Promise.resolve().then(() => listener(tenantId, seq)).catch(() => {})
+    }
+  }
+
+  async close(): Promise<void> {
+    this.eventListeners.clear()
+  }
 }

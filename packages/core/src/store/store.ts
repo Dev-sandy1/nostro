@@ -386,6 +386,37 @@ export interface NetworkPin {
 }
 
 /** Read access. Every lookup is scoped by tenant; ids from another tenant read as absent. */
+/** Issue #246: Webhook retry state */
+export interface WebhookRetryState {
+  readonly tenantId: string
+  readonly consumer: string
+  readonly consecutiveFailures: number
+  readonly nextAttemptAt: Date
+  readonly lastFailureReason?: string
+}
+
+/** Issue #246: Parked event */
+export interface ParkedEvent {
+  readonly id: string
+  readonly tenantId: string
+  readonly consumer: string
+  readonly eventSeq: number
+  readonly parkedAt: Date
+  readonly parkedReason: string
+  readonly refusalCount: number
+}
+
+/** Issue #249: Idempotency key */
+export interface IdempotencyKey {
+  readonly id: string
+  readonly tenantId: string
+  readonly fingerprint: string
+  readonly statusCode: number
+  readonly responseBody: string
+  readonly createdAt: Date
+  readonly expiresAt: Date
+}
+
 export interface StoreReader extends JournalReader {
   listMovementSourceRecords(tenantId: string, movementId: string): Promise<SourceRecord[]>
   /** Read the private rematch position and latest invoice event in one round trip. */
@@ -410,6 +441,13 @@ export interface StoreReader extends JournalReader {
   listMovements(query: MovementQuery): Promise<Movement[]>
   getExpectation(tenantId: string, id: string): Promise<Expectation | null>
   getExpectationByReference(tenantId: string, reference: string): Promise<Expectation | null>
+  
+  /** Issue #246: Get webhook retry state for a consumer */
+  getWebhookRetryState(tenantId: string, consumer: string): Promise<WebhookRetryState | null>
+  /** Issue #246: List parked events for a consumer */
+  getParkedEvents(tenantId: string, consumer: string): Promise<ParkedEvent[]>
+  /** Issue #249: Get idempotency key by fingerprint */
+  getIdempotencyKey(tenantId: string, fingerprint: string): Promise<IdempotencyKey | null>
   /**
    * Find expectations indexed under a normalised reference key: the key is
    * compared with both the normalised `reference` and the normalised requested
@@ -596,6 +634,22 @@ export interface StoreTx extends StoreReader, JournalTx {
   /** Writes an `exception.resolved` or `exception.dismissed` event. */
   resolveException(tenantId: string, id: string, resolution: Resolution): Promise<ExceptionRecord>
   insertValuations(batch: readonly NewMovementValuation[]): Promise<void>
+  
+  /** Issue #246: Set webhook retry state for a consumer */
+  setWebhookRetryState(tenantId: string, consumer: string, state: WebhookRetryState): Promise<void>
+  /** Issue #246: Clear webhook retry state for a consumer */
+  clearWebhookRetryState(tenantId: string, consumer: string): Promise<void>
+  /** Issue #246: Park an event that keeps failing */
+  parkEvent(tenantId: string, consumer: string, eventSeq: number, reason: string): Promise<ParkedEvent>
+  /** Issue #246: Unpark an event to retry it */
+  unparkEvent(tenantId: string, consumer: string, eventSeq: number): Promise<void>
+  /** Issue #246: Clear parked events before a sequence */
+  clearParkedEventsBeforeSeq(tenantId: string, consumer: string, seq: number): Promise<void>
+  
+  /** Issue #249: Store an idempotency key with response */
+  setIdempotencyKey(key: IdempotencyKey): Promise<void>
+  /** Issue #249: Clean up expired idempotency keys */
+  pruneIdempotencyKeys(before: Date): Promise<number>
 }
 
 export interface JournalQuery {
@@ -650,6 +704,9 @@ export interface Store extends StoreReader {
    */
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T>
   close(): Promise<void>
+  
+  /** Issue #248: Watch for new events (optional, not all stores support it) */
+  watchEvents?(listener: (tenantId: string, seq: number) => void): () => void
   /** The last journal seq exported to this destination: the newest batch's `lastSeq`, or null. */
   exportGetMark(tenantId: string, destination: string): Promise<string | null>
   /**
