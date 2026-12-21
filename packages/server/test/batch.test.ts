@@ -4,7 +4,7 @@ import { apiKeys, createServer } from '../src/index.js'
 import { checkSchema } from '../src/validate.js'
 import { expectationBody } from '../src/schemas.js'
 
-const A = `G${'A'.repeat(55)}`
+const A = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
 const KEY = 'a'.repeat(64)
 const headers = { authorization: `Bearer ${KEY}` }
 const good = (reference: string, extra: object = {}) => ({ reference, account: A, amount: '1', ...extra })

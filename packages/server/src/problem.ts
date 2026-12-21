@@ -34,6 +34,7 @@ export type ProblemCode =
   | 'not_supported'
   | 'not_payable'
   | 'expectation_closed'
+  | 'journal_already_reversed'
   | 'too_many_requests'
 
 export interface Problem {

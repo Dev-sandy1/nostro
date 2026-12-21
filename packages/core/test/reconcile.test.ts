@@ -30,11 +30,29 @@ function payment(over: Partial<NewMovement> = {}): NewMovement {
 
 /** A store with three open invoices. */
 async function invoices() {
-  const store = new MemoryStore({ now: () => new Date('2026-10-01T00:00:00Z') })
+  const store = new MemoryStore({
+    now: () => new Date('2026-10-01T00:00:00Z'),
+  })
   const [muxed, memo, plain] = await store.transaction(async (tx) => [
-    await tx.insertExpectation({ tenantId: T, reference: 'INV-1', account: ACCOUNT, amount: usdc('10'), muxedId: 1n }),
-    await tx.insertExpectation({ tenantId: T, reference: 'INV-2', account: ACCOUNT, amount: usdc('25') }),
-    await tx.insertExpectation({ tenantId: T, reference: 'INV-3', account: ACCOUNT, amount: usdc('7') }),
+    await tx.insertExpectation({
+      tenantId: T,
+      reference: 'INV-1',
+      account: ACCOUNT,
+      amount: usdc('10'),
+      muxedId: 1n,
+    }),
+    await tx.insertExpectation({
+      tenantId: T,
+      reference: 'INV-2',
+      account: ACCOUNT,
+      amount: usdc('25'),
+    }),
+    await tx.insertExpectation({
+      tenantId: T,
+      reference: 'INV-3',
+      account: ACCOUNT,
+      amount: usdc('7'),
+    }),
   ])
   return { store, muxed: muxed!, memo: memo!, plain: plain! }
 }
@@ -77,7 +95,11 @@ describe('reconcile', () => {
       payment({ muxedId: 1n }),
       payment({ amount: usdc('30'), memo: { type: 'text', value: 'inv 2' } }),
       payment({ amount: usdc('7') }),
-      payment({ kind: 'fee', direction: 'debit', amount: Money.fromRaw(100n, NATIVE) }),
+      payment({
+        kind: 'fee',
+        direction: 'debit',
+        amount: Money.fromRaw(100n, NATIVE),
+      }),
     )
 
     const report = await reconcile({ store, tenantId: T })
@@ -102,18 +124,43 @@ describe('reconcile', () => {
     expect(await status(memo.id)).toBe('settled')
     expect(await status(plain.id)).toBe('open') // suggested, not settled on amount alone
 
-    const [over] = await store.listExceptions({ tenantId: T, code: 'OVERPAYMENT' })
-    expect(over).toMatchObject({ movementId: overpaid!.id, expectationId: memo.id, status: 'open' })
+    const [over] = await store.listExceptions({
+      tenantId: T,
+      code: 'OVERPAYMENT',
+    })
+    expect(over).toMatchObject({
+      movementId: overpaid!.id,
+      expectationId: memo.id,
+      status: 'open',
+    })
     expect(over!.amount!.toString()).toBe('5.0000000')
 
-    const [suggestion] = await store.listExceptions({ tenantId: T, code: 'AMBIGUOUS_MATCH' })
+    const [suggestion] = await store.listExceptions({
+      tenantId: T,
+      code: 'AMBIGUOUS_MATCH',
+    })
     expect(JSON.stringify(suggestion!.evidence)).toContain(plain.id)
 
-    const [allocation] = await store.listAllocations({ tenantId: T, movementId: toMuxed!.id })
-    expect(allocation).toMatchObject({ expectationId: muxed.id, strategy: 'muxed_id', score: 1 })
-    expect(allocation!.decision).toMatchObject({ engineVersion: expect.any(String) })
-    expect((await store.getDecision(T, toMuxed!.id))?.snapshot.result).toMatchObject({ outcome: 'allocate', expectationId: muxed.id })
-    expect((await store.getDecision(T, noMemo!.id))?.snapshot.result).toMatchObject({ outcome: 'exception', code: 'AMBIGUOUS_MATCH' })
+    const [allocation] = await store.listAllocations({
+      tenantId: T,
+      movementId: toMuxed!.id,
+    })
+    expect(allocation).toMatchObject({
+      expectationId: muxed.id,
+      strategy: 'muxed_id',
+      score: 1,
+    })
+    expect(allocation!.decision).toMatchObject({
+      engineVersion: expect.any(String),
+    })
+    expect((await store.getDecision(T, toMuxed!.id))?.snapshot.result).toMatchObject({
+      outcome: 'allocate',
+      expectationId: muxed.id,
+    })
+    expect((await store.getDecision(T, noMemo!.id))?.snapshot.result).toMatchObject({
+      outcome: 'exception',
+      code: 'AMBIGUOUS_MATCH',
+    })
   })
 
   it('leaves nothing pending and is a no-op when run again', async () => {
@@ -132,7 +179,10 @@ describe('reconcile', () => {
     await ingest(store, payment({ muxedId: 1n }))
     const report = await reconcile({ store, tenantId: T })
     expect(report.exceptions).toEqual({ DUPLICATE_PAYMENT: 1 })
-    const [dup] = await store.listExceptions({ tenantId: T, code: 'DUPLICATE_PAYMENT' })
+    const [dup] = await store.listExceptions({
+      tenantId: T,
+      code: 'DUPLICATE_PAYMENT',
+    })
     expect(dup!.expectationId).toBe(muxed.id)
   })
 
@@ -145,8 +195,15 @@ describe('reconcile', () => {
     const [second] = await ingest(store, payment({ memo: { type: 'text', value: 'INV-2' } }))
     const report = await reconcile({ store, tenantId: T })
     expect(report.exceptions).toEqual({ DUPLICATE_PAYMENT: 1 })
-    const [dup] = await store.listExceptions({ tenantId: T, code: 'DUPLICATE_PAYMENT' })
-    expect(dup).toMatchObject({ movementId: second!.id, expectationId: memo.id, status: 'open' })
+    const [dup] = await store.listExceptions({
+      tenantId: T,
+      code: 'DUPLICATE_PAYMENT',
+    })
+    expect(dup).toMatchObject({
+      movementId: second!.id,
+      expectationId: memo.id,
+      status: 'open',
+    })
     expect(dup!.movementId).not.toBe(first!.id)
     expect((await store.getMovement(T, second!.id))!.disposition).toBe('exception')
 
@@ -171,7 +228,21 @@ describe('reconcile', () => {
   it('matches outgoing payments against payout expectations', async () => {
     const store = new MemoryStore()
     const payout = await store.transaction((tx) =>
-      tx.insertExpectation({ tenantId: T, reference: 'PAYROLL-9', account: ACCOUNT, direction: 'debit', amount: usdc('500') }),
+      tx.insertExpectation({
+        tenantId: T,
+        reference: 'PAYROLL-9',
+        account: ACCOUNT,
+        direction: 'debit',
+        amount: usdc('500'),
+      }),
+    )
+    await ingest(
+      store,
+      payment({
+        direction: 'debit',
+        amount: usdc('500'),
+        memo: { type: 'text', value: 'payroll 9' },
+      }),
     )
     await ingest(store, payment({ direction: 'debit', amount: usdc('500'), memo: { type: 'text', value: 'payroll 9' } }))
     expect((await reconcile({ store, tenantId: T })).allocated).toBe(1)
@@ -196,7 +267,11 @@ describe('reconcile', () => {
         return null
       },
     }
-    const report = await reconcile({ store, tenantId: T, strategies: [exploding, ...DEFAULT_STRATEGIES] })
+    const report = await reconcile({
+      store,
+      tenantId: T,
+      strategies: [exploding, ...DEFAULT_STRATEGIES],
+    })
     expect(report.errors.map((e) => [e.movementId, e.error.message])).toEqual([[bad!.id, 'strategy bug']])
     expect(report.allocated).toBe(1)
     expect((await store.getMovement(T, bad!.id))!.disposition).toBe('pending')

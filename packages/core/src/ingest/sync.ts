@@ -15,6 +15,7 @@ import type { CursorKey, Json, Movement, NewMovement } from '../model/index.js'
 import type { MovementConflict, Store } from '../store/index.js'
 import type { MovementSource } from './source.js'
 import { sourceRecordDigest } from './source-records.js'
+import { NETWORK_PASSPHRASES } from '../matching/payment-request.js'
 
 export interface SyncOptions {
   readonly store: Store
@@ -213,12 +214,6 @@ async function syncAccount(
   return { account, batches, inserted, duplicates, conflicts, gaps, cursor, caughtUp, contended, error, ...(waiting === null ? {} : { waiting }) }
 }
 
-/** The passphrases of the public networks; other labels keep the first one seen. */
-export const NETWORK_PASSPHRASES: Readonly<Record<string, string>> = Object.freeze({
-  public: 'Public Global Stellar Network ; September 2015',
-  testnet: 'Test SDF Network ; September 2015',
-})
-
 /** The source serves a different chain than the one this database knows under its label (#167). */
 export class NetworkChangedError extends Error {
   public readonly code = 'NETWORK_CHANGED'
@@ -247,7 +242,9 @@ export async function checkNetwork(store: Store, source: MovementSource): Promis
   const identity = await source.networkIdentity?.().catch(() => null) ?? null
   if (identity === null) return
   const pinned = await store.getNetwork(source.network)
-  const expected = NETWORK_PASSPHRASES[source.network] ?? pinned?.passphrase
+  // public and testnet must have their known passphrases; other labels keep the first one seen.
+  const known: Readonly<Record<string, string>> = NETWORK_PASSPHRASES
+  const expected = Object.hasOwn(known, source.network) ? known[source.network] : pinned?.passphrase
   if (expected !== undefined && expected !== identity.passphrase) {
     throw new NetworkChangedError(source.network, expected, identity.passphrase)
   }

@@ -2518,6 +2518,16 @@
               "format": "date-time",
               "type": "string"
             },
+            "expectationId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "id": {
               "type": "string"
             },
@@ -2528,7 +2538,8 @@
                 "correction",
                 "conversion",
                 "manual",
-                "opening"
+                "opening",
+                "accrual"
               ]
             },
             "lines": {
@@ -2561,6 +2572,16 @@
                 }
               ]
             },
+            "reversesEntryId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "seq": {
               "type": "integer"
             }
@@ -2569,6 +2590,8 @@
             "id",
             "seq",
             "movementId",
+            "expectationId",
+            "reversesEntryId",
             "postingNo",
             "kind",
             "effectiveAt",
@@ -2616,6 +2639,20 @@
             },
             "asset": {
               "type": "string"
+            },
+            "dimensions": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A copy of the linked expectation's metadata at posting time (issue #217)."
             },
             "entityId": {
               "anyOf": [
@@ -3444,6 +3481,12 @@
                     "minLength": 1,
                     "type": "string"
                   },
+                  "entityId": {
+                    "description": "The entity this line belongs to.",
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
                   "role": {
                     "enum": [
                       "cash",
@@ -3516,6 +3559,7 @@
                 "unsupported_media_type",
                 "invalid_expectation",
                 "invalid_resolution",
+                "invalid_account",
                 "resolution_refused",
                 "not_found",
                 "reference_taken",
@@ -3534,6 +3578,7 @@
                 "not_supported",
                 "not_payable",
                 "expectation_closed",
+                "journal_already_reversed",
                 "too_many_requests"
               ]
             },
@@ -3890,6 +3935,29 @@
             "opened",
             "journalEntry",
             "alreadyApplied"
+          ],
+          "type": "object"
+        },
+        "ReverseJournalBody": {
+          "additionalProperties": false,
+          "properties": {
+            "effectiveAt": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            },
+            "postedBy": {
+              "type": "string"
+            },
+            "reason": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "reason"
           ],
           "type": "object"
         },
@@ -9170,6 +9238,12 @@
                             "minLength": 1,
                             "type": "string"
                           },
+                          "entityId": {
+                            "description": "The entity this line belongs to.",
+                            "maxLength": 100,
+                            "minLength": 1,
+                            "type": "string"
+                          },
                           "role": {
                             "enum": [
                               "cash",
@@ -9376,6 +9450,28 @@
               "schema": {
                 "type": "boolean"
               }
+            },
+            {
+              "in": "query",
+              "name": "dimension",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "maxLength": 100,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ]
+              }
             }
           ],
           "responses": {
@@ -9457,6 +9553,161 @@
             }
           ],
           "summary": "The journal as CSV (RFC 4180), one row per line, streamed"
+        }
+      },
+      "/v1/journal/{id}/reverse": {
+        "post": {
+          "operationId": "reverseManualJournalEntry",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "id",
+              "required": true,
+              "schema": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "effectiveAt": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "note": {
+                      "type": "string"
+                    },
+                    "postedBy": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "reason"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/JournalEntry"
+                  }
+                }
+              },
+              "description": "Reversal posted"
+            },
+            "400": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "The request was malformed: an unknown or invalid parameter or field (`invalid_request`)."
+            },
+            "401": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "No valid API key (`unauthorized`)."
+            },
+            "403": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "The API key lacks the scope this operation needs (`forbidden`)."
+            },
+            "404": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "No such entry in this tenant (`not_found`)."
+            },
+            "409": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "The entry has already been reversed (`journal_already_reversed`)."
+            },
+            "422": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "Only an unreversed manual entry can be reversed (`invalid_request`)."
+            },
+            "429": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "This API key is over its request limit (`too_many_requests`). Each key has a token bucket holding one minute of requests, at its own rate or the server default (`serve --api-rate`, 600 a minute).",
+              "headers": {
+                "Retry-After": {
+                  "description": "Whole seconds, rounded up, until the key may send another request.",
+                  "schema": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                }
+              }
+            },
+            "500": {
+              "content": {
+                "application/problem+json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Problem"
+                  }
+                }
+              },
+              "description": "Something failed inside the server (`internal`); the detail says nothing more."
+            }
+          },
+          "security": [
+            {
+              "apiKey": [
+                "journal"
+              ]
+            }
+          ],
+          "summary": "Reverse a manual journal entry once"
         }
       },
       "/v1/movements": {
@@ -12039,6 +12290,17 @@
                   "true",
                   "false"
                 ],
+                "type": "string"
+              }
+            },
+            {
+              "description": "Split every account by this stored dimension.",
+              "in": "query",
+              "name": "by",
+              "required": false,
+              "schema": {
+                "maxLength": 100,
+                "minLength": 1,
                 "type": "string"
               }
             }

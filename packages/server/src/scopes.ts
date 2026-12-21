@@ -51,6 +51,7 @@ export const ROUTE_SCOPES: Readonly<Record<string, Scope>> = {
   'POST /v1/webhooks/:consumer/replay': 'webhooks',
   'GET /v1/journal': 'read',
   'POST /v1/journal': 'journal',
+  'POST /v1/journal/:id/reverse': 'journal',
   'GET /v1/journal.csv': 'read',
   'GET /v1/periods': 'read',
   'GET /v1/periods/check': 'read',

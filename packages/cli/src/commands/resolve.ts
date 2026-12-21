@@ -126,10 +126,13 @@ function parseBatchCsv(text: string): DecisionRow[] {
   } catch (err) {
     throw new UsageError((err as Error).message)
   }
+  // A blank line between rows is not a row.
+  records = records.filter((r) => r.cells.some((c) => c.trim() !== ''))
   if (records.length === 0) throw new UsageError('The batch file is empty.')
 
   const header = records[0]!.cells.map((s) => s.trim().toLowerCase())
-  const hasHeader = header.includes('exception_id') || header.includes('id') || header.includes('action') || header.includes('apply') || header.includes('note')
+  // Only column names decide this: "apply" is also an action, so a data row can hold it.
+  const hasHeader = header.includes('exception_id') || header.includes('exception id') || header.includes('id') || header.includes('action')
   const index = (name: string, aliases: string[] = []): number => {
     for (const n of [name, ...aliases]) {
       const i = header.indexOf(n)
@@ -142,7 +145,8 @@ function parseBatchCsv(text: string): DecisionRow[] {
   if (hasHeader) {
     const idIdx = index('exception_id', ['id', 'exception id'])
     const actionIdx = index('action')
-    const applyIdx = index('apply')
+    // `nostro exceptions --csv` names this column reference[=amount].
+    const applyIdx = index('apply', ['reference[=amount]', 'reference', 'references'])
     const noteIdx = index('note')
     if (idIdx < 0 || actionIdx < 0) throw new UsageError('Decision file header must include exception_id (or id) and action.')
     for (let i = 1; i < records.length; i++) {
@@ -174,9 +178,11 @@ function parseBatchCsv(text: string): DecisionRow[] {
       if (refs.length === 0) throw new UsageError(`Bad batch row ${rec.line}: apply needs a reference.`)
       rows.push({ exceptionId, decision: { action: 'apply', allocations: refs.map(allocation), note } as ExceptionDecision })
     } else if (action === 'ignore' || action === 'close' || action === 'dismiss') {
-      // Legacy: exception_id,action,note (or action plus note in third col; extra cols would lose text)
-      if (cols.length > 3) throw new UsageError(`Bad batch row ${rec.line}: extra columns would lose text; use a header (exception_id,action,apply,note).`)
-      const note = cols.slice(2).join(',')
+      // Legacy: exception_id,action,note, or exception_id,action,,note with the reference column left empty.
+      // Anything more would lose text.
+      const emptyReference = cols.length === 4 && (cols[2] ?? '').trim() === ''
+      if (cols.length > 3 && !emptyReference) throw new UsageError(`Bad batch row ${rec.line}: extra columns would lose text; use a header (exception_id,action,apply,note).`)
+      const note = emptyReference ? cols[3]! : cols.slice(2).join(',')
       rows.push(makeDecisionRow(rec.line, exceptionId, action, [], note))
     } else {
       throw new UsageError(`Bad batch row ${rec.line}: unknown action ${action}.`)

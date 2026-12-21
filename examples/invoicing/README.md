@@ -61,6 +61,8 @@ npx nostro exceptions --db data/nostro.db
 - `INV-1002` is **settled** too, and the extra 5 XLM is an `OVERPAYMENT` exception.
 - `INV-1003` stays **open**. A payment with no memo and no `M...` address is not guessed at; it is
   an exception for a person, even though the amount fits.
+- The account's creation is an `UNEXPECTED_CREDIT` exception too: its 100 XLM starting balance is
+  money in that no invoice expects. Answer it with `--ignore` instead of `--apply <reference>`.
 
 Each exception the app lists carries the `nostro resolve` command that answers it, for example
 `npx nostro resolve <id> --apply INV-1003 --note "confirmed with the payer" --db data/nostro.db`.

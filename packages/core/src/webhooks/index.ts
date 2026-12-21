@@ -25,7 +25,9 @@ import { calculateNextAttempt, parseRetryAfter, classifyFailure, formatFailureRe
 
 export { parseSignature, parseSignatures, SIGNATURE_HEADER } from './parse.js'
 export type { ParsedSignature, ParsedSignatures, VerifyOptions } from './parse.js'
-export { calculateNextAttempt, parseRetryAfter, classifyFailure, formatFailureReason } from './retry.js'
+// The Horizon client already exports `parseRetryAfter` (milliseconds); this one returns a Date.
+export { calculateNextAttempt, parseRetryAfter as parseWebhookRetryAfter, classifyFailure, formatFailureReason } from './retry.js'
+export type { FailureType } from './retry.js'
 
 /** Shorter secrets can be guessed; generate them with `openssl rand -hex 32`. */
 export const MIN_WEBHOOK_SECRET_LENGTH = 32
@@ -74,8 +76,18 @@ export interface DeliverOptions {
   readonly timeoutMs?: number
   readonly fetch?: typeof globalThis.fetch
   readonly now?: () => Date
-  /** Issue #246: Park events after this many consecutive refusals. Default: off (never park) */
+  /**
+   * Issue #246: Park events after this many consecutive refusals; a permanent
+   * failure (a redirect, 401, 403, 404 or 410) is parked at once. Default: off,
+   * so no event is ever skipped.
+   */
   readonly parkAfter?: number
+  /**
+   * Issue #246: Wait out the saved backoff (exponential with jitter, or the
+   * receiver's Retry-After) before trying again. Default: off, so the next call
+   * retries the failed event at once; the backoff is still recorded.
+   */
+  readonly backoff?: boolean
 }
 
 export interface DeliverReport {
@@ -101,7 +113,7 @@ export async function deliverWebhooks(options: DeliverOptions): Promise<DeliverR
   
   // Issue #246: Check if we're in backoff period
   const retryState = await store.getWebhookRetryState(tenantId, consumer)
-  if (retryState && retryState.nextAttemptAt > now()) {
+  if (options.backoff === true && retryState && retryState.nextAttemptAt > now()) {
     // Still backing off, don't attempt delivery
     const saved = await store.getCursor(key)
     const position = saved === null ? await store.getEventsPrunedThrough(tenantId) : Number(saved)
@@ -188,7 +200,7 @@ export async function deliverWebhooks(options: DeliverOptions): Promise<DeliverR
         const failureType = classifyFailure(response ?? new Error(error))
         const reason = formatFailureReason(response ?? new Error(error))
         
-        if (failureType === 'permanent') {
+        if (failureType === 'permanent' && options.parkAfter !== undefined) {
           // Permanent failure - log and skip (don't retry)
           // This event is effectively parked permanently
           await tx.parkEvent(tenantId, consumer, event.seq, `permanent_${reason}`)
@@ -201,7 +213,7 @@ export async function deliverWebhooks(options: DeliverOptions): Promise<DeliverR
         const currentRetryState = await tx.getWebhookRetryState(tenantId, consumer)
         const failures = (currentRetryState?.consecutiveFailures ?? 0) + 1
         
-        if (failureType === 'refusal' && options.parkAfter && failures >= options.parkAfter) {
+        if (failureType === 'refusal' && options.parkAfter !== undefined && failures >= options.parkAfter) {
           // Park the event after too many refusals
           await tx.parkEvent(tenantId, consumer, event.seq, `refusal_after_${failures}_attempts_${reason}`)
           await tx.clearWebhookRetryState(tenantId, consumer)

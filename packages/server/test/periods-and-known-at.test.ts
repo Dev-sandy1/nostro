@@ -7,7 +7,7 @@ import { MemoryStore, Money, NATIVE } from '@nostro-labs/nostro'
 import { apiKeys, createServer } from '../src/index.js'
 
 const T = 'acme'
-const A = `G${'A'.repeat(55)}`
+const A = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
 const KEY = 'b'.repeat(64)
 const headers = { authorization: `Bearer ${KEY}` }
 const EFFECTIVE = new Date('2026-10-05T00:00:00Z')

@@ -6,7 +6,17 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import type { Money as MoneyType, Store } from '@nostro-labs/nostro'
-import { MemoryStore, Money, doctor, journalCsv, postJournal, reconcile, signedAmount, sumAmounts } from '@nostro-labs/nostro'
+import {
+  MemoryStore,
+  Money,
+  NATIVE,
+  doctor,
+  journalCsv,
+  postJournal,
+  reconcile,
+  signedAmount,
+  sumAmounts,
+} from '@nostro-labs/nostro'
 import type { ConformanceOptions } from './contract.js'
 import { assertContractVersion } from './contract.js'
 import type { Delivered, Scenario } from './scenario.js'
@@ -44,9 +54,18 @@ export async function checkBooks(store: Store, tenantId: string, delivered: Deli
   expect(movements).toHaveLength(delivered.length)
   for (const m of movements) {
     const at = `movement ${m.externalId}`
-    const allocations = await store.listAllocations({ tenantId, movementId: m.id })
-    const exceptions = await store.listExceptions({ tenantId, movementId: m.id })
-    const total = sumAmounts(allocations.map((a) => a.amount), m.amount)
+    const allocations = await store.listAllocations({
+      tenantId,
+      movementId: m.id,
+    })
+    const exceptions = await store.listExceptions({
+      tenantId,
+      movementId: m.id,
+    })
+    const total = sumAmounts(
+      allocations.map((a) => a.amount),
+      m.amount,
+    )
     exceptionCount += exceptions.length
     closedCount += exceptions.filter((x) => x.status !== 'open').length
 
@@ -101,7 +120,10 @@ export async function checkBooks(store: Store, tenantId: string, delivered: Deli
     }
 
     // The journal says what the chain says, for this movement, whatever was decided.
-    const entries = await store.listJournalEntries({ tenantId, movementId: m.id })
+    const entries = await store.listJournalEntries({
+      tenantId,
+      movementId: m.id,
+    })
     expect(entries.length, `${at} was never posted`).toBeGreaterThan(0)
     const cash = entries
       .flatMap((e) => e.lines)
@@ -123,7 +145,7 @@ export async function checkBooks(store: Store, tenantId: string, delivered: Deli
     if (e.status === 'cancelled') expect(sum.isZero(), `${at} was cancelled with money on it`).toBe(true)
   }
 
-  const report = await doctor({ store, tenantId })
+  const report = await doctor({ store, tenantId, events: true })
   expect(report.findings).toEqual([])
   expect(report.movements.byDisposition.pending).toBe(0)
 
@@ -135,7 +157,10 @@ export async function checkBooks(store: Store, tenantId: string, delivered: Deli
     // A movement's decisions form an unbroken chain, from pending to what it is now: none lost, none repeated.
     let was = 'pending'
     for (const e of events.filter((x) => x.type === 'movement.decided' && x.subjectId === m.id)) {
-      const { previous, movement } = e.payload as { previous: string; movement: { disposition: string } }
+      const { previous, movement } = e.payload as {
+        previous: string
+        movement: { disposition: string }
+      }
       expect(previous, `movement ${m.externalId}: an event was lost or repeated`).toBe(was)
       expect(movement.disposition, `movement ${m.externalId}: an event for no change`).not.toBe(was)
       was = movement.disposition
@@ -179,7 +204,10 @@ export async function snapshot(store: Store, tenantId: string) {
   const amount = (m: MoneyType | null) => (m === null ? null : `${m.toString()} ${m.asset}`)
   const allocations = []
   for (const m of movements) {
-    for (const a of await store.listAllocations({ tenantId, movementId: m.id })) {
+    for (const a of await store.listAllocations({
+      tenantId,
+      movementId: m.id,
+    })) {
       allocations.push([m.externalId, reference.get(a.expectationId), amount(a.amount), a.strategy, a.score])
     }
   }
@@ -245,6 +273,93 @@ export function describeStoreProperties(
     )
 
     it(
+      'keeps accrued receivables equal to what remains owed after random amendments, payments, and cancellations',
+      () =>
+        fc.assert(
+          fc.asyncProperty(
+            fc.record({
+              initial: fc.bigInt({ min: 1n, max: 500n }),
+              increase: fc.bigInt({ min: 1n, max: 500n }),
+              cancel: fc.boolean(),
+              payments: fc.array(fc.bigInt({ min: 1n, max: 1_000n }), {
+                minLength: 1,
+                maxLength: 3,
+              }),
+            }),
+            async ({ initial, increase, cancel, payments }) =>
+              withStore(async (store) => {
+                await store.transaction((tx) => tx.accrualSetMode(tenantId, true))
+                const expectation = await store.transaction((tx) =>
+                  tx.insertExpectation({
+                    tenantId,
+                    reference: 'ACCRUAL-PROPERTY',
+                    account: SCENARIO_ACCOUNT,
+                    amount: Money.fromRaw(initial, NATIVE),
+                  }),
+                )
+                const assertRemaining = async () => {
+                  const stored = (await store.getExpectation(tenantId, expectation.id))!
+                  const allocations = await store.listAllocations({
+                    tenantId,
+                    expectationId: expectation.id,
+                  })
+                  const paid = sumAmounts(
+                    allocations.map((allocation) => allocation.amount),
+                    stored.amount,
+                  )
+                  const wanted = stored.status === 'cancelled' ? 0n : stored.amount.raw - paid.raw
+                  const actual = (await store.listJournalEntries({ tenantId }))
+                    .flatMap((entry) => entry.lines)
+                    .filter((line) => line.role === 'receivable' && line.expectationId === expectation.id)
+                    .reduce((sum, line) => sum + (line.side === 'debit' ? line.amount.raw : -line.amount.raw), 0n)
+                  expect(actual).toBe(wanted)
+                }
+
+                await assertRemaining()
+                const amendedAmount = Money.fromRaw(initial + increase, NATIVE)
+                await store.transaction((tx) =>
+                  tx.amendExpectation(tenantId, expectation.id, { amount: amendedAmount }, 'property amendment'),
+                )
+                await assertRemaining()
+
+                if (cancel) {
+                  await store.transaction((tx) =>
+                    tx.cancelExpectation(tenantId, expectation.id, 'property cancellation'),
+                  )
+                } else {
+                  for (let index = 0; index < payments.length; index++) {
+                    await store.transaction((tx) =>
+                      tx.insertMovements([
+                        {
+                          tenantId,
+                          network: 'testnet',
+                          source: 'horizon',
+                          externalId: `accrual-property-${index}`,
+                          account: SCENARIO_ACCOUNT,
+                          direction: 'credit',
+                          kind: 'transfer',
+                          amount: Money.fromRaw(payments[index]!, NATIVE),
+                          memo: { type: 'text', value: 'ACCRUAL-PROPERTY' },
+                          ledger: 2_000 + index,
+                          occurredAt: SCENARIO_NOW,
+                        },
+                      ]),
+                    )
+                    expect((await reconcile({ store, tenantId })).errors).toEqual([])
+                    await assertRemaining()
+                  }
+                }
+
+                await assertRemaining()
+                expect((await doctor({ store, tenantId })).findings).toEqual([])
+              }),
+          ),
+          { numRuns: runs },
+        ),
+      TIMEOUT,
+    )
+
+    it(
       'nothing changes when every payment is delivered again and everything is run again',
       () =>
         fc.assert(
@@ -260,7 +375,15 @@ export function describeStoreProperties(
               }
               expect((await reconcile({ store, tenantId })).processed).toBe(0)
               const posted = await postJournal({ store, tenantId })
-              expect(posted.posted).toEqual({ initial: 0, reclass: 0, correction: 0, conversion: 0, manual: 0, opening: 0 })
+              expect(posted.posted).toEqual({
+                initial: 0,
+                reclass: 0,
+                correction: 0,
+                conversion: 0,
+                manual: 0,
+                opening: 0,
+                accrual: 0,
+              })
               expect(await snapshot(store, tenantId)).toEqual(before)
             }),
           ),
@@ -276,49 +399,74 @@ export function describeStoreProperties(
           fc.asyncProperty(
             fc
               .record({
-                owed: fc.array(fc.bigInt({ min: 1n, max: 50n }), { minLength: 1, maxLength: 4 }),
-                payments: fc.array(fc.record({ invoice: fc.nat(3), raw: fc.bigInt({ min: 1n, max: 50n }) }), { maxLength: 12 }),
+                owed: fc.array(fc.bigInt({ min: 1n, max: 50n }), {
+                  minLength: 1,
+                  maxLength: 4,
+                }),
+                payments: fc.array(
+                  fc.record({
+                    invoice: fc.nat(3),
+                    raw: fc.bigInt({ min: 1n, max: 50n }),
+                  }),
+                  { maxLength: 12 },
+                ),
               })
               .chain(({ owed, payments }) =>
                 fc
-                  .shuffledSubarray(payments, { minLength: payments.length, maxLength: payments.length })
+                  .shuffledSubarray(payments, {
+                    minLength: payments.length,
+                    maxLength: payments.length,
+                  })
                   .map((shuffled) => ({ owed, payments, shuffled })),
               ),
             async ({ owed, payments, shuffled }) => {
-              const run = (order: typeof payments) => withStore(async (store) => {
-                const steps: Scenario = [
-                  ...owed.map((raw, key) => ({
-                    op: 'expect' as const,
-                    key,
-                    suffix: '',
-                    account: SCENARIO_ACCOUNT,
-                    direction: 'credit' as const,
-                    asset: 'native' as never,
-                    raw,
-                    muxed: true,
-                    expiresIn: null,
-                  })),
-                  ...order.map((p) => ({
-                    op: 'pay' as const,
-                    account: SCENARIO_ACCOUNT,
-                    direction: 'credit' as const,
-                    kind: 'transfer' as const,
-                    asset: 'native' as never,
-                    raw: p.raw,
-                    quote: { by: 'muxed' as const, key: p.invoice % owed.length },
-                    at: 0,
-                  })),
-                ]
-                const delivered = await runScenario(store, tenantId, steps)
-                await checkBooks(store, tenantId, delivered)
-                const list = await store.listExpectations({ tenantId })
-                const out = new Map<string, bigint>()
-                for (const e of list) {
-                  const allocations = await store.listAllocations({ tenantId, expectationId: e.id })
-                  out.set(e.reference, sumAmounts(allocations.map((a) => a.amount), e.amount).raw)
-                }
-                return out
-              })
+              const run = (order: typeof payments) =>
+                withStore(async (store) => {
+                  const steps: Scenario = [
+                    ...owed.map((raw, key) => ({
+                      op: 'expect' as const,
+                      key,
+                      suffix: '',
+                      account: SCENARIO_ACCOUNT,
+                      direction: 'credit' as const,
+                      asset: 'native' as never,
+                      raw,
+                      muxed: true,
+                      expiresIn: null,
+                    })),
+                    ...order.map((p) => ({
+                      op: 'pay' as const,
+                      account: SCENARIO_ACCOUNT,
+                      direction: 'credit' as const,
+                      kind: 'transfer' as const,
+                      asset: 'native' as never,
+                      raw: p.raw,
+                      quote: {
+                        by: 'muxed' as const,
+                        key: p.invoice % owed.length,
+                      },
+                      at: 0,
+                    })),
+                  ]
+                  const delivered = await runScenario(store, tenantId, steps)
+                  await checkBooks(store, tenantId, delivered)
+                  const list = await store.listExpectations({ tenantId })
+                  const out = new Map<string, bigint>()
+                  for (const e of list) {
+                    const allocations = await store.listAllocations({
+                      tenantId,
+                      expectationId: e.id,
+                    })
+                    out.set(
+                      e.reference,
+                      sumAmounts(
+                        allocations.map((a) => a.amount),
+                        e.amount,
+                      ).raw,
+                    )
+                  }
+                  return out
+                })
               const first = await run(payments)
               expect(await run(shuffled)).toEqual(first)
               // And it is exactly what was owed, or what was sent if that was less.

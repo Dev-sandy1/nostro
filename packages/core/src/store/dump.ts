@@ -5,6 +5,9 @@
  * Lines 2..N-1: one record per line (`{ kind: <type>, data: ... }`)
  * Line N: footer (`{ kind: 'footer', counts: Record<string, number>, sha256: string }`)
  *
+ * API keys are omitted (their digests must not travel), and so are idempotency
+ * keys: they are a 24-hour cache of responses, not books.
+ *
  * Reads page-by-page so memory does not grow with the tenant. Fails if the
  * tenant's event tail changes during the dump, or if the file is truncated,
  * tampered with, or targets an already-populated tenant.
@@ -48,11 +51,13 @@ import type {
   ExportBatch,
   JournalPeriod,
   MovementSourceRecord,
+  ParkedEvent,
   RefundLink,
   Store,
   StoreReader,
   SyncStateRow,
   WatchedAccountRow,
+  WebhookRetryState,
 } from './store.js'
 
 export const DUMP_FORMAT_VERSION = 1
@@ -82,6 +87,8 @@ export const DUMP_RECORD_TYPES = [
   'cursor',
   'delivery_attempt',
   'rewind',
+  'webhook_retry_state',
+  'parked_event',
 ] as const
 
 export type DumpRecordType = (typeof DUMP_RECORD_TYPES)[number]
@@ -111,6 +118,8 @@ export type DumpRecord =
   | { readonly kind: 'cursor'; readonly data: { readonly network: string; readonly source: string; readonly account: string; readonly value: string } }
   | { readonly kind: 'delivery_attempt'; readonly data: DeliveryAttempt }
   | { readonly kind: 'rewind'; readonly data: Rewind }
+  | { readonly kind: 'webhook_retry_state'; readonly data: WebhookRetryState }
+  | { readonly kind: 'parked_event'; readonly data: ParkedEvent }
 
 export interface LoadSummary {
   readonly tenantId: string
@@ -280,6 +289,22 @@ function serializeRecord(record: DumpRecord): unknown {
         toSeq: record.data.toSeq,
         actor: record.data.actor,
         at: record.data.at.toISOString(),
+      }
+    case 'webhook_retry_state':
+      return {
+        consumer: record.data.consumer,
+        consecutiveFailures: record.data.consecutiveFailures,
+        nextAttemptAt: record.data.nextAttemptAt.toISOString(),
+        lastFailureReason: record.data.lastFailureReason ?? null,
+      }
+    case 'parked_event':
+      return {
+        id: record.data.id,
+        consumer: record.data.consumer,
+        eventSeq: record.data.eventSeq,
+        parkedAt: record.data.parkedAt.toISOString(),
+        parkedReason: record.data.parkedReason,
+        refusalCount: record.data.refusalCount,
       }
   }
 }
@@ -471,6 +496,30 @@ function deserializeRecord(kind: DumpRecordType, raw: any, tenantId: string): Du
           at: new Date(raw.at),
         },
       }
+    case 'webhook_retry_state':
+      return {
+        kind,
+        data: {
+          tenantId,
+          consumer: raw.consumer,
+          consecutiveFailures: raw.consecutiveFailures,
+          nextAttemptAt: new Date(raw.nextAttemptAt),
+          ...(raw.lastFailureReason == null ? {} : { lastFailureReason: raw.lastFailureReason }),
+        },
+      }
+    case 'parked_event':
+      return {
+        kind,
+        data: {
+          id: raw.id,
+          tenantId,
+          consumer: raw.consumer,
+          eventSeq: raw.eventSeq,
+          parkedAt: new Date(raw.parkedAt),
+          parkedReason: raw.parkedReason,
+          refusalCount: raw.refusalCount,
+        },
+      }
   }
 }
 
@@ -599,6 +648,9 @@ export async function* dumpTenant(options: DumpTenantOptions): AsyncIterable<str
       beforeSeq = page[page.length - 1]!.seq
     }
     for (const data of await store.listRewinds({ tenantId, consumer })) yield emitRecord({ kind: 'rewind', data })
+    const retryState = await store.getWebhookRetryState(tenantId, consumer)
+    if (retryState !== null) yield emitRecord({ kind: 'webhook_retry_state', data: retryState })
+    for (const data of await store.getParkedEvents(tenantId, consumer)) yield emitRecord({ kind: 'parked_event', data })
   }
 
   const endSeq = await store.getLatestEventSeq(tenantId)

@@ -5,8 +5,8 @@ import { apiKeys, createServer } from '@nostro-labs/server'
 import { ApiError, createClient, type NostroClient } from '../src/index.js'
 
 const KEY = 'k'.repeat(32)
-const A = 'G' + 'A'.repeat(55)
-const B = 'G' + 'B'.repeat(55)
+const A = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
+const B = 'GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H'
 const BIG = '1844674407370.9551739'
 const MOVEMENTS = 105
 /** The two legs of one intercompany transfer, asserted in the reports test. */

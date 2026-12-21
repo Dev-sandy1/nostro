@@ -178,7 +178,17 @@ export const query = {
   journalCsv: {
     type: 'object',
     additionalProperties: false,
-    properties: { ...range, entityId: { type: 'string', minLength: 1, maxLength: 100 }, inReportingCurrency: { type: 'boolean' } },
+    properties: {
+      ...range,
+      entityId: { type: 'string', minLength: 1, maxLength: 100 },
+      inReportingCurrency: { type: 'boolean' },
+      dimension: {
+        anyOf: [
+          { type: 'string', minLength: 1, maxLength: 100 },
+          { type: 'array', items: { type: 'string', minLength: 1, maxLength: 100 } },
+        ],
+      },
+    },
   },
   openings: {
     type: 'object',
@@ -399,6 +409,19 @@ export const manualJournalLine = {
     side: { enum: ['debit', 'credit'] },
     amount: { type: 'string', pattern: AMOUNT, description: 'A decimal string, never a JSON number; never rounded.' },
     asset: { type: 'string', minLength: 1, description: '`native`, `CODE:ISSUER`, `contract:C...`, or `pool:<64 lowercase hex>`.' },
+    entityId: { type: 'string', minLength: 1, maxLength: 100, description: 'The entity this line belongs to.' },
+  },
+} as const
+
+export const reverseJournalBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['reason'],
+  properties: {
+    reason: { type: 'string', minLength: 1 },
+    note: { type: 'string' },
+    postedBy: { type: 'string' },
+    effectiveAt: { type: 'string', format: 'date-time' },
   },
 } as const
 
@@ -462,6 +485,7 @@ const PROBLEM_CODES: readonly ProblemCode[] = [
   'not_supported',
   'not_payable',
   'expectation_closed',
+  'journal_already_reversed',
   'too_many_requests',
 ]
 
@@ -499,6 +523,7 @@ export const components = {
   AmendExpectationBody: amendExpectationBody,
   ReplayBody: replayBody,
   PostJournalBody: postJournalBody,
+  ReverseJournalBody: reverseJournalBody,
   Memo: record({ type: { enum: ['text', 'id', 'hash', 'return'] }, value: str }),
   Movement: record({
     id: str,
@@ -585,11 +610,18 @@ export const components = {
     asset: str,
     expectationId: nullable(str),
     exceptionId: nullable(str),
+  }, {
+    dimensions: {
+      description: "A copy of the linked expectation's metadata at posting time (issue #217).",
+      anyOf: [{ type: 'object', additionalProperties: { type: 'string' } }, { type: 'null' }],
+    },
   }),
   JournalEntry: record({
     id: str,
     seq: int,
     movementId: nullable(str),
+    expectationId: nullable(str),
+    reversesEntryId: nullable(str),
     postingNo: nullable(int),
     kind: { enum: [...JOURNAL_ENTRY_KINDS] },
     effectiveAt: time,

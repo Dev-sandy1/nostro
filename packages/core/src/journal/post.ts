@@ -74,7 +74,10 @@ export interface PostJournalReport {
   readonly posted: Readonly<Record<JournalEntryKind, number>>
   /** The last movement `seq` examined, or `null` if there was nothing to examine. */
   readonly lastSeq: number | null
-  readonly errors: readonly { readonly movementId: string; readonly error: Error }[]
+  readonly errors: readonly {
+    readonly movementId: string
+    readonly error: Error
+  }[]
 }
 
 export async function postJournal(options: PostJournalOptions): Promise<PostJournalReport> {
@@ -84,7 +87,15 @@ export async function postJournal(options: PostJournalOptions): Promise<PostJour
     ...(options.afterSeq === undefined ? {} : { afterSeq: options.afterSeq }),
     limit: options.limit ?? 500,
   })
-  const posted: Record<JournalEntryKind, number> = { initial: 0, reclass: 0, correction: 0, conversion: 0, manual: 0, opening: 0 }
+  const posted: Record<JournalEntryKind, number> = {
+    initial: 0,
+    reclass: 0,
+    correction: 0,
+    conversion: 0,
+    manual: 0,
+    opening: 0,
+    accrual: 0,
+  }
   const errors: { movementId: string; error: Error }[] = []
   for (const m of movements) {
     if (m.disposition === 'pending') continue
@@ -92,7 +103,10 @@ export async function postJournal(options: PostJournalOptions): Promise<PostJour
       const entry = await store.transaction((tx) => postMovement(tx, tenantId, m.id, options))
       if (entry !== null) posted[entry.kind] += 1
     } catch (err) {
-      errors.push({ movementId: m.id, error: err instanceof Error ? err : new Error(String(err)) })
+      errors.push({
+        movementId: m.id,
+        error: err instanceof Error ? err : new Error(String(err)),
+      })
     }
   }
   return {

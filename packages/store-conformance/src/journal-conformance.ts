@@ -18,7 +18,10 @@ const OTHER_ACCOUNT = `G${'C'.repeat(55)}`
 const USDC = asset('USDC', 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
 const usdc = (v: string) => Money.parse(v, USDC)
 const CASH = `assets:stellar:testnet:${ACCOUNT}`
-const constraint = (name: string) => ({ name: 'ConstraintError', constraint: name })
+const constraint = (name: string) => ({
+  name: 'ConstraintError',
+  constraint: name,
+})
 
 let counter = 0
 
@@ -104,8 +107,14 @@ export function describeJournalConformance(
 
     it('posts mints, burns and clawbacks by kind with cash untouched by reclasses', async () => {
       const mint = await movement(usdc('10'), T, { kind: 'mint' })
-      const burn = await movement(usdc('5'), T, { kind: 'burn', direction: 'debit' })
-      const clawback = await movement(usdc('2'), T, { kind: 'clawback', direction: 'debit' })
+      const burn = await movement(usdc('5'), T, {
+        kind: 'burn',
+        direction: 'debit',
+      })
+      const clawback = await movement(usdc('2'), T, {
+        kind: 'clawback',
+        direction: 'debit',
+      })
       const report = await reconcile({ store, tenantId: T })
       expect(report.ignored).toBe(1)
       const byMovement = new Map(
@@ -116,6 +125,147 @@ export function describeJournalConformance(
       expect(roles(burn.id)).toEqual([['cash', 'credit'], ['redemption_payable', 'debit']])
       expect(roles(clawback.id)).toEqual([['cash', 'credit'], ['clawback', 'debit']])
       expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+    })
+
+    it('keeps accruals aligned with expectation creation, amendment, and cancellation', async () => {
+      await store.transaction((tx) => tx.accrualSetMode(T, true))
+      const invoice = await store.transaction((tx) =>
+        tx.insertExpectation({
+          tenantId: T,
+          reference: 'ACCRUAL-1',
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+      )
+      const balance = async () =>
+        (
+          await store.listJournalEntries({
+            tenantId: T,
+            expectationId: invoice.id,
+          })
+        )
+          .flatMap((entry) => entry.lines)
+          .filter((line) => line.role === 'receivable')
+          .reduce((sum, line) => sum + (line.side === 'debit' ? line.amount.raw : -line.amount.raw), 0n)
+
+      expect(await balance()).toBe(100_000_000n)
+      await store.transaction((tx) => tx.amendExpectation(T, invoice.id, { amount: usdc('12') }, 'corrected amount'))
+      expect(await balance()).toBe(120_000_000n)
+      await store.transaction((tx) => tx.cancelExpectation(T, invoice.id, 'cancelled'))
+      expect(await balance()).toBe(0n)
+      expect(
+        (
+          await store.listJournalEntries({
+            tenantId: T,
+            expectationId: invoice.id,
+          })
+        ).map((entry) => [entry.kind, entry.postingNo]),
+      ).toEqual([
+        ['accrual', 1],
+        ['accrual', 2],
+        ['accrual', 3],
+      ])
+
+      await store.transaction((tx) => tx.accrualSetMode(T, false))
+      const inactive = await store.transaction((tx) =>
+        tx.insertExpectation({
+          tenantId: T,
+          reference: 'ACCRUAL-OFF',
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+      )
+      expect(
+        await store.listJournalEntries({
+          tenantId: T,
+          expectationId: inactive.id,
+        }),
+      ).toEqual([])
+      expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+    })
+
+    it('keeps the receivable accrual balanced after a refunded payment', async () => {
+      await store.transaction((tx) => tx.accrualSetMode(T, true))
+      const invoice = await store.transaction((tx) =>
+        tx.insertExpectation({
+          tenantId: T,
+          reference: 'ACCRUAL-REFUND',
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+      )
+      const creditHash = 'a'.repeat(64)
+      const [credit] = await store
+        .transaction((tx) =>
+          tx.insertMovements([
+            {
+              tenantId: T,
+              network: 'testnet',
+              source: 'horizon',
+              externalId: 'accrual-refund-credit',
+              account: ACCOUNT,
+              direction: 'credit',
+              kind: 'transfer',
+              amount: usdc('10'),
+              memo: { type: 'text', value: 'ACCRUAL-REFUND' },
+              txHash: creditHash,
+              ledger: 2000,
+              occurredAt: new Date('2026-10-05T12:00:00Z'),
+            },
+          ]),
+        )
+        .then((result) => result.inserted)
+      await reconcile({ store, tenantId: T })
+      await store.transaction((tx) =>
+        tx.insertMovements([
+          {
+            tenantId: T,
+            network: 'testnet',
+            source: 'horizon',
+            externalId: 'accrual-refund-debit',
+            account: ACCOUNT,
+            direction: 'debit',
+            kind: 'transfer',
+            amount: usdc('4'),
+            memo: { type: 'return', value: creditHash },
+            txHash: 'b'.repeat(64),
+            ledger: 2001,
+            occurredAt: new Date('2026-10-06T12:00:00Z'),
+          },
+        ]),
+      )
+      await reconcile({ store, tenantId: T })
+
+      const receivable = (await store.listJournalEntries({ tenantId: T }))
+        .flatMap((entry) => entry.lines)
+        .filter((line) => line.role === 'receivable' && line.expectationId === invoice.id)
+        .reduce((sum, line) => sum + (line.side === 'debit' ? line.amount.raw : -line.amount.raw), 0n)
+      expect(receivable).toBe(0n)
+      expect((await store.getMovement(T, credit!.id))!.disposition).toBe('allocated')
+      expect((await doctor({ store, tenantId: T })).findings).toEqual([])
+    })
+
+    it('dates a late accrual at the first open instant', async () => {
+      await closePeriod({
+        store,
+        tenantId: T,
+        through: new Date('2099-12-31T23:59:59.999Z'),
+        note: 'closed before accrual',
+      })
+      await store.transaction((tx) => tx.accrualSetMode(T, true))
+      const invoice = await store.transaction((tx) =>
+        tx.insertExpectation({
+          tenantId: T,
+          reference: 'ACCRUAL-CLOSED',
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+      )
+      const [entry] = await store.listJournalEntries({
+        tenantId: T,
+        expectationId: invoice.id,
+      })
+      expect(entry!.effectiveAt.toISOString()).toBe('2100-01-01T00:00:00.000Z')
     })
 
     it('opens an account and seeds both Horizon cursors after the opening ledger', async () => {
@@ -135,11 +285,21 @@ export function describeJournalConformance(
         note: 'Opening',
       })
       for (const source of ['horizon', 'horizon-fees']) {
-        expect(await store.getCursor({ tenantId: T, network: 'testnet', source, account: ACCOUNT }))
-          .toBe(cursorAfterLedger(1000))
+        expect(
+          await store.getCursor({
+            tenantId: T,
+            network: 'testnet',
+            source,
+            account: ACCOUNT,
+          }),
+        ).toBe(cursorAfterLedger(1000))
       }
       const [entry] = await store.listJournalEntries({ tenantId: T })
-      expect(entry).toMatchObject({ kind: 'opening', movementId: null, effectiveAt: occurredAt })
+      expect(entry).toMatchObject({
+        kind: 'opening',
+        movementId: null,
+        effectiveAt: occurredAt,
+      })
       expect(entry!.lines.map((l) => [l.role, l.side, l.account])).toEqual([
         ['cash', 'debit', CASH],
         ['opening_balance', 'credit', 'equity:opening-balances'],
@@ -171,7 +331,10 @@ export function describeJournalConformance(
       const huge = Money.fromRaw(2n ** 70n + 3n, USDC)
       const m = await movement(huge)
       await post(entry(m))
-      const [read] = await store.listJournalEntries({ tenantId: T, movementId: m.id })
+      const [read] = await store.listJournalEntries({
+        tenantId: T,
+        movementId: m.id,
+      })
       expect(read!.lines.map((l) => l.amount.raw)).toEqual([2n ** 70n + 3n, 2n ** 70n + 3n])
     })
 
@@ -180,7 +343,12 @@ export function describeJournalConformance(
       const unbalanced = entry(m, {
         lines: [
           { account: CASH, role: 'cash', side: 'debit', amount: usdc('10') },
-          { account: 'x', role: 'unapplied', side: 'credit', amount: usdc('9') },
+          {
+            account: 'x',
+            role: 'unapplied',
+            side: 'credit',
+            amount: usdc('9'),
+          },
         ],
       })
       await expect(post(unbalanced)).rejects.toMatchObject(constraint('journal_unbalanced'))
@@ -191,15 +359,33 @@ export function describeJournalConformance(
       const m = await movement()
       await expect(post(entry(m, { postingNo: 2 }))).rejects.toMatchObject(constraint('journal_posting_conflict'))
       await post(entry(m))
-      await expect(post(entry(m, { kind: 'reclass', lines: lines(usdc('1'), 'x').map((l) => ({ ...l, role: 'unapplied' })) }))).rejects.toMatchObject(
-        constraint('journal_posting_conflict'),
-      )
+      await expect(
+        post(
+          entry(m, {
+            kind: 'reclass',
+            lines: lines(usdc('1'), 'x').map((l) => ({
+              ...l,
+              role: 'unapplied',
+            })),
+          }),
+        ),
+      ).rejects.toMatchObject(constraint('journal_posting_conflict'))
       const reclass: NewJournalEntry = entry(m, {
         postingNo: 2,
         kind: 'reclass',
         lines: [
-          { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'debit', amount: usdc('10') },
-          { account: 'liabilities:customer-credit', role: 'customer_credit', side: 'credit', amount: usdc('10') },
+          {
+            account: 'liabilities:unapplied-receipts',
+            role: 'unapplied',
+            side: 'debit',
+            amount: usdc('10'),
+          },
+          {
+            account: 'liabilities:customer-credit',
+            role: 'customer_credit',
+            side: 'credit',
+            amount: usdc('10'),
+          },
         ],
       })
       await post(reclass)
@@ -232,8 +418,18 @@ export function describeJournalConformance(
     it('links lines to expectations and exceptions', async () => {
       const m = await movement()
       const [e, x] = await store.transaction(async (tx) => [
-        await tx.insertExpectation({ tenantId: T, reference: `J-${counter}`, account: ACCOUNT, amount: usdc('10') }),
-        await tx.openException({ tenantId: T, code: 'OVERPAYMENT', movementId: m.id, detail: 'x' }),
+        await tx.insertExpectation({
+          tenantId: T,
+          reference: `J-${counter}`,
+          account: ACCOUNT,
+          amount: usdc('10'),
+        }),
+        await tx.openException({
+          tenantId: T,
+          code: 'OVERPAYMENT',
+          movementId: m.id,
+          detail: 'x',
+        }),
       ])
       const linked = entry(m, {
         lines: [
@@ -256,8 +452,18 @@ export function describeJournalConformance(
         kind: 'reclass',
         description: 'Write off suspense',
         lines: [
-          { account: 'expenses:write-off', role: 'uncategorized_expense', side: 'debit', amount: usdc('1') },
-          { account: 'assets:suspense', role: 'other', side: 'credit', amount: usdc('1') },
+          {
+            account: 'expenses:write-off',
+            role: 'uncategorized_expense',
+            side: 'debit',
+            amount: usdc('1'),
+          },
+          {
+            account: 'assets:suspense',
+            role: 'other',
+            side: 'credit',
+            amount: usdc('1'),
+          },
         ],
       })
       expect(manual).toMatchObject({ movementId: null, postingNo: null })
@@ -275,13 +481,27 @@ export function describeJournalConformance(
         effectiveAt: through,
         description: 'Other tenant period remains open',
         lines: [
-          { account: 'assets:suspense', role: 'other', side: 'debit', amount: m.amount },
-          { account: 'liabilities:unapplied-receipts', role: 'other', side: 'credit', amount: m.amount },
+          {
+            account: 'assets:suspense',
+            role: 'other',
+            side: 'debit',
+            amount: m.amount,
+          },
+          {
+            account: 'liabilities:unapplied-receipts',
+            role: 'other',
+            side: 'credit',
+            amount: m.amount,
+          },
         ],
       })
       expect(otherTenantEntry.tenantId).toBe(T2)
 
-      await reopenPeriod({ store, tenantId: T, reason: 'Correcting a source statement' })
+      await reopenPeriod({
+        store,
+        tenantId: T,
+        reason: 'Correcting a source statement',
+      })
       await expect(post(entry(m))).resolves.toMatchObject({ movementId: m.id })
 
       // The history keeps both actions exactly as they were recorded (#220).
@@ -319,7 +539,12 @@ export function describeJournalConformance(
         kind: 'correction',
         lines: [
           { account: CASH, role: 'cash', side: 'credit', amount: m.amount },
-          { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'debit', amount: m.amount },
+          {
+            account: 'liabilities:unapplied-receipts',
+            role: 'unapplied',
+            side: 'debit',
+            amount: m.amount,
+          },
         ],
       })
       await expect(post(correction)).rejects.toMatchObject(constraint('journal_period_closed'))
@@ -485,8 +710,18 @@ export function describeJournalConformance(
         postingNo: 2,
         kind: 'reclass',
         lines: [
-          { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'debit', amount: usdc('10') },
-          { account: 'liabilities:customer-credit', role: 'customer_credit', side: 'credit', amount: usdc('10') },
+          {
+            account: 'liabilities:unapplied-receipts',
+            role: 'unapplied',
+            side: 'debit',
+            amount: usdc('10'),
+          },
+          {
+            account: 'liabilities:customer-credit',
+            role: 'customer_credit',
+            side: 'credit',
+            amount: usdc('10'),
+          },
         ],
       })
       await expect(
@@ -530,8 +765,18 @@ export function describeJournalConformance(
             kind: 'manual',
             description: 'Manual cash test',
             lines: [
-              { account: CASH, role: 'cash', side: 'debit', amount: usdc('10') },
-              { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'credit', amount: usdc('10') },
+              {
+                account: CASH,
+                role: 'cash',
+                side: 'debit',
+                amount: usdc('10'),
+              },
+              {
+                account: 'liabilities:unapplied-receipts',
+                role: 'unapplied',
+                side: 'credit',
+                amount: usdc('10'),
+              },
             ],
           }),
         ),
@@ -544,8 +789,18 @@ export function describeJournalConformance(
             kind: 'manual',
             description: 'Manual issued test',
             lines: [
-              { account: CASH, role: 'issued', side: 'debit', amount: usdc('10') },
-              { account: 'liabilities:unapplied-receipts', role: 'unapplied', side: 'credit', amount: usdc('10') },
+              {
+                account: CASH,
+                role: 'issued',
+                side: 'debit',
+                amount: usdc('10'),
+              },
+              {
+                account: 'liabilities:unapplied-receipts',
+                role: 'unapplied',
+                side: 'credit',
+                amount: usdc('10'),
+              },
             ],
           }),
         ),
@@ -558,8 +813,18 @@ export function describeJournalConformance(
             kind: 'manual',
             description: 'Manual opening balance test',
             lines: [
-              { account: 'assets:suspense', role: 'other', side: 'debit', amount: usdc('10') },
-              { account: 'equity:opening-balances', role: 'opening_balance', side: 'credit', amount: usdc('10') },
+              {
+                account: 'assets:suspense',
+                role: 'other',
+                side: 'debit',
+                amount: usdc('10'),
+              },
+              {
+                account: 'equity:opening-balances',
+                role: 'opening_balance',
+                side: 'credit',
+                amount: usdc('10'),
+              },
             ],
           }),
         ),
@@ -573,8 +838,18 @@ export function describeJournalConformance(
           kind: 'manual',
           description: 'Write off suspense',
           lines: [
-            { account: 'assets:suspense', role: 'other', side: 'credit', amount: usdc('10') },
-            { account: 'expenses:write-off', role: 'uncategorized_expense', side: 'debit', amount: usdc('10') },
+            {
+              account: 'assets:suspense',
+              role: 'other',
+              side: 'credit',
+              amount: usdc('10'),
+            },
+            {
+              account: 'expenses:write-off',
+              role: 'uncategorized_expense',
+              side: 'debit',
+              amount: usdc('10'),
+            },
           ],
         }),
       )
@@ -611,24 +886,54 @@ export function describeJournalConformance(
 
     it('values movements idempotently and reports aging and lots on the same records', async () => {
       const m = await movement()
-      await reconcile({store, tenantId:T})
-      const options = {store, tenantId:T, reportingAsset:USDC, priceSource:new MapPriceSource([])}
+      await reconcile({ store, tenantId: T })
+      const options = {
+        store,
+        tenantId: T,
+        reportingAsset: USDC,
+        priceSource: new MapPriceSource([]),
+      }
       expect((await valueMovements(options)).valued).toBe(1)
       expect((await valueMovements(options)).valued).toBe(0)
-      const lots = await costBasis({store,tenantId:T,asset:USDC,account:ACCOUNT})
+      const lots = await costBasis({
+        store,
+        tenantId: T,
+        asset: USDC,
+        account: ACCOUNT,
+      })
       expect(lots.openLots[0]!.remainingCost.raw).toBe(m.amount.raw)
-      const aging = await agingReport({store,tenantId:T,asOf:new Date('2030-01-01')})
+      const aging = await agingReport({
+        store,
+        tenantId: T,
+        asOf: new Date('2030-01-01'),
+      })
       expect(aging.unexplainedMoney.items[0]!.amount.raw).toBe(m.amount.raw)
     })
 
     it('refuses movement balance adjustments even when racing reconciliation', async () => {
       const m = await movement()
       const [manual] = await Promise.allSettled([
-        postManualEntry({store,tenantId:T,description:'Invalid write-off',reason:'test',lines:[
-          {account:'liabilities:unapplied-receipts',role:'unapplied',side:'debit',amount:m.amount},
-          {account:'income:uncategorized',role:'uncategorized_income',side:'credit',amount:m.amount},
-        ]}),
-        reconcile({store,tenantId:T}),
+        postManualEntry({
+          store,
+          tenantId: T,
+          description: 'Invalid write-off',
+          reason: 'test',
+          lines: [
+            {
+              account: 'liabilities:unapplied-receipts',
+              role: 'unapplied',
+              side: 'debit',
+              amount: m.amount,
+            },
+            {
+              account: 'income:uncategorized',
+              role: 'uncategorized_income',
+              side: 'credit',
+              amount: m.amount,
+            },
+          ],
+        }),
+        reconcile({ store, tenantId: T }),
       ])
       expect(manual.status).toBe('rejected')
       expect(await store.listJournalEntries({tenantId:T,movementId:m.id})).toHaveLength(1)

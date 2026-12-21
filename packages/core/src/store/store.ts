@@ -516,7 +516,14 @@ export interface StoreTx extends StoreReader, JournalTx {
   linkInternalTransfer(link: NewInternalTransferLink): Promise<InternalTransferLink>
   insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening>
   linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink>
-  postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void>
+  accrualSetMode(tenantId: string, active: boolean): Promise<void>
+  postAccrualExpectation(
+    expectationId: string,
+    tenantId: string,
+    direction: Direction,
+    amount: Money,
+    reference: string,
+  ): Promise<void>
   /** Lock the tenant's close state until this transaction ends, then return it. */
   lockJournalPeriod(tenantId: string): Promise<JournalPeriod | null>
   /**
@@ -654,7 +661,10 @@ export interface StoreTx extends StoreReader, JournalTx {
 
 export interface JournalQuery {
   readonly tenantId: string
+  readonly entryId?: string
   readonly movementId?: string
+  readonly expectationId?: string
+  readonly reversesEntryId?: string
   /** Restrict to entries attached to any of these movements. */
   readonly movementIds?: readonly string[]
   /** Filter lines to this account code (matches any entry that has at least one line on this account). */
@@ -799,6 +809,7 @@ export type ConstraintName =
   | 'internal_transfer_invalid'
   | 'internal_transfer_duplicate'
   | 'journal_manual_slot'
+  | 'journal_already_reversed'
   | 'journal_unbalanced'
   | 'journal_posting_conflict'
   | 'journal_cash_mismatch'
@@ -823,7 +834,7 @@ export class StoreError extends Error {
 
 export class NotFoundError extends StoreError {
   constructor(
-    public readonly entity: 'allocation' | 'movement' | 'expectation' | 'exception' | 'account_opening' | 'entity' | 'account_entity' | 'internal_transfer_link' | 'api_key',
+    public readonly entity: 'allocation' | 'movement' | 'expectation' | 'exception' | 'account_opening' | 'entity' | 'account_entity' | 'internal_transfer_link' | 'api_key' | 'journal_entry',
     public readonly id: string,
   ) {
     super('NOT_FOUND', `${entity} ${id} not found`)

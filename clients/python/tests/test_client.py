@@ -13,7 +13,7 @@ import pytest
 from nostro_client import Client, ProblemError, parse_money
 
 API_KEY = "super-secret-key"
-ACCOUNT = "G" + "A" * 55
+ACCOUNT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 
 
 class FakeResponse:

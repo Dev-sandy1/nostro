@@ -15,6 +15,7 @@ import {
   operatorKeyBody,
   postJournalBody,
   query,
+  reverseJournalBody,
   ref,
   removeAccountQuery,
   replayBody,
@@ -560,6 +561,21 @@ export function buildOpenApi() {
           },
         },
       },
+      '/v1/journal/{id}/reverse': {
+        post: {
+          operationId: 'reverseManualJournalEntry',
+          summary: 'Reverse a manual journal entry once',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', minLength: 1 } }],
+          requestBody: { required: true, content: { 'application/json': { schema: reverseJournalBody } } },
+          responses: {
+            '201': ok('JournalEntry', 'Reversal posted'),
+            '404': problem('No such entry in this tenant (`not_found`).'),
+            '409': problem('The entry has already been reversed (`journal_already_reversed`).'),
+            '422': problem('Only an unreversed manual entry can be reversed (`invalid_request`).'),
+            ...errors,
+          },
+        },
+      },
       '/v1/journal.csv': {
         get: {
           operationId: 'exportJournal',
@@ -619,6 +635,7 @@ export function buildOpenApi() {
             { name: 'knownAt', in: 'query', required: false, schema: { type: 'string', format: 'date-time' }, description: 'Only include entries posted at or before this instant. Reproduces the report exactly as it was first seen.' },
             { name: 'entityId', in: 'query', required: false, schema: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Only lines belonging to this entity.' },
             { name: 'consolidated', in: 'query', required: false, schema: { type: 'string', enum: ['true', 'false'] }, description: 'Eliminate matched due-to/due-from amounts between entities of the tenant; cannot be combined with entityId.' },
+            { name: 'by', in: 'query', required: false, schema: { type: 'string', minLength: 1, maxLength: 100 }, description: 'Split every account by this stored dimension.' },
           ],
           responses: { '200': ok('TrialBalanceReport'), ...errors },
         },

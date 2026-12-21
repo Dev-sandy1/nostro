@@ -406,7 +406,15 @@ export function checkJournalEntry(
       throw new ConstraintError('journal_manual_slot', 'movement balance roles require a movement; use other for independent adjustments')
     }
   }
-  if (movement === null) return
+  if (movement === null) {
+    if (entry.kind === 'accrual' && entry.postingNo !== existing.length + 1) {
+      throw new ConstraintError(
+        'journal_posting_conflict',
+        `expectation ${entry.expectationId} has ${existing.length} accrual entries, so the next is posting ${existing.length + 1}, not ${entry.postingNo}`,
+      )
+    }
+    return
+  }
 
   const expected = existing.length + 1
   if (entry.postingNo !== expected) {

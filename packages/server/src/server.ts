@@ -85,6 +85,7 @@ import {
   expectationMatches,
   parseAsset,
   postManualEntry,
+  reverseManualEntry,
   renderOfx,
   replayDecisions,
   reportChanges,
@@ -104,7 +105,6 @@ import { HttpProblem } from './problem.js'
 import { checkSchema } from './validate.js'
 import { isValidAccountId } from '@nostro-labs/nostro'
 import {
-  ACCOUNT,
   UINT64,
   accountBody,
   accountParams,
@@ -121,6 +121,7 @@ import {
   operatorKeyBody,
   postJournalBody,
   query,
+  reverseJournalBody,
   removeAccountQuery,
   replayBody,
   resolveBody,
@@ -615,11 +616,6 @@ export function createServer(options: ServerOptions): FastifyInstance {
 
 
       const ACCOUNT_SHAPE = /^G[A-Z2-7]{55}$/
-      const accountFieldName = (path: string) => {
-        const last = path.split('.').pop() ?? path
-        return last
-      }
-      const isAccountKey = (key: string) => key === 'account' || key === 'counterparty' || key === 'payer' || key === 'payers'
       const walkAccounts = (value: unknown, path: string, bad: string[]): void => {
         if (Array.isArray(value)) {
           value.forEach((v, i) => walkAccounts(v, `${path}[${i}]`, bad))
@@ -1294,7 +1290,40 @@ export function createServer(options: ServerOptions): FastifyInstance {
         },
       )
 
-      v1.get<{ Querystring: { from?: string; to?: string; entityId?: string; inReportingCurrency?: boolean } }>(
+      v1.post<{
+        Params: { id: string }
+        Body: { reason: string; note?: string; postedBy?: string; effectiveAt?: string }
+      }>(
+        '/journal/:id/reverse',
+        { schema: { params: idParams, body: reverseJournalBody } },
+        async ({ tenantId, params, body }, reply) => {
+          try {
+            const entry = await reverseManualEntry({
+              store,
+              tenantId,
+              entryId: params.id,
+              reason: body.reason,
+              ...(body.note !== undefined ? { note: body.note } : {}),
+              ...(body.postedBy !== undefined ? { postedBy: body.postedBy } : {}),
+              ...(body.effectiveAt !== undefined ? { effectiveAt: new Date(body.effectiveAt) } : {}),
+            })
+            reply.status(201)
+            return journalEntryJson(entry)
+          } catch (err) {
+            if (err instanceof NotFoundError) throw new HttpProblem(404, 'not_found', err.message)
+            if (err instanceof ConstraintError && err.constraint === 'journal_already_reversed') {
+              throw new HttpProblem(409, 'journal_already_reversed', err.message)
+            }
+            if (err instanceof ValidationError || err instanceof PrecisionError || err instanceof InvalidAssetError) {
+              throw new HttpProblem(422, 'invalid_request', err.message)
+            }
+            if (err instanceof ConstraintError) throw new HttpProblem(422, 'invalid_request', err.message)
+            throw err
+          }
+        },
+      )
+
+      v1.get<{ Querystring: { from?: string; to?: string; entityId?: string; inReportingCurrency?: boolean; dimension?: string | string[] } }>(
         '/journal.csv',
         { schema: { querystring: query.journalCsv } },
         async ({ tenantId, query: q }, reply) => {
@@ -1306,6 +1335,9 @@ export function createServer(options: ServerOptions): FastifyInstance {
             ...(effectiveBefore === undefined ? {} : { to: effectiveBefore }),
             ...entityFilter(q),
             ...(q.inReportingCurrency === true ? { inReportingCurrency: true } : {}),
+            ...(q.dimension === undefined
+              ? {}
+              : { dimensions: Array.isArray(q.dimension) ? q.dimension : [q.dimension] }),
           })
           return reply
             .type('text/csv; charset=utf-8')
@@ -1328,7 +1360,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
         }
       }
 
-      v1.get<{ Querystring: { asOf?: string; knownAt?: string; entityId?: string; consolidated?: string } }>(
+      v1.get<{ Querystring: { asOf?: string; knownAt?: string; entityId?: string; consolidated?: string; by?: string } }>(
         '/reports/trial-balance',
         {
           schema: {
@@ -1340,6 +1372,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
                 knownAt: { type: 'string', format: 'date-time' },
                 entityId: { type: 'string', minLength: 1, maxLength: 100 },
                 ...consolidatedQuery,
+                by: { type: 'string', minLength: 1, maxLength: 100 },
               },
             },
           },
@@ -1348,7 +1381,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
           refuseConsolidatedWithEntity(q)
           const asOf = q.asOf !== undefined ? new Date(q.asOf) : undefined
           const knownAt = q.knownAt !== undefined ? new Date(q.knownAt) : undefined
-          const report = await trialBalance({ store, tenantId, ...(asOf !== undefined ? { asOf } : {}), ...(knownAt !== undefined ? { knownAt } : {}), ...entityFilter(q), ...consolidatedFlag(q) })
+          const report = await trialBalance({ store, tenantId, ...(asOf !== undefined ? { asOf } : {}), ...(knownAt !== undefined ? { knownAt } : {}), ...(q.by === undefined ? {} : { by: q.by }), ...entityFilter(q), ...consolidatedFlag(q) })
           return {
             balanced: report.balanced,
             consolidated: report.consolidated,
@@ -1356,6 +1389,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
             assetTotals: report.assetTotals.map((t) => ({ asset: t.asset, net: t.net.toString() })),
             lines: report.lines.map((l) => ({
               account: l.account,
+              ...(q.by === undefined ? {} : { dimension: l.dimension ?? '' }),
               asset: l.asset,
               totalDebits: l.totalDebits.toString(),
               totalCredits: l.totalCredits.toString(),

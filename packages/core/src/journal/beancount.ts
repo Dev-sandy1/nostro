@@ -27,6 +27,14 @@ function beancountAccount(code: string): string {
   return account
 }
 
+/** A dimension name as a Beancount metadata key: a lowercase letter, then letters, digits, dashes or underscores. */
+function beancountKey(dimension: string): string {
+  if (!/^[a-z][A-Za-z0-9_-]*$/.test(dimension)) {
+    throw new Error(`Dimension ${JSON.stringify(dimension)} cannot be used as a Beancount metadata key.`)
+  }
+  return dimension
+}
+
 function commodityFor(asset: string, commodityMap: Readonly<Record<string, string>>): string {
   const commodity = commodityMap[asset]
   if (!Object.hasOwn(commodityMap, asset) || typeof commodity !== 'string' || !/^[A-Z][A-Z0-9]*$/.test(commodity)) {
@@ -97,6 +105,7 @@ function transactionHeader(entry: JournalEntry): string {
 
 /** Beancount ledger text, with validated accounts, per-issuer commodities and open directives. */
 export async function* journalBeancountRows(options: JournalBeancountOptions): AsyncGenerator<string> {
+  for (const dim of options.dimensions ?? []) beancountKey(dim)
   const snapshot = await validate(options)
   const accountNames = [...snapshot.accounts.keys()].filter((account) => !snapshot.opened.has(account)).sort()
   for (const account of accountNames) {
@@ -124,6 +133,10 @@ export async function* journalBeancountRows(options: JournalBeancountOptions): A
       const amount = `${line.side === 'debit' ? '' : '-'}${line.amount.toString()}`
       const commodity = commodityFor(line.amount.asset, options.commodityMap)
       yield `  ${account}  ${amount} ${commodity}\n`
+      for (const dim of options.dimensions ?? []) {
+        const value = (line.dimensions ?? {})[dim]
+        if (value !== undefined && value !== '') yield `    ${beancountKey(dim)}: ${quoted(value)}\n`
+      }
       if (line.expectationId !== null) {
         if (!references.has(line.expectationId)) {
           references.set(line.expectationId, (await store.getExpectation(tenantId, line.expectationId))?.reference ?? null)

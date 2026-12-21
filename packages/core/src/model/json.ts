@@ -128,12 +128,16 @@ export interface JournalLineJson {
   readonly asset: AssetId
   readonly expectationId: string | null
   readonly exceptionId: string | null
+  /** The linked expectation's metadata at posting time (issue #217). */
+  readonly dimensions?: Readonly<Record<string, string>> | null
 }
 
 export interface JournalEntryJson {
   readonly id: string
   readonly seq: number
   readonly movementId: string | null
+  readonly expectationId: string | null
+  readonly reversesEntryId: string | null
   readonly postingNo: number | null
   readonly kind: JournalEntryKind
   readonly effectiveAt: string
@@ -238,6 +242,8 @@ export function journalEntryJson(j: JournalEntry): JournalEntryJson {
     id: j.id,
     seq: j.seq,
     movementId: j.movementId,
+    expectationId: j.expectationId,
+    reversesEntryId: j.reversesEntryId,
     postingNo: j.postingNo,
     kind: j.kind,
     effectiveAt: j.effectiveAt.toISOString(),
@@ -252,6 +258,7 @@ export function journalEntryJson(j: JournalEntry): JournalEntryJson {
       asset: l.amount.asset,
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
+      ...(l.dimensions === undefined ? {} : { dimensions: l.dimensions }),
     })),
   }
 }
@@ -414,6 +421,8 @@ export function journalEntryFromJson(j: JournalEntryJson, tenantId = ''): Journa
     tenantId,
     seq: j.seq,
     movementId: j.movementId,
+    expectationId: j.expectationId,
+    reversesEntryId: j.reversesEntryId,
     postingNo: j.postingNo,
     kind: j.kind,
     effectiveAt: new Date(j.effectiveAt),
@@ -427,6 +436,7 @@ export function journalEntryFromJson(j: JournalEntryJson, tenantId = ''): Journa
       amount: moneyFromJson(l.amount, l.asset),
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
+      ...(l.dimensions === undefined ? {} : { dimensions: l.dimensions }),
     })),
   }
 }

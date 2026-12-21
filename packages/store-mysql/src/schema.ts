@@ -75,6 +75,7 @@ const CURRENT_LINE_ROLES = list([
   'other',
 ])
 const CURRENT_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening'])
+const ACCRUAL_ENTRY_KINDS = list(['initial', 'reclass', 'correction', 'conversion', 'manual', 'opening', 'accrual'])
 const EVENT_TYPES = list([
   'movement.decided',
   'expectation.partially_paid',
@@ -788,6 +789,11 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
       CONSTRAINT movement_source_records_record_fk FOREIGN KEY (source_record_id) REFERENCES ${s}.source_records(id)
     )${ENGINE}`,
   ],
+  (s) => [
+    `CREATE TABLE ${s}.networks (
+      label ${T} NOT NULL PRIMARY KEY, passphrase TEXT NOT NULL, pinned_at ${TIME} NOT NULL
+    )${ENGINE}`,
+  ],
   // API keys: an expiry, a rate limit and the key that replaced them (issue #255).
   // Existing keys get NULL in each: they never expire and use the server's default rate.
   (s) => [
@@ -800,10 +806,111 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
   (s) => [
     `CREATE INDEX movements_memo_value ON ${s}.movements (tenant_id, memo_value)`,
     `CREATE INDEX movements_memo_text ON ${s}.movements (tenant_id, memo_text(28))`,
+  ],
   (s) => [
-    `CREATE TABLE ${s}.networks (
-      label ${T} NOT NULL PRIMARY KEY, passphrase TEXT NOT NULL, pinned_at ${TIME} NOT NULL
-    )${ENGINE}`,
+    `ALTER TABLE ${s}.journal_entries
+       ADD COLUMN expectation_id ${T} REFERENCES ${s}.expectations (id) AFTER movement_id,
+       DROP CHECK journal_entries_posting_pair_check,
+       ADD CONSTRAINT journal_entries_posting_pair_check CHECK (
+         (movement_id IS NOT NULL AND expectation_id IS NULL AND posting_no IS NOT NULL) OR
+         (movement_id IS NULL AND expectation_id IS NOT NULL AND posting_no IS NOT NULL) OR
+         (movement_id IS NULL AND expectation_id IS NULL AND posting_no IS NULL)
+       ),
+       DROP CHECK journal_entries_kind_check,
+       ADD CONSTRAINT journal_entries_kind_check CHECK (kind IN (${ACCRUAL_ENTRY_KINDS})),
+       ADD CONSTRAINT journal_entries_expectation_posting_unique UNIQUE (tenant_id, expectation_id, posting_no)`,
+    `DROP TRIGGER ${s}.journal_entries_append_only_u`,
+    `DROP TRIGGER ${s}.journal_entries_append_only_d`,
+    `CREATE TEMPORARY TABLE legacy_accrual_entries AS
+       SELECT grouped.id, grouped.expectation_id,
+            ROW_NUMBER() OVER (PARTITION BY grouped.tenant_id, grouped.expectation_id ORDER BY grouped.seq) AS posting_no
+        FROM (
+          SELECT e.id, e.tenant_id, e.seq, MIN(l.expectation_id) AS expectation_id
+           FROM ${s}.journal_entries e
+           JOIN ${s}.journal_lines l ON l.entry_id = e.id
+          WHERE e.kind = 'manual'
+            AND e.description LIKE 'Accrual for expectation %'
+            AND l.expectation_id IS NOT NULL
+          GROUP BY e.id, e.tenant_id, e.seq
+        ) grouped`,
+    `UPDATE ${s}.journal_entries e
+       JOIN legacy_accrual_entries legacy ON legacy.id = e.id
+        SET e.expectation_id = legacy.expectation_id, e.posting_no = legacy.posting_no, e.kind = 'accrual'`,
+    `DROP TEMPORARY TABLE legacy_accrual_entries`,
+    `CREATE TRIGGER journal_entries_append_only_u BEFORE UPDATE ON ${s}.journal_entries
+       FOR EACH ROW BEGIN
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the journal is append-only';
+       END`,
+    // Keep main's tenant removal check: removeTenant may delete this tenant's entries.
+    `CREATE TRIGGER journal_entries_append_only_d BEFORE DELETE ON ${s}.journal_entries
+       FOR EACH ROW BEGIN
+         IF COALESCE(@nostro_tenant_removal, '') = '' OR @nostro_tenant_removal <> OLD.tenant_id THEN
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the journal is append-only';
+         END IF;
+       END`,
+    `CREATE INDEX journal_entries_expectation ON ${s}.journal_entries (tenant_id, expectation_id, seq)`,
+  ],
+  // Reversal links and frozen dimension snapshots (issues #216, #217).
+  (s) => [
+    `ALTER TABLE ${s}.journal_entries ADD COLUMN reverses_entry_id ${T} NULL REFERENCES ${s}.journal_entries (id)`,
+    `ALTER TABLE ${s}.journal_entries ADD CONSTRAINT journal_entries_reversal UNIQUE (tenant_id, reverses_entry_id)`,
+    `ALTER TABLE ${s}.journal_lines ADD COLUMN dimensions JSON NULL`,
+  ],
+  // Webhook retry state, parked events and idempotency keys (issues #246, #249).
+  (s) => [
+    `CREATE TABLE IF NOT EXISTS ${s}.webhook_retry_states (
+       tenant_id            ${T} NOT NULL,
+       consumer             ${T} NOT NULL,
+       consecutive_failures INT NOT NULL CONSTRAINT webhook_retry_states_failures_check CHECK (consecutive_failures >= 0),
+       next_attempt_at      ${TIME} NOT NULL,
+       last_failure_reason  TEXT,
+       PRIMARY KEY (tenant_id, consumer)
+     )${ENGINE}`,
+    `CREATE TABLE IF NOT EXISTS ${s}.webhook_parked_events (
+       id            ${T} PRIMARY KEY,
+       tenant_id     ${T} NOT NULL,
+       consumer      ${T} NOT NULL,
+       event_seq     BIGINT NOT NULL CONSTRAINT webhook_parked_events_seq_check CHECK (event_seq >= 0),
+       parked_at     ${TIME} NOT NULL,
+       parked_reason TEXT NOT NULL,
+       refusal_count INT NOT NULL CONSTRAINT webhook_parked_events_count_check CHECK (refusal_count >= 1)
+     )${ENGINE}`,
+    `CREATE INDEX webhook_parked_events_consumer ON ${s}.webhook_parked_events (tenant_id, consumer, event_seq)`,
+    `CREATE TABLE IF NOT EXISTS ${s}.idempotency_keys (
+       id            ${T} NOT NULL,
+       tenant_id     ${T} NOT NULL,
+       fingerprint   ${T} NOT NULL,
+       status_code   INT NOT NULL CONSTRAINT idempotency_keys_status_check CHECK (status_code BETWEEN 100 AND 599),
+       response_body LONGTEXT NOT NULL,
+       created_at    ${TIME} NOT NULL,
+       expires_at    ${TIME} NOT NULL,
+       PRIMARY KEY (tenant_id, fingerprint)
+     )${ENGINE}`,
+    `CREATE INDEX idempotency_keys_expiry ON ${s}.idempotency_keys (expires_at)`,
+  ],
+  (s) => [
+    `ALTER TABLE ${s}.allocations
+       ADD CONSTRAINT allocations_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT allocations_expectation_fk FOREIGN KEY (expectation_id) REFERENCES ${s}.expectations(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.decisions
+       ADD CONSTRAINT decisions_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.exceptions
+       ADD CONSTRAINT exceptions_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT exceptions_expectation_fk FOREIGN KEY (expectation_id) REFERENCES ${s}.expectations(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.journal_entries
+       ADD CONSTRAINT journal_entries_movement_fk FOREIGN KEY (movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.journal_lines
+       ADD CONSTRAINT journal_lines_entry_fk FOREIGN KEY (entry_id) REFERENCES ${s}.journal_entries(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT journal_lines_expectation_fk FOREIGN KEY (expectation_id) REFERENCES ${s}.expectations(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT journal_lines_exception_fk FOREIGN KEY (exception_id) REFERENCES ${s}.exceptions(id) ON DELETE RESTRICT`,
+    `ALTER TABLE ${s}.refund_links
+       ADD CONSTRAINT refund_links_credit_fk FOREIGN KEY (credit_movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT,
+       ADD CONSTRAINT refund_links_refund_fk FOREIGN KEY (refund_movement_id) REFERENCES ${s}.movements(id) ON DELETE RESTRICT`,
+  ],
+  (s) => [
+    `CREATE INDEX allocations_tenant_seq ON ${s}.allocations (tenant_id, seq)`,
+    `CREATE INDEX decisions_tenant_seq ON ${s}.decisions (tenant_id, seq)`,
+    `CREATE INDEX refund_links_tenant_seq ON ${s}.refund_links (tenant_id, seq)`,
   ],
 ]
 

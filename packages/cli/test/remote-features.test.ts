@@ -9,7 +9,7 @@ import { main } from '../src/main.js'
 
 const KEY = 'cli-remote-'.padEnd(40, '9')
 const G1 = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
-const G2 = 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBJ5G'
+const G2 = 'GAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCF6M'
 
 describe('CLI remote features (#251, #252, #253)', () => {
   it('nostro export --api, expectations --api, and audit --api work against a real server', async () => {

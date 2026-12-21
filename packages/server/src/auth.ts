@@ -154,7 +154,8 @@ export function storedKeys(store: Store, options: { readonly flushEveryMs?: numb
       tenantId: row.tenantId,
       scopes: new Set(row.scopes.filter(isScope)),
       keyId: row.id,
-      ratePerMinute: row.ratePerMinute,
+      // A key without its own rate uses the server's default.
+      ...(row.ratePerMinute == null ? {} : { ratePerMinute: row.ratePerMinute }),
     }
     keyLabels.set(principal, row.label)
     return principal

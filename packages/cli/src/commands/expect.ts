@@ -100,14 +100,9 @@ export function expectationOf(args: Args, tenantId: string): NewExpectation {
   }
 }
 
-/** Inserts one expectation, and posts its accrual when accrual is switched on for the tenant. */
+/** Store writes own any enabled-mode accrual posting. */
 export async function recordExpectation(tx: StoreTx, expectation: NewExpectation): Promise<Expectation> {
-  const e = await tx.insertExpectation(expectation)
-  const accrualActive = await tx.accrualGetMode(expectation.tenantId)
-  if (accrualActive) {
-    await tx.postAccrualExpectation(e.id, expectation.tenantId, e.direction, e.amount, e.reference)
-  }
-  return e
+  return tx.insertExpectation(expectation)
 }
 
 export const expect: Command = {

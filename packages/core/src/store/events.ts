@@ -66,6 +66,8 @@ export interface NewOutboxEvent {
 
 export interface EventQuery {
   readonly tenantId: string
+  /** Restrict events to one movement, expectation or exception. */
+  readonly subjectId?: string
   /** Events with `seq` greater than this. */
   readonly afterSeq?: number
   readonly limit?: number

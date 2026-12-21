@@ -107,6 +107,13 @@ export interface CreateScheduleBody {
   readonly endAt?: string
 }
 
+export interface ReverseJournalEntryBody {
+  readonly reason: string
+  readonly note?: string
+  readonly postedBy?: string
+  readonly effectiveAt?: string
+}
+
 export interface PostJournalEntryBody {
   readonly description: string
   readonly reason: string
@@ -120,6 +127,7 @@ export interface PostJournalEntryBody {
     readonly side: 'debit' | 'credit'
     readonly amount: string
     readonly asset?: string
+    readonly entityId?: string
   }[]
 }
 
@@ -290,12 +298,14 @@ export interface JournalCsvParams {
   readonly from?: string
   readonly to?: string
   readonly entityId?: string
+  readonly dimension?: string | readonly string[]
 }
 
 export interface TrialBalanceParams {
   readonly asOf?: string
   readonly knownAt?: string
   readonly entityId?: string
+  readonly by?: string
   readonly consolidated?: 'true' | 'false'
 }
 

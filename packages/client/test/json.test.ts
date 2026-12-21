@@ -19,8 +19,8 @@ import {
   scheduleJson,
 } from '@nostro-labs/nostro'
 
-const A = 'G' + 'A'.repeat(55)
-const B = 'G' + 'B'.repeat(55)
+const A = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
+const B = 'GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H'
 const at = new Date('2026-01-01T00:00:00.000Z')
 
 describe('JSON wire format round trips', () => {

@@ -87,12 +87,16 @@ try {
     check(true, command.length > 100 ? `${command.slice(0, 97)}...` : command)
   }
 
-  // The resolve commands the app suggests run as given.
+  // The resolve commands the app suggests run as given. The account's starting balance matches no
+  // invoice, so the app leaves its reference to a person; the README says to ignore it.
   const invoices = () => JSON.parse(sh('curl -sf http://127.0.0.1:3001/invoices'))
   const exceptions = JSON.parse(sh('curl -sf http://127.0.0.1:3001/exceptions'))
-  check(exceptions.length === 2, `the app lists ${exceptions.length} open exceptions, each with a resolve command`)
+  check(exceptions.length === 3, `the app lists ${exceptions.length} open exceptions, each with a resolve command`)
   for (const x of exceptions) {
-    const command = x.resolve.replace('<reference>', 'INV-1003')
+    const startingBalance = x.code === 'UNEXPECTED_CREDIT' && x.amount === '100.0000000' && x.resolve.includes('<reference>')
+    const command = startingBalance
+      ? x.resolve.replace(/--apply <reference> --note "[^"]*"/, '--ignore --note "the account\'s starting balance"')
+      : x.resolve
     sh(command)
     check(true, command)
   }
@@ -102,10 +106,13 @@ try {
   check(JSON.parse(sh('curl -sf http://127.0.0.1:3001/exceptions')).length === 0, 'no exception is left open')
 
   // Ctrl-C.
-  const exited = new Promise((resolve) => server.once('exit', (code) => resolve(code)))
+  const exited = new Promise((resolve) => server.once('exit', (code, signal) => resolve(code ?? signal)))
   process.kill(-server.pid, 'SIGINT')
   const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r('timeout'), 20_000))])
-  check(code === 0, `Ctrl-C stops npm start cleanly (exit ${code})`)
+  // npm re-raises the SIGINT it was sent once its script has exited, so npm itself ends by that signal.
+  // What matters is that start.mjs stopped nostro serve cleanly first.
+  const stoppedCleanly = (code === 0 || code === 'SIGINT') && /\[nostro\] Stopped\./.test(server.output())
+  check(stoppedCleanly, `Ctrl-C stops npm start cleanly (exit ${code})`)
   server = undefined
 } catch (err) {
   console.log(err.stdout ?? '', err.stderr ?? '', err.message)
