@@ -1,4 +1,4 @@
-import type { ExceptionCode, ExceptionDecision, ExceptionRecord, Movement } from '@nostro-labs/nostro'
+import type { ExceptionDecision, ExceptionRecord, Movement } from '@nostro-labs/nostro'
 import { EXCEPTION_CODES, ValidationError, PrecisionError, sumAmounts } from '@nostro-labs/nostro'
 import { COMMON, UsageError, string, tenant } from '../args.js'
 import { withBackend } from '../backend.js'
@@ -257,11 +257,12 @@ ${COMMON_HELP}`,
         if (page.length === 0) break
         for (const x of page) {
           seq = x.seq
+          const current = await backend.getException(tenantId, x.id)
+          if (current === null || current.exception.status !== 'open') continue
           reviewed++
-          const detail = await backend.getException(tenantId, x.id)
-          const movement = detail?.movement ?? (x.movementId === null ? null : (await backend.getMovement(tenantId, x.movementId))?.movement ?? null)
-          const candidates = await refreshCandidates(backend, tenantId, x.evidence)
-          await write(io.stdout, `\n${describe(x, movement, candidates)}`)
+          const movement = current.movement ?? (x.movementId === null ? null : (await backend.getMovement(tenantId, x.movementId))?.movement ?? null)
+          const candidates = await refreshCandidates(backend, tenantId, current.exception.evidence)
+          await write(io.stdout, `\n${describe(current.exception, movement, candidates)}`)
 
           let settled = false
           while (!settled && !quit) {
@@ -280,9 +281,11 @@ ${COMMON_HELP}`,
                 await write(io.stdout, `Refused: ${clean(err.message)} Nothing was changed.\n`)
                 continue
               }
-              const e = err as { code?: string; status?: number; message?: string }
-              const current = await backend.getException(tenantId, x.id)
-              if (current === null || current.exception.status !== 'open') {
+              const errObj = err as { code?: string; status?: number; message?: string; name?: string }
+              const current = await backend.getException(tenantId, x.id).catch(() => null)
+              const conflictCodes = new Set(['disposition_unsupported','movement_not_open','movement_already_decided','exception_not_open','allocation_over_movement','allocation_over_expectation','allocation_asset','allocation_currency_mismatch','expectation_reference_not_found'])
+              const isConflict = errObj.status === 409 || (typeof errObj.code === 'string' && conflictCodes.has(errObj.code)) || errObj.name === 'ConstraintError'
+              if (isConflict || current === null || current.exception.status !== 'open') {
                 await write(io.stdout, `Not applied: ${refusalMessage(err)} Someone else changed it; moving on.\n`)
                 settled = true
                 break

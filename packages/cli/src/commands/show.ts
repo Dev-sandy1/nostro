@@ -99,22 +99,25 @@ ${COMMON_HELP}`,
       }
 
       if (found.kind === 'movement') {
-        const detail = await backend.getMovement(tenantId, found.movement.id)
+        const detail = await backend.getMovement(tenantId, found.movement.id) as any
         if (detail === null) throw new CliError(`No movement ${found.movement.id}.`)
         const sourceRecords = withSource ? await backend.listSourceRecords(tenantId, found.movement.id) : undefined
         if (asJson) {
           await write(io.stdout, json(sourceRecords === undefined ? detail : { ...detail, sourceRecords }))
           return 0
         }
-        const m = detail.movement
+        const m: any = detail.movement
+        const amountText = typeof m.amount === 'string' ? `${m.amount} ${assetLabel(m.asset)}` : money(m.amount)
+        const occurred = typeof m.occurredAt === 'string' ? m.occurredAt.slice(0, 16).replace('T', ' ') : when(m.occurredAt)
+        const memo = m.memo?.type ? (m.memo.type === 'text' ? (m.memo.text ?? m.memo.value ?? '') : (m.memo.type === 'id' ? String(m.memo.id ?? m.memo.value ?? '') : (m.memo.hash ?? m.memo.value ?? ''))) : memoLabel(m.memo)
         await write(
           io.stdout,
           lines([
             `Movement ${m.id}`,
-            `  ${m.direction} ${money(m.amount)}   occurred ${when(m.occurredAt)} UTC   ledger ${m.ledger}   ${m.disposition}`,
-            `  counterparty ${clean(m.counterparty ?? '-')}   memo ${clean(memoLabel(m.memo) || '-')}`,
+            `  ${m.direction} ${amountText}   occurred ${occurred} UTC   ledger ${m.ledger}   ${m.disposition}`,
+            `  counterparty ${clean(m.counterparty ?? '-')}   memo ${clean(String(memo || '-'))}`,
             `  account ${clean(m.account)}   transaction ${clean(m.txHash ?? '-')}`,
-            section('Allocations', (detail.allocations ?? []).map((a: any) => allocationLine({ expectationId: a.expectationId, strategy: a.strategy, score: a.score, amountText: `${a.amount.toString?.() ?? a.amount} ${assetLabel(a.asset ?? a.amount?.asset)}` }))),
+            section('Allocations', (detail.allocations ?? []).map((a: any) => allocationLine({ expectationId: a.expectationId, strategy: a.strategy, score: a.score ?? null, amountText: typeof a.amount === 'string' ? `${a.amount} ${assetLabel(a.asset)}` : `${a.amount.toString?.() ?? a.amount} ${assetLabel(a.asset ?? a.amount?.asset)}` }))),
             section('Exceptions', (detail.exceptions ?? []).map((x: any) => `${x.code} ${x.status}: ${clean(x.detail)}`)),
             section('Journal', (detail.journal ?? []).map((j: any) => journalLine(j))),
             sourceRecords === undefined ? '' : section('Source records', (sourceRecords as any[]).map((r: any) => `${r.kind} ${r.id} sha256:${r.digest}\n${JSON.stringify(r.json, null, 2)}`)),

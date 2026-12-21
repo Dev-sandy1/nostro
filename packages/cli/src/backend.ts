@@ -325,15 +325,13 @@ class LocalBackend implements Backend {
       ...(filter.to === undefined ? {} : { occurredBefore: filter.to }),
       ...(filter.fromLedger === undefined ? {} : { fromLedger: filter.fromLedger }),
       ...(filter.toLedger === undefined ? {} : { toLedger: filter.toLedger }),
-    })
+    } as any)
   }
 
   async getMovement(tenantId: string, id: string): Promise<MovementDetailResult | null> {
     const movement = await this.store.getMovement(tenantId, id)
     if (movement === null) return null
-    const detail = await movementDetail({ store: this.store, tenantId, movement })
-    const d = detail as unknown as MovementDetailResult
-    return { ...d, movement }
+    return await movementDetail({ store: this.store, tenantId, movement }) as unknown as MovementDetailResult
   }
 
   async listSourceRecords(tenantId: string, movementId: string): Promise<readonly unknown[]> {
@@ -636,22 +634,13 @@ class ApiBackend implements Backend {
       return { dryRun: true, created: 0, wouldCreate, skipped, conflicts, refused }
     }
     let created = 0; let skipped = 0; const conflicts: { line: number; reference: string; reason: string }[] = []; const refused: { line: number; error: string }[] = []
-    for (let start = 0; start < items.length; start += 100) {
-      const chunk = items.slice(start, start + 100)
-      try {
-        const res = await this.client.batchCreateExpectations(chunk.map((i) => this.toCreateBody(i))) as unknown as { data: { index: number; reference: string | null; status: string; problem?: { code: string; detail: string } }[] }
-        for (const row of res.data ?? []) {
-          const line = start + row.index + 1
-          if (row.status === 'created') created++
-          else if (row.status === 'unchanged') skipped++
-          else if (row.status === 'conflict') conflicts.push({ line, reference: row.reference ?? '', reason: 'differs from the recorded expectation; the recorded expectation is unchanged' })
-          else refused.push({ line, error: row.problem?.detail ?? row.status })
-        }
-      } catch (err) {
-        const p = err as { detail?: string; message?: string }
-        refused.push({ line: start + 1, error: `request failed after ${created} row(s) were recorded: ${p.detail ?? p.message ?? 'unknown error'}. Run again; already recorded rows will be skipped.` })
-        return { dryRun: false, created, wouldCreate: created, skipped, conflicts, refused }
-      }
+    const res = await this.client.batchCreateExpectations(items.map((i) => this.toCreateBody(i))) as unknown as { data: { index: number; reference: string | null; status: string; problem?: { code: string; detail: string } }[] }
+    for (const row of res.data ?? []) {
+      const line = row.index + 1
+      if (row.status === 'created') created++
+      else if (row.status === 'unchanged') skipped++
+      else if (row.status === 'conflict') conflicts.push({ line, reference: row.reference ?? '', reason: 'differs from the recorded expectation; the recorded expectation is unchanged' })
+      else refused.push({ line, error: row.problem?.detail ?? row.status })
     }
     return { dryRun: false, created, wouldCreate: created, skipped, conflicts, refused }
   }
@@ -671,30 +660,38 @@ class ApiBackend implements Backend {
 
   async resolveException(tenantId: string, exceptionId: string, decision: ExceptionDecision): Promise<ResolutionReport> {
     void tenantId
-    const report = await this.client.resolveException(exceptionId, decision as never)
-    return resolutionFromJson(report as never)
+    try {
+      const report = await this.client.resolveException(exceptionId, decision as never)
+      return resolutionFromJson(report as never)
+    } catch (err) {
+      throw problemError(err)
+    }
   }
 
   async resolveExceptions(tenantId: string, decisions: readonly { exceptionId: string; decision: ExceptionDecision }[], mode: 'atomic' | 'row'): Promise<BatchReport> {
     void tenantId
-    const report = await this.client.resolveExceptions({
-      mode,
-      decisions: decisions.map((d) => ({ exceptionId: d.exceptionId, decision: d.decision })),
-    })
-    const r = report as {
-      applied: number
-      errors: number
-      results: readonly { index: number; exceptionId: string; result?: unknown; error?: { code: string; detail: string } }[]
-    }
-    return {
-      applied: r.applied,
-      errors: r.errors,
-      results: r.results.map((row) => ({
-        index: row.index,
-        exceptionId: row.exceptionId,
-        ...(row.result === undefined || row.result === null ? {} : { result: resolutionFromJson(row.result as never) }),
-        ...(row.error === undefined || row.error === null ? {} : { error: row.error }),
-      })),
+    try {
+      const report = await this.client.resolveExceptions({
+        mode,
+        decisions: decisions.map((d) => ({ exceptionId: d.exceptionId, decision: d.decision })),
+      })
+      const r = report as {
+        applied: number
+        errors: number
+        results: readonly { index: number; exceptionId: string; result?: unknown; error?: { code: string; detail: string } }[]
+      }
+      return {
+        applied: r.applied,
+        errors: r.errors,
+        results: r.results.map((row) => ({
+          index: row.index,
+          exceptionId: row.exceptionId,
+          ...(row.result === undefined || row.result === null ? {} : { result: resolutionFromJson(row.result as never) }),
+          ...(row.error === undefined || row.error === null ? {} : { error: row.error }),
+        })),
+      }
+    } catch (err) {
+      throw problemError(err)
     }
   }
 

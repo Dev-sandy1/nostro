@@ -252,7 +252,7 @@ ${COMMON_HELP}`,
           outcomes.push({ line: row.line, reference: expectation.reference, kind: 'create', expectation })
           continue
         }
-        const difference = firstDifference(earlier, expectation)
+        const difference = firstDifference(expectation, earlier as unknown as Expectation)
         if (difference === null) {
           outcomes.push({ line: row.line, reference: expectation.reference, kind: 'skip' })
         } else {
@@ -280,10 +280,21 @@ ${COMMON_HELP}`,
           try {
             const res = await backend.importExpectations(tenantId, chunk.map((c) => c.expectation!), false)
             created += res.created
+            for (const c of res.conflicts) conflicts.push({ line: chunk[c.line - 1]?.line ?? c.line, reference: c.reference, reason: c.reason })
+            for (const r of res.refused) refused.push({ line: chunk[r.line - 1]?.line ?? r.line, error: r.error })
+            if (res.refused.length > 0 || res.conflicts.length > 0) {
+              return { dryRun: false, created, wouldCreate: toCreate.length, skipped, conflicts, refused }
+            }
           } catch (err) {
-            const e = err as Error
-            refused.push({ line: chunk[0]!.line, error: `request failed after ${created} row(s) were recorded: ${clean(e.message)}. Run again; already recorded rows will be skipped.` })
-            return { dryRun: false, created, wouldCreate: toCreate.length, skipped, conflicts, refused }
+            // Request may have partially committed on the server; count what exists now.
+            let recorded = created
+            for (const row of chunk) {
+              const existing = await backend.getExpectationByReference(tenantId, row.reference)
+              if (existing !== null) recorded++
+            }
+            const e = err as { message?: string; detail?: string }
+            refused.push({ line: chunk[0]!.line, error: `request failed after ${recorded} row(s) were recorded: ${clean(e.detail ?? e.message ?? String(err))}. Run again; already recorded rows will be skipped.` })
+            return { dryRun: false, created: recorded, wouldCreate: toCreate.length, skipped, conflicts, refused }
           }
         }
         return { dryRun: false, created, wouldCreate: toCreate.length, skipped, conflicts, refused }

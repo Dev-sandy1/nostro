@@ -91,7 +91,7 @@ ${COMMON_HELP}`,
     if (reason === undefined || reason.trim() === '') throw new UsageError('--reason is required.')
     const tenantId = tenant(args, io)
 
-    const { amended, paid } = await withBackend(args, io, async (backend) => {
+    const { expectation: amended, paid } = await withBackend(args, io, async (backend) => {
       const e = await backend.getExpectationByReference(tenantId, reference)
       if (e === null) throw new UsageError(`No expectation ${reference}.`)
       const changes: Mutable<ExpectationChanges> = {}

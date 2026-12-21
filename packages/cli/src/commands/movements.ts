@@ -1,4 +1,4 @@
-import type { AssetId, Direction, Disposition, Movement, MovementKind, MovementQuery } from '@nostro-labs/nostro'
+import type { AssetId, Direction, Movement, MovementQuery } from '@nostro-labs/nostro'
 import {
   DISPOSITIONS,
   InvalidAssetError,
@@ -183,9 +183,10 @@ ${COMMON_HELP}`,
         throw err
       }
     }
-    const amount = parseMoney(amountRaw)
-    const minAmount = parseMoney(minRaw)
-    const maxAmount = parseMoney(maxRaw)
+    // parse to validate; the backend parses again for its own store.
+    parseMoney(amountRaw)
+    parseMoney(minRaw)
+    parseMoney(maxRaw)
 
     const list = await withBackend(args, io, (backend) =>
       backend.listMovements({
@@ -209,7 +210,7 @@ ${COMMON_HELP}`,
         ...(to === undefined ? {} : { to }),
         ...(fromLedger === undefined ? {} : { fromLedger }),
         ...(toLedger === undefined ? {} : { toLedger }),
-      }),
+      } as any),
     )
 
     if (format === 'jsonl') {
