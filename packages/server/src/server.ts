@@ -105,7 +105,6 @@ import { HttpProblem } from './problem.js'
 import { checkSchema } from './validate.js'
 import { isValidAccountId } from '@nostro-labs/nostro'
 import {
-  ACCOUNT,
   UINT64,
   accountBody,
   accountParams,
@@ -617,11 +616,6 @@ export function createServer(options: ServerOptions): FastifyInstance {
 
 
       const ACCOUNT_SHAPE = /^G[A-Z2-7]{55}$/
-      const accountFieldName = (path: string) => {
-        const last = path.split('.').pop() ?? path
-        return last
-      }
-      const isAccountKey = (key: string) => key === 'account' || key === 'counterparty' || key === 'payer' || key === 'payers'
       const walkAccounts = (value: unknown, path: string, bad: string[]): void => {
         if (Array.isArray(value)) {
           value.forEach((v, i) => walkAccounts(v, `${path}[${i}]`, bad))

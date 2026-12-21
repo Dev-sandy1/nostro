@@ -5,7 +5,7 @@
 
 import type { FastifyRequest, FastifyReply } from 'fastify'
 import type { Store } from '@nostro-labs/nostro'
-import { generateFingerprint, calculateExpiration } from '../../../core/src/idempotency/index.js'
+import { generateFingerprint, calculateExpiration } from '@nostro-labs/nostro'
 import { randomUUID } from 'node:crypto'
 
 export interface IdempotencyOptions {
@@ -29,11 +29,10 @@ export async function idempotencyHook(
   }
 
   // Skip if no auth (can't determine tenant)
-  if (!request.auth?.tenantId) {
+  const tenantId = request.tenantId
+  if (!tenantId) {
     return
   }
-
-  const tenantId = request.auth.tenantId
 
   // Check for explicit Idempotency-Key header
   const explicitKey = request.headers['idempotency-key'] as string | undefined
@@ -42,7 +41,8 @@ export async function idempotencyHook(
   const fingerprint = generateFingerprint({
     method: request.method,
     path: request.url,
-    body: request.body,
+    // An explicit key names the request; without one the body does.
+    body: explicitKey === undefined ? request.body : { idempotencyKey: explicitKey },
     tenantId,
   })
 
