@@ -33,13 +33,23 @@ export interface DecideOptions {
   readonly margin?: number
 }
 
+export interface AllocationDecision {
+  readonly expectationId: string
+  readonly amount: Money
+}
+
 export type Decision =
   | {
       readonly outcome: 'allocate'
+      /** Allocations to apply, in order. */
+      readonly allocations: readonly AllocationDecision[]
+      /** Back-compat: first allocation's expectation. */
       readonly expectationId: string
+      /** Back-compat: first allocation's amount. */
       readonly amount: Money
       /** What the movement paid beyond what was owed; `null` if nothing. */
       readonly residual: Money | null
+      readonly identifier: boolean
       readonly strategy: string
       readonly score: number
       readonly evidence: Json
@@ -105,6 +115,19 @@ function unmatchedCode(movement: Movement, candidates: readonly Candidate[], con
   return 'UNMATCHED_NO_CANDIDATE'
 }
 
+const EXACT_IDENTIFIER_STRATEGIES = new Set([
+  'muxed_id',
+  'memo_id',
+  'memo_hash',
+  'memo_text',
+  'memo_cross_type',
+])
+const WEAK_MEMO_STRATEGIES = new Set([
+  'memo_contained',
+  'memo_near_miss',
+  'memo_truncated',
+])
+
 export function decide(
   movement: Movement,
   candidates: readonly Candidate[],
@@ -123,16 +146,29 @@ export function decide(
     return { outcome: 'ignore', reason: 'clawback: posted to its own account, never matched' }
   }
 
-  const scored = candidates
-    .map((candidate): Scored => {
-      const signals = strategies.flatMap((s) => s.evaluate(movement, candidate, candidates) ?? [])
-      return { candidate, signals, score: combine(signals) }
+  const rawSignals = candidates.map((candidate) => ({
+    candidate,
+    signals: strategies.flatMap((s) => s.evaluate(movement, candidate, candidates) ?? []),
+  }))
+  const anyExactIdentifier = rawSignals.some((entry) =>
+    entry.signals.some((s) => EXACT_IDENTIFIER_STRATEGIES.has(s.strategy)),
+  )
+
+  const scored = rawSignals
+    .map(({ candidate, signals }): Scored => {
+      const hasExact = signals.some((s) => EXACT_IDENTIFIER_STRATEGIES.has(s.strategy))
+      const effectiveSignals =
+        anyExactIdentifier && !hasExact
+          ? signals.filter((s) => !WEAK_MEMO_STRATEGIES.has(s.strategy))
+          : signals
+      return { candidate, signals: effectiveSignals, score: combine(effectiveSignals) }
     })
     .filter((s) => s.score > 0)
     .sort(rank)
   const evidence: Json = { candidates: scored.slice(0, 10).map(describe) }
 
-  const [top, second] = scored
+  const [first, second] = scored
+  let top = first
   if (top === undefined) {
     const code = unmatchedCode(movement, candidates, totalConsidered)
     return {
@@ -145,7 +181,22 @@ export function decide(
     }
   }
 
-  const lead = second === undefined ? top.score : top.score - second.score
+  let lead = second === undefined ? top.score : top.score - second.score
+  const scheduleId = top.candidate.expectation.scheduleId
+  if (scheduleId && second && lead < margin && top.score >= threshold) {
+    const best = top.score
+    const tied = scored.filter(row => best - row.score < margin)
+    if (tied.every(({ candidate: { expectation: e } }) => e.scheduleId === scheduleId && e.schedulePeriod)) {
+      const unpaid = tied.filter(row => !row.candidate.remaining.isZero())
+      unpaid.sort((a, b) => a.candidate.expectation.schedulePeriod!.localeCompare(b.candidate.expectation.schedulePeriod!))
+      if (!unpaid.length) {
+        return { outcome: 'exception', code: 'DUPLICATE_PAYMENT', expectationId: top.candidate.expectation.id,
+          amount: movement.amount, detail: 'All matching subscription periods are settled.', evidence }
+      }
+      top = unpaid[0]!
+      lead = margin
+    }
+  }
   const strongest = [...top.signals].sort((a, b) => b.score - a.score)[0]
   if (top.score < threshold) {
     // A truncated memo is a strong hint, not an identifier. Name the likely
@@ -187,11 +238,21 @@ export function decide(
     evidence,
   })
 
+  if (expectation.status === 'cancelled') {
+    return refuse(
+      'UNMATCHED_NO_CANDIDATE',
+      `Expectation ${expectation.reference} (${expectation.id}) was cancelled${expectation.cancelReason ? `: ${expectation.cancelReason}` : '.'}`,
+    )
+  }
   if (expectation.amount.asset !== movement.amount.asset || expectation.amount.decimals !== movement.amount.decimals) {
     const lookalike = isSameCodeDifferentIssuer(movement.amount.asset, expectation.amount.asset)
+    const counterDetail =
+      movement.counterAmount === null
+        ? ''
+        : ` (${movement.direction === 'credit' ? 'customer sent' : 'recipient received'} ${movement.counterAmount.toString()} ${movement.counterAmount.asset})`
     return refuse(
       'WRONG_ASSET',
-      `Paid in ${movement.amount.asset}, but ${expectation.reference} is owed in ${expectation.amount.asset}.` +
+      `Paid in ${movement.amount.asset}${counterDetail}, but ${expectation.reference} is owed in ${expectation.amount.asset}.` +
         (lookalike ? ' Same code, different issuer: a lookalike asset, not the one owed.' : ''),
     )
   }
@@ -210,9 +271,11 @@ export function decide(
   const residual = movement.amount.subtract(amount)
   return {
     outcome: 'allocate',
+    allocations: [{ expectationId: expectation.id, amount }],
     expectationId: expectation.id,
     amount,
     residual: residual.isZero() ? null : residual,
+    identifier: top.signals.some(signal => signal.family === 'identifier'),
     strategy: strongest!.strategy,
     score: round(top.score),
     evidence,

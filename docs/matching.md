@@ -7,18 +7,35 @@ randomness, and every decision records its reasons as evidence.
 ## How a decision is made
 
 1. **Fees are never matched.** They are ignored with a reason and belong to the journal as expense.
+1. **Fees and Horizon trade legs are never matched.** Fees are ignored with a reason and belong to
+   the journal as expense. Horizon effect ids ending in `:sold`, `:bought`, `:paid` or `:received`
+   are ignored as trade conversions, even when a leg happens to equal an open invoice. A leg already
+   applied by a person stays allocated.
 2. **Every strategy scores every candidate.** Candidates are the account's open and part-paid
-   expectations in the same direction, plus any expectation (settled included) whose muxed id the
-   movement carries or whose normalised reference or requested text memo equals the movement's
-   normalised text memo. This is what catches a second payment quoting a settled invoice.
+   expectations in the same direction, plus any expectation on that account and direction (settled or
+   cancelled included) whose muxed id, requested id/hash/text memo, or cross-type key the movement
+   names. Exact identifier matches override weak corroborating signals (`memo_contained`,
+   `memo_near_miss`, `memo_truncated`) on other candidates so a payment quoting `INV-1043` never
+   settles `INV-1042` instead. If the memo names a cancelled expectation and no open expectation
+   carries an exact identifier match, `decide()` emits `UNMATCHED_NO_CANDIDATE` naming the cancelled
+   expectation (#185).
 3. **Scores combine by family.** Within a family only the strongest signal counts; across families
    they combine as `1 − Π(1 − sᵢ)`. A muxed id and a memo both identify the expectation, so finding
    both is not twice the evidence. A memo plus a unique amount is.
-4. **A match needs confidence and a clear winner:** a combined score of at least **0.70** and a lead
+1. **A match needs confidence and a clear winner:** a combined score of at least **0.70** and a lead
    of at least **0.15** over the runner-up. Anything else goes to a person as `AMBIGUOUS_MATCH`, with
    every candidate's signals attached.
-5. **A confident match can still be refused** (see below).
-6. **Otherwise allocate** `min(amount, remaining)`. Anything left over is an overpayment.
+1. **A confident match can still be refused** (see below).
+1. **Otherwise allocate** `min(amount, remaining)`. Anything left over is an overpayment.
+
+## What a round reads, and when
+
+A `reconcile()` call maintains an in-memory view of open and partially paid expectations per `(account, direction)`:
+
+1. **Initial load:** On the first movement for an `(account, direction)` pair, `reconcile()` loads its `open` and `partially_paid` expectations once and computes what is still owed on each via `sumAllocations({ tenantId, expectationIds })` in the database.
+2. **Incremental refresh:** At the start of each subsequent movement's transaction, it reads the events written since the last `seq` it observed (`listEvents({ tenantId, afterSeq })`) and reloads only the expectations named by expectation events (`expectation.created`, `expectation.amended`, `expectation.partially_paid`, `expectation.settled`, `expectation.cancelled`). If the event history since that `seq` was pruned, it discards the view and reloads from scratch.
+3. **Settled invoice lookups:** Movements carrying a muxed id, id memo, or text memo still check `listExpectations({ tenantId, muxedId })` and `getExpectationsByNormalizedReference()` so settled expectations are caught as `DUPLICATE_PAYMENT`.
+4. **Concurrency safety:** `allocate()` still locks and checks the expectation in the database. If it refuses because another worker changed the expectation concurrently, `reconcile()` invalidates its view and retries the movement once from fresh reads.
 
 ## Strategies
 
@@ -29,9 +46,9 @@ randomness, and every decision records its reasons as evidence.
 | `memo_hash` | identifier | 0.95 | `MEMO_HASH` equals the 64-hex hash asked for, compared exactly | payer typo or a reused old hash |
 | `memo_text` | identifier | 0.85 | normalised text memo equals the normalised reference or requested memo | normalisation is deliberately loose |
 | `memo_cross_type` | identifier | 0.75 | id memo sent for a text reference, or text memo sent for an id; see below | any integer reference that happens to equal a pending memo id |
-| `memo_contained` | identifier | 0.60 | a text memo contains the reference as a token or inside a longer normalised run | a memo that merely quotes the reference |
+| `memo_contained` | identifier | 0.60 | a text memo contains the reference outside any adjacent digits (so `INV-1042` does not match `INV-104`, and `rent 2026` does not match `202`) | a memo that merely quotes the reference |
 | `memo_truncated` | identifier | 0.60 | a 28-byte text memo is a proper prefix of the normalised reference | long references often share a prefix; corroboration only |
-| `memo_near_miss` | identifier | 0.50 | a text-memo token is one edit from the reference after normalisation | a different reference one character away |
+| `memo_near_miss` | identifier | 0.10 (digits-only edit) / 0.50 (letter edit) | a text-memo token is one edit from the reference after normalisation; digit-only edits never clear the 0.70 threshold with amount alone | a different reference one character away |
 | `fingerprint_amount` | amount | 0.65 | amount matches a fingerprinted expectation (non-null `fingerprintSuffix`) exactly, inside its window | a payer who rounds off (sends 25 instead of 25.0000137) misses; a coincidental sub-unit match is very unlikely |
 | `exact_amount` | amount | 0.60 unique / 0.20 shared | exactly the amount still owed, same asset, inside the window | any two invoices for the same amount |
 | `rounded_amount` | amount | 0.20 | amount matches the base amount of a fingerprinted expectation with its suffix omitted | multiple fingerprinted invoices share the same base amount; suggestion only, never settles alone |
@@ -109,23 +126,24 @@ To add a strategy, see [CONTRIBUTING](../CONTRIBUTING.md#adding-a-matching-strat
 
 ## Outcomes
 
-| Situation | Disposition | Exception |
-|---|---|---|
-| Matched, paid in full or in part | `allocated` | none |
-| Matched, paid more than was owed | `partial` | `OVERPAYMENT` for the residual |
-| Matched an expectation with nothing left owing | `exception` | `DUPLICATE_PAYMENT` |
-| Matched, but in another asset (incl. same code, other issuer) | `exception` | `WRONG_ASSET` |
-| Matched, but paid after the expectation expired | `exception` | `LATE_BEYOND_WINDOW` |
-| Best candidate below 0.70, or two within 0.15 | `exception` | `AMBIGUOUS_MATCH` |
-| Best evidence is a 28-byte prefix of one reference | `exception` | `MEMO_TRUNCATED` |
-| Credit with no memo or muxed id, while something is owed | `exception` | `MEMO_MISSING` |
-| Credit with no memo or muxed id, nothing owed | `exception` | `UNEXPECTED_CREDIT` |
-| Credit whose memo or muxed id matches nothing | `exception` | `UNMATCHED_NO_CANDIDATE` |
-| Credit with a return memo (refund signal) | `exception` | `MEMO_MALFORMED` |
-| Credit with a text memo that normalises to nothing (`INV`, `#`) | `exception` | `MEMO_MALFORMED` |
-| Credit whose source enrichment is missing | `exception` | `ENRICHMENT_MISSING` |
-| Debit that matches no payout | `exception` | `UNEXPECTED_DEBIT` |
-| Network fee | `ignored` | none |
+| Situation                                                       | Disposition | Exception                      |
+| --------------------------------------------------------------- | ----------- | ------------------------------ |
+| Matched, paid in full or in part                                | `allocated` | none                           |
+| Matched, paid more than was owed                                | `partial`   | `OVERPAYMENT` for the residual |
+| Matched an expectation with nothing left owing                  | `exception` | `DUPLICATE_PAYMENT`            |
+| Matched, but in another asset (incl. same code, other issuer)   | `exception` | `WRONG_ASSET`                  |
+| Matched, but paid after the expectation expired                 | `exception` | `LATE_BEYOND_WINDOW`           |
+| Best candidate below 0.70, or two within 0.15                   | `exception` | `AMBIGUOUS_MATCH`              |
+| Best evidence is a 28-byte prefix of one reference              | `exception` | `MEMO_TRUNCATED`               |
+| Credit with no memo or muxed id, while something is owed        | `exception` | `MEMO_MISSING`                 |
+| Credit with no memo or muxed id, nothing owed                   | `exception` | `UNEXPECTED_CREDIT`            |
+| Credit whose memo or muxed id matches nothing                   | `exception` | `UNMATCHED_NO_CANDIDATE`       |
+| Credit with a return memo (refund signal)                       | `exception` | `MEMO_MALFORMED`               |
+| Credit with a text memo that normalises to nothing (`INV`, `#`) | `exception` | `MEMO_MALFORMED`               |
+| Credit whose source enrichment is missing                       | `exception` | `ENRICHMENT_MISSING`           |
+| Debit that matches no payout                                    | `exception` | `UNEXPECTED_DEBIT`             |
+| Network fee                                                     | `ignored`   | none                           |
+| Horizon DEX or liquidity-pool trade leg                         | `ignored`   | none; posted to `conversion`   |
 
 Every case above has a test in `packages/core/test/matching.test.ts` or `reconcile.test.ts`.
 
@@ -139,23 +157,35 @@ import { applyMovement, closeException, ignoreMovement } from '@nostro-labs/nost
 
 // "That payment was for INV-1042." Applied by hand, it takes what is left of the movement and still
 // owing, unless you give an amount; several expectations split it.
-await applyMovement({ store, tenantId, movementId, allocations: [{ expectationId }], note: 'customer called' })
+await applyMovement({
+  store,
+  tenantId,
+  movementId,
+  allocations: [{ expectationId }],
+  note: 'customer called',
+})
 
 // "That is not something to reconcile." Whatever was already allocated stays allocated.
 await ignoreMovement({ store, tenantId, movementId, reason: 'our own top-up' })
 
 // For an exception no movement depends on.
-await closeException({ store, tenantId, exceptionId, status: 'dismissed', note: 'checked' })
+await closeException({
+  store,
+  tenantId,
+  exceptionId,
+  status: 'dismissed',
+  note: 'checked',
+})
 ```
 
-| What the person decides | Disposition after | Journal adjustment (reclass, cash untouched) |
-|---|---|---|
-| A payment with no match was for an invoice | `allocated` | Dr unapplied · Cr receivable |
-| It was only partly for one | `partial`, with `PARTIAL_UNRESOLVED` for exactly what is left | Dr unapplied · Cr receivable, for the part applied |
-| An overpayment's residual goes to another invoice | `allocated`, or `partial` with `OVERPAYMENT` for what is left | Dr customer credit · Cr receivable |
-| Money in that is not to be reconciled | `ignored`, with the reason | Dr unapplied · Cr uncategorized income |
-| Money out that is not to be reconciled | `ignored`, with the reason | Dr uncategorized expense · Cr suspense |
-| An overpayment is kept | `ignored`; the invoice stays settled | Dr customer credit · Cr uncategorized income |
+| What the person decides                           | Disposition after                                             | Journal adjustment (reclass, cash untouched)       |
+| ------------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------- |
+| A payment with no match was for an invoice        | `allocated`                                                   | Dr unapplied · Cr receivable                       |
+| It was only partly for one                        | `partial`, with `PARTIAL_UNRESOLVED` for exactly what is left | Dr unapplied · Cr receivable, for the part applied |
+| An overpayment's residual goes to another invoice | `allocated`, or `partial` with `OVERPAYMENT` for what is left | Dr customer credit · Cr receivable                 |
+| Money in that is not to be reconciled             | `ignored`, with the reason                                    | Dr unapplied · Cr uncategorized income             |
+| Money out that is not to be reconciled            | `ignored`, with the reason                                    | Dr uncategorized expense · Cr suspense             |
+| An overpayment is kept                            | `ignored`; the invoice stays settled                          | Dr customer credit · Cr uncategorized income       |
 
 The rules hold for a person too: a lookalike asset cannot settle an invoice, money on one account
 cannot settle an invoice on another, nothing can be over-allocated, and a cancelled invoice cannot be
@@ -182,6 +212,49 @@ Ids are not permanent: `nostro amend ... --muxed-id none` (or `muxedId: null`) c
 can be reassigned. Uniqueness is checked against current rows, not a high-water mark, so clearing the
 highest id can make a later issue reuse it.
 
+### Telling the payer what to send
+
+A payment settles an expectation when the payer uses the right address, memo and amount.
+`paymentRequest()` says what those are, so they can go on the invoice:
+
+```ts
+import { paymentRequestFor } from '@nostro-labs/nostro'
+const request = await paymentRequestFor({ store, tenantId, expectationId, network: 'testnet' })
+// { account, muxedAddress, memo, amount, asset, uri, warnings }
+```
+
+Over HTTP it is `GET /v1/expectations/{id}/payment-request?network=testnet`, and on the command line
+`nostro payment-request INV-1042 --network testnet`. Both clients have it (`getPaymentRequest`,
+`get_payment_request`).
+
+The memo is chosen by these rules, in order, each of which `reconcile()` matches on its own:
+
+| The expectation has | The payer sends | Matched by |
+|---|---|---|
+| a memo | that memo, of its type | `memo_text`, `memo_id` or `memo_hash` |
+| a muxed id, no memo | `MEMO_ID` equal to the muxed id, to the `G...` account; or no memo, to the `M...` address | `memo_id`, `muxed_id` |
+| neither, and a reference of at most 28 bytes | `MEMO_TEXT` equal to the reference | `memo_text` |
+| neither, and a longer reference | nothing can identify it: the result has no memo and a `no_memo` warning | amount alone, which never settles |
+
+Some wallets cannot pay an `M...` address, so the request gives both: `muxedAddress` for wallets that
+can, and the `G...` account with a `MEMO_ID` for those that cannot. A text memo holds at most 28 bytes
+of UTF-8; give a long reference a muxed id or a memo, or it cannot be paid unattended.
+
+`amount` is what is still owed: the expected amount less what has been allocated, so a partly paid
+invoice asks only for the rest.
+
+`uri` is a [SEP-7](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0007.md)
+`web+stellar:pay` link. It always names the `G...` account with the memo above, because SEP-7 asks for
+"a valid account ID or payment address" and does not mention muxed accounts. A hash memo, stored as
+hex, is sent base64 as SEP-7 asks. `network` is required, because an expectation does not record one:
+`public` or `testnet`, where testnet adds `network_passphrase=Test SDF Network ; September 2015`. A
+contract token has no link (`uri: null`, with a `no_link` warning), because SEP-7 names assets by code
+and issuer. The link is not signed: nostro holds no keys.
+
+A debit expectation is refused (HTTP 422 `not_payable`): it is money you pay. A settled or cancelled
+one is refused too (HTTP 409 `expectation_closed`). An expectation past its `expiresAt` still gets a
+request, with an `expired` warning, because a payment now will not settle it.
+
 ### Amend and cancel
 
 `nostro amend <reference> --reason <why> ...` (or `POST /v1/expectations/:id/amend`) calls the store
@@ -202,12 +275,13 @@ allocation.
 ### Expiry sweep
 
 `EXPECTATION_EXPIRED` is an expectation-level exception, not a movement disposition.
-`sweepExpectations({ store, tenantId, asOf?, limit? })` pages through open and part-paid expectations
-(500 at a time by default) and opens one exception for each whose `expiresAt` is on or before `asOf`
-(default now). The exception carries the expectation id, account, current amount, a detail with the
-reference and expiry, and evidence `{ asOf, status }`. The sweep is idempotent: an expectation with
-any earlier `EXPECTATION_EXPIRED` exception, open, resolved or dismissed, is left alone. It does not
-settle, cancel or otherwise change the expectation. The sweep treats expiry as inclusive; matching's
+`sweepExpectations({ store, tenantId, asOf?, limit? })` uses the indexed `expiresBefore` filter
+to page through open or partially paid invoices expiring by the cutoff (default now).
+The exception records the unpaid balance at detection and the expiry date in evidence.
+Settlement, cancellation and expiry changes resolve the open exception atomically.
+A dismissed date stays dismissed, but a later date can trigger a new exception.
+Check `errors` for failed writes. Constraint conflicts and already handled dates count as skipped.
+The sweep treats expiry as inclusive; matching's
 late exception is a separate, strict past-due-window check that refuses only payments made after the
 expiry instant with `LATE_BEYOND_WINDOW`. Both can legitimately produce an exception for the same truly
 late, unpaid expectation: the sweep raises `EXPECTATION_EXPIRED` against the expectation and matching
@@ -229,7 +303,6 @@ These are known gaps, each planned as its own self-contained piece of work:
 - **One payment covering several invoices** with no per-invoice reference. Today this is an
   exception for a person to split.
 - **Return memos on credits.** An incoming `MEMO_RETURN` still raises `MEMO_MALFORMED`; automatic refund linking applies to outgoing transfers only.
-
 
 ## Refunds recorded by return memo
 
@@ -307,3 +380,30 @@ resolves up to 200 exceptions in one call:
   note for `ignore` and `close`), in which case it returns `alreadyApplied: true` (including when
   the movement is still `partial`).
 
+### Payments received before invoicing
+
+After reconciliation, `nostro serve` runs `rematch`. Run `nostro reconcile --rematch`
+to do the same manually. The first run starts at the current invoice event position.
+Use `--rematch --all` to check the entire waiting queue once, including older invoices.
+The batch size controls page length. A private tenant cursor watches invoice creation
+and amendment without holding back webhook retention. A pruned gap triggers a full pass.
+
+Only open unmatched, unexpected credit/debit, missing memo and ambiguous exceptions
+with no allocations qualify. The engine compares all current candidates and requires
+an identifier on the winner. A tie or payer and amount alone stays with a person.
+Resolution preserves prior evidence and records the new decision and journal adjustment
+in the transaction holding the payment lock.
+
+### Subscription schedules
+
+Use `nostro schedule create 'SUB-{period}' --account <G-address> --amount 10 --cadence monthly:31 --start-at 2026-01-01 --memo SUB-42 --payers <G-address> --due-after-days 2 --expires-after-days 14`.
+The monthly day clamps to the last day of shorter months. Due and expiry offsets count
+UTC days from the period date. Due defaults to zero days and expiry is optional.
+Generation records its last period transactionally. Amending metadata preserves the
+schedule identity. When identifiers tie within one schedule, the oldest unpaid period
+wins. Excess stays an overpayment and a fully paid schedule yields a duplicate.
+Ties across schedules still require review.
+
+### Allocation reversals
+
+Run `nostro reverse <allocation-id> --reason "wrong invoice"` or POST a JSON reason to `/v1/allocations/:id/reverse`. The invoice reopens and the entire unexplained balance returns to manual review as PARTIAL_UNRESOLVED. Use apply to select the correct invoice. Refunded payments and prohibited journal entries cannot be reversed.

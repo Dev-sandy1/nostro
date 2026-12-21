@@ -24,8 +24,8 @@ import type {
 } from '../model/index.js'
 import { ValidationError, assertStorableText, assertValidExpectationChanges, signedAmount } from '../model/index.js'
 import { Money, isSameCodeDifferentIssuer } from '../money/index.js'
-import type { Resolution } from './store.js'
-import { ConstraintError } from './store.js'
+import type { Resolution, StoreTx } from './store.js'
+import { ConstraintError, NotFoundError } from './store.js'
 
 export function sumAmounts(amounts: readonly Money[], like: Money): Money {
   return amounts.reduce((acc, m) => acc.add(m), Money.zero(like.asset, like.decimals))
@@ -82,6 +82,11 @@ function sameMemo(a: Memo | null, b: Memo | null): boolean {
   return a.type === stored.type && a.value === stored.value
 }
 
+function sameMoney(a: Money | null, b: Money | null): boolean {
+  if (a === null || b === null) return a === b
+  return a.asset === b.asset && a.decimals === b.decimals && a.equals(b)
+}
+
 /** Whether a re-delivered movement states the same facts as the recorded one. */
 export function sameFacts(existing: Movement, incoming: NewMovement): boolean {
   return (
@@ -89,6 +94,7 @@ export function sameFacts(existing: Movement, incoming: NewMovement): boolean {
     existing.direction === incoming.direction &&
     existing.kind === incoming.kind &&
     existing.amount.equals(incoming.amount) &&
+    (existing.counterAmount === null || sameMoney(existing.counterAmount, incoming.counterAmount ?? null)) &&
     existing.counterparty === (incoming.counterparty ?? null) &&
     existing.muxedId === (incoming.muxedId ?? null) &&
     sameMemo(existing.memo, incoming.memo ?? null) &&
@@ -314,7 +320,19 @@ export function checkCursorValue(value: string): void {
   assertStorableText('cursor', value)
 }
 
-export function checkJournalPeriodClose(tenantId: string, through: Date, note: string | null): void {
+/**
+ * Shared close validation. `currentThrough` is the active close's bound, read
+ * under the period lock by the caller: a close at or before it is refused with
+ * `journal_period_backwards`, because reopening (which demands a reason) is
+ * the audited way back, not a silent second close.
+ */
+export function checkJournalPeriodClose(
+  tenantId: string,
+  through: Date,
+  note: string | null,
+  currentThrough?: Date | null,
+  acceptedOpen?: string | null,
+): void {
   if (typeof tenantId !== 'string' || tenantId.trim() === '') {
     throw new ValidationError('tenantId', 'must be a non-empty string')
   }
@@ -325,6 +343,19 @@ export function checkJournalPeriodClose(tenantId: string, through: Date, note: s
   if (note !== null) {
     if (typeof note !== 'string' || note.trim() === '') throw new ValidationError('note', 'must be non-empty')
     assertStorableText('note', note)
+  }
+  if (acceptedOpen !== undefined && acceptedOpen !== null) {
+    if (typeof acceptedOpen !== 'string' || acceptedOpen.trim() === '') {
+      throw new ValidationError('acceptedOpen', 'must be a non-empty string when provided')
+    }
+    assertStorableText('acceptedOpen', acceptedOpen)
+  }
+  if (currentThrough !== undefined && currentThrough !== null && through.getTime() <= currentThrough.getTime()) {
+    throw new ConstraintError(
+      'journal_period_backwards',
+      `tenant ${tenantId} is already closed through ${new Date(currentThrough).toISOString()}; ` +
+        `a close at ${through.toISOString()} would reopen later dates with no reason. Use reopen, which requires one.`,
+    )
   }
 }
 
@@ -411,7 +442,15 @@ export function checkJournalEntry(
       throw new ConstraintError('journal_manual_slot', 'movement balance roles require a movement; use other for independent adjustments')
     }
   }
-  if (movement === null) return
+  if (movement === null) {
+    if (entry.kind === 'accrual' && entry.postingNo !== existing.length + 1) {
+      throw new ConstraintError(
+        'journal_posting_conflict',
+        `expectation ${entry.expectationId} has ${existing.length} accrual entries, so the next is posting ${existing.length + 1}, not ${entry.postingNo}`,
+      )
+    }
+    return
+  }
 
   const expected = existing.length + 1
   if (entry.postingNo !== expected) {
@@ -439,4 +478,37 @@ export function checkJournalEntry(
       `movement ${movement.id}'s cash leg would net to ${cash}, but the movement is ${target}`,
     )
   }
+}
+
+export async function reversalInputs(tx: StoreTx, tenantId: string, id: string, reason: string) {
+  if (!reason.trim()) throw new ValidationError('reason', 'a reversal reason is required')
+  assertStorableText('reason', reason)
+  const [allocation] = await tx.listAllocations({ tenantId, id, includeReversed: true })
+  if (!allocation) throw new NotFoundError('allocation', id)
+  const movement = await tx.getMovement(tenantId, allocation.movementId)
+  if (!movement) throw new NotFoundError('movement', allocation.movementId)
+  if (movement.disposition === 'ignored' || allocation.reversedAt ||
+      !(await tx.listAllocations({ tenantId, id })).length) {
+    throw new ConstraintError('allocation_reversal', 'allocation is no longer reversible')
+  }
+  if ((await tx.listRefundLinks({ tenantId, movementIds: [movement.id] })).length) {
+    throw new ConstraintError('allocation_reversal', 'payment has been refunded')
+  }
+  return { movement, allocation }
+}
+
+/** Called under the expectation lock, in the transaction changing its state. */
+export async function closeExpiry(
+  tx: StoreTx, e: Expectation, status: ExpectationStatus, expiresAt = e.expiresAt,
+): Promise<void> {
+  let note: string
+  if (status === 'settled') note = 'Expectation settled'
+  else if (status === 'cancelled') note = 'Expectation cancelled'
+  else if (e.expiresAt && expiresAt?.getTime() !== e.expiresAt.getTime()) {
+    note = expiresAt ? 'Expiry date changed' : 'Expiry cleared'
+  } else return
+  const rows = await tx.listExceptions({
+    tenantId: e.tenantId, expectationId: e.id, code: 'EXPECTATION_EXPIRED', status: 'open',
+  })
+  for (const row of rows) await tx.resolveException(e.tenantId, row.id, { status: 'resolved', note })
 }

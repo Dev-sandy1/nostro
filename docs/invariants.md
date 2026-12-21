@@ -2,7 +2,7 @@
 
 nostro makes three promises about a tenant's records. Stores refuse writes that would break them,
 but some states are reached by legal steps, and a database can be changed behind nostro's back.
-`doctor()` checks all three and says what it found.
+`doctor()` checks the four promises below and says what it found.
 
 | | Promise | Who enforces it |
 |---|---|---|
@@ -41,8 +41,10 @@ full.balances // per account and asset: chain, recorded, the ledger compared at,
 ```
 
 It reads the whole tenant, so run it as a batch job (nightly, or after a backfill), not per request.
-It can run while ingest and reconcile are running: a movement that looks wrong is read again under
-its lock before it is reported.
+It can run while ingest and reconcile are running: a movement or expectation that looks wrong is
+read again under its lock before it is reported. With `--events`, `events.checked` counts decided
+movements whose retained event chain was checked; `events.notChecked` counts movements whose entire
+event history was pruned. A retained chain is checked from its first remaining event.
 
 ## Findings
 
@@ -63,7 +65,9 @@ its lock before it is reported.
 | `journal_cash_mismatch` | I3 | error | A movement's cash lines net to something other than zero or its exact amount. | As above. |
 | `journal_stale` | I3 | warning | The movement was decided, but the journal does not reflect the decision yet. | Run `postJournal()` (`nostro post`). `reconcile()` posts as it decides, so this follows decisions made by hand. |
 | `event_missing` | I4 | error | A movement was decided but has no `movement.decided` event in the log. | The event log was edited outside the store; investigate. |
-| `event_chain_broken` | I4 | error | The last `movement.decided` event does not match the movement's current disposition. | As above. |
+| `event_chain_broken` | I4 | error | A link in the `movement.decided` chain is broken, or its last event does not match the movement's current disposition. | As above. |
+| `muxed_id_duplicate` | I1 | error | Two expectations on an account use the same muxed id. | Assign a new muxed id to one expectation. |
+| `manual_entry_touches_cash` | I2 | error | A manual journal entry contains a cash or issued line. | Correct the entry through the journal API; do not edit the database directly. |
 
 Pending movements are not findings: they are the matching queue. The report counts them and gives
 the date of the oldest.
@@ -81,7 +85,7 @@ from a Horizon server that was a moment behind.
 
 Not covered yet:
 
-- **Liquidity pool shares** are skipped, as nostro does not record them as movements.
+- **Liquidity pool shares** use `pool:<64 lowercase hex>` asset ids and are recorded from deposit, withdrawal, and revocation effects. Existing holdings without a recorded opening or share movements are reported as not attested, rather than as mismatches.
 - **History Horizon no longer keeps, is now reported at ingest.** An ascending read from before
   Horizon's retention window starts at the first record it still has. `sync()` detects that — a
   stored cursor whose ledger is older than `history_elder_ledger`, or a first sync whose effects do

@@ -13,17 +13,31 @@
  * rather than `:memory:` (use `MemoryStore` for that).
  */
 import { randomUUID } from 'node:crypto'
+import { existsSync, renameSync, unlinkSync } from 'node:fs'
+import { resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import { EventHistoryPrunedError } from '@nostro-labs/nostro'
 import type {
+  ExportBatch,
+  NewExportBatch,
   AccountOpening,
   AccountOpeningQuery,
   ApiKeyRow,
+  ApiWriteAuditEntry,
+  ApiWriteQuery,
+  ApiWriteRow,
   NewApiKeyRow,
+  NewApiWriteRow,
   SyncStateRow,
   WatchedAccountRow,
+  DiscoveryRule,
+  NewDiscoveryRule,
+  WalletLimit,
+  NewWalletLimit,
+  WalletLimitQuery,
   Allocation,
   AllocationQuery,
+  SumAllocationsQuery,
   AccountEntity,
   AccountEntityQuery,
   CursorKey,
@@ -50,6 +64,7 @@ import type {
   InternalTransferQuery,
   JournalEntry,
   JournalPeriod,
+  JournalPeriodAction,
   JournalQuery,
   Json,
   Memo,
@@ -71,6 +86,9 @@ import type {
   NewOutboxEvent,
   OutboxEvent,
   Rewind,
+  WebhookRetryState,
+  ParkedEvent,
+  IdempotencyKey,
   RewindInput,
   RewindQuery,
   PruneEventsResult,
@@ -83,8 +101,21 @@ import type {
   AssetId,
   MovementValuation,
   NewMovementValuation,
+  SourceRecord,
+  MovementSourceRecord,
+  NetworkPin,
   OpeningBalance,
   ValuationQuery,
+  RemoveTenantInput,
+  TenantAdminStore,
+  TenantRemovalRecord,
+  TenantSummary,
+} from '@nostro-labs/nostro'
+import {
+  TENANT_DELETE_ORDER,
+  movementOrder,
+  assertNoRemovalBlockers,
+  validateRemoveTenantInput,
 } from '@nostro-labs/nostro'
 import {
   refundParts,
@@ -95,6 +126,7 @@ import {
   Money,
   NotFoundError,
   TransactionClosedError,
+  ValidationError,
   assertValidNewAccountEntity,
   assertValidNewAccountOpening,
   assertValidNewAllocation,
@@ -104,12 +136,16 @@ import {
   assertValidNewExpectation,
   assertValidNewJournalEntry,
   assertValidNewMovement,
+  assertValidNewDiscoveryRule,
+  assertValidNewWalletLimit,
   DELIVERY_ATTEMPT_LIMIT,
   DELIVERY_ATTEMPT_TTL_MS,
   eventCursorKey,
   amendExpectationRecord,
   checkAllocation,
+  allocationReversed, reversalInputs,
   checkCancel,
+  closeExpiry,
   checkCursorValue,
   checkDisposition,
   checkJournalEntry,
@@ -129,8 +165,19 @@ import {
   movementRecorded,
   parseAsset,
   sameFacts,
+  SchemaCheckResult,
+  SchemaChecksumError,
+  SchemaManifest,
+  SchemaTableManifest,
+  SchemaVersionError,
+  compareSchemaManifest,
+  verifyLoadedMovements,
+  eventSeqMapper,
+  isOutboxCursor,
+  oldestFirst,
 } from '@nostro-labs/nostro'
-import { MIGRATIONS } from './schema.js'
+import type { DumpRecord, LoadableStore } from '@nostro-labs/nostro'
+import { MIGRATIONS, MIGRATION_CHECKSUMS, isAcceptedMigrationChecksum } from './schema.js'
 
 export interface SqliteStoreOptions {
   /** Path to the database file. Created if missing. */
@@ -141,6 +188,10 @@ export interface SqliteStoreOptions {
   readonly ids?: () => string
   /** Clock for `createdAt` and friends. Defaults to `new Date()`. */
   readonly now?: () => Date
+}
+
+export interface SqliteBackupStore {
+  backup(path: string): Promise<void>
 }
 
 type Row = Record<string, unknown>
@@ -195,6 +246,19 @@ export function registerJournalFunctions(db: Database.Database): void {
     }) as unknown as AggregateStep,
     result: (state: SumState): string => state.net.toString(),
   })
+  db.aggregate('nostro_raw_sum', {
+    deterministic: true,
+    start: (): SumState => ({ net: 0n }),
+    step: ((state: SumState, amount: unknown): void => {
+      state.net += BigInt(amount as string)
+    }) as unknown as AggregateStep,
+    result: (state: SumState): string => state.net.toString(),
+  })
+  // The append-only delete triggers ask these whether a prune or a tenant removal is under way.
+  // Any other connection that opens the file is doing neither, so it answers no and the triggers
+  // refuse the delete. SqliteStore replaces both with its own on its connections.
+  db.function('nostro_event_prune_allowed', () => 0)
+  db.function('nostro_tenant_removal_allowed', (_tenantId: unknown) => 0)
 }
 
 const money = (amount: unknown, asset: unknown, decimals: unknown): Money =>
@@ -220,9 +284,15 @@ function memoOf(r: Row): Memo | null {
     case 'text':
       return Object.freeze({ type: 'text', value: ((r.memo_text as Buffer | null) ?? Buffer.alloc(0)).toString('utf8') })
     case 'id':
-      return Object.freeze({ type: 'id', value: BigInt(r.memo_value as string) })
+      return Object.freeze({
+        type: 'id',
+        value: BigInt(r.memo_value as string),
+      })
     default:
-      return Object.freeze({ type: r.memo_type as 'hash' | 'return', value: r.memo_value as string })
+      return Object.freeze({
+        type: r.memo_type as 'hash' | 'return',
+        value: r.memo_value as string,
+      })
   }
 }
 
@@ -240,6 +310,10 @@ const toMovement = (r: Row): Movement =>
     direction: r.direction as Movement['direction'],
     kind: r.kind as Movement['kind'],
     amount: money(r.amount, r.asset, r.decimals),
+    counterAmount:
+      r.counter_asset != null && r.counter_decimals != null && r.counter_amount != null
+        ? money(r.counter_amount, r.counter_asset, r.counter_decimals)
+        : null,
     counterparty: r.counterparty as string | null,
     muxedId: r.muxed_id === null ? null : BigInt(r.muxed_id as string),
     memo: memoOf(r),
@@ -327,6 +401,8 @@ const toExpectation = (r: Row): Expectation =>
     expiresAt: date(r.expires_at),
     status: r.status as Expectation['status'],
     cancelReason: r.cancel_reason as string | null,
+    scheduleId: r.schedule_id as string | null,
+    schedulePeriod: r.schedule_period as string | null,
     metadata: Object.freeze(JSON.parse(r.metadata as string) as Record<string, string>),
     fingerprintSuffix: r.fingerprint_suffix == null ? null : BigInt(r.fingerprint_suffix as string),
     createdAt: date(r.created_at)!,
@@ -340,6 +416,7 @@ const toAllocation = (r: Row): Allocation =>
     movementId: r.movement_id as string,
     expectationId: r.expectation_id as string,
     amount: money(r.amount, r.asset, r.decimals),
+    ...(r.reversed_at == null ? {} : { reversedAt: date(r.reversed_at), reversalReason: r.reversal_reason as string }),
     strategy: r.strategy as string,
     score: r.score as number | null,
     decision: r.decision == null ? null : (JSON.parse(r.decision as string) as DecisionSnapshot),
@@ -359,6 +436,9 @@ const toSchedule = (r: Row): Schedule =>
   Object.freeze({
     id: r.id as string,
     tenantId: r.tenant_id as string,
+    dueAfterDays: r.due_after_days as number,
+    expiresAfterDays: r.expires_after_days as number | null,
+    generatedThrough: date(r.generated_through),
     referencePattern: r.reference_pattern as string,
     account: r.account as string,
     direction: r.direction as Direction,
@@ -429,12 +509,45 @@ const toRewind = (r: Row): Rewind =>
     at: date(r.at)!,
   })
 
+const toWebhookRetryState = (r: Row): WebhookRetryState =>
+  Object.freeze({
+    tenantId: r.tenant_id as string,
+    consumer: r.consumer as string,
+    consecutiveFailures: Number(r.consecutive_failures),
+    nextAttemptAt: date(r.next_attempt_at)!,
+    ...(r.last_failure_reason == null ? {} : { lastFailureReason: r.last_failure_reason as string }),
+  })
+
+const toParkedEvent = (r: Row): ParkedEvent =>
+  Object.freeze({
+    id: r.id as string,
+    tenantId: r.tenant_id as string,
+    consumer: r.consumer as string,
+    eventSeq: Number(r.event_seq),
+    parkedAt: date(r.parked_at)!,
+    parkedReason: r.parked_reason as string,
+    refusalCount: Number(r.refusal_count),
+  })
+
+const toIdempotencyKey = (r: Row): IdempotencyKey =>
+  Object.freeze({
+    id: r.id as string,
+    tenantId: r.tenant_id as string,
+    fingerprint: r.fingerprint as string,
+    statusCode: Number(r.status_code),
+    responseBody: r.response_body as string,
+    createdAt: date(r.created_at)!,
+    expiresAt: date(r.expires_at)!,
+  })
+
 const toJournalEntry = (r: Row, lines: readonly Row[]): JournalEntry =>
   Object.freeze({
     id: r.id as string,
     tenantId: r.tenant_id as string,
     seq: r.seq as number,
     movementId: r.movement_id as string | null,
+    expectationId: r.expectation_id as string | null,
+    reversesEntryId: (r.reverses_entry_id as string | null) ?? null,
     postingNo: r.posting_no as number | null,
     kind: r.kind as JournalEntry['kind'],
     effectiveAt: date(r.effective_at)!,
@@ -445,6 +558,7 @@ const toJournalEntry = (r: Row, lines: readonly Row[]): JournalEntry =>
         Object.freeze({
           account: l.account as string,
           entityId: (l.entity_id as string | null) ?? null,
+          dimensions: l.dimensions === null || l.dimensions === undefined ? null : JSON.parse(l.dimensions as string),
           role: l.role as JournalEntry['lines'][number]['role'],
           side: l.side as JournalEntry['lines'][number]['side'],
           amount: money(l.amount, l.asset, l.decimals),
@@ -498,14 +612,44 @@ const toApiKey = (row: Row): ApiKeyRow => ({
   createdAt: new Date(row.created_at as number),
   revokedAt: row.revoked_at === null ? null : new Date(row.revoked_at as number),
   lastUsedAt: row.last_used_at === null ? null : new Date(row.last_used_at as number),
+  expiresAt: row.expires_at === null || row.expires_at === undefined ? null : new Date(row.expires_at as number),
+  ratePerMinute: row.rate_per_minute === null || row.rate_per_minute === undefined ? null : Number(row.rate_per_minute),
+  replacedBy: (row.replaced_by as string | null | undefined) ?? null,
 })
 
 const toWatched = (row: Row): WatchedAccountRow => ({
   tenantId: row.tenant_id as string,
   account: row.account as string,
-  source: row.source as 'config' | 'api',
+  source: row.source as WatchedAccountRow['source'],
   addedAt: new Date(row.added_at as number),
 })
+
+const toDiscoveryRule = (row: Row): DiscoveryRule =>
+  Object.freeze({
+    id: row.id as string,
+    tenantId: row.tenant_id as string,
+    sponsor: row.sponsor as string,
+    maxAccounts: Number(row.max_accounts),
+    lastRunAt: row.last_run_at === null ? null : new Date(row.last_run_at as number),
+    lastCount: row.last_count === null ? null : Number(row.last_count),
+    lastError: row.last_error as string | null,
+    createdAt: new Date(row.created_at as number),
+    updatedAt: new Date(row.updated_at as number),
+  })
+
+const toWalletLimit = (row: Row): WalletLimit =>
+  Object.freeze({
+    id: row.id as string,
+    tenantId: row.tenant_id as string,
+    account: row.account as string,
+    asset: row.asset as AssetId,
+    minAmount:
+      row.min_amount === null ? null : money(row.min_amount as string, row.asset as string, Number(row.min_decimals)),
+    maxAmount:
+      row.max_amount === null ? null : money(row.max_amount as string, row.asset as string, Number(row.max_decimals)),
+    createdAt: new Date(row.created_at as number),
+    updatedAt: new Date(row.updated_at as number),
+  })
 
 const toSyncState = (row: Row): SyncStateRow => ({
   tenantId: row.tenant_id as string,
@@ -519,6 +663,34 @@ const toSyncState = (row: Row): SyncStateRow => ({
   lastError: row.last_error as string | null,
   lastErrorAt: row.last_error_at === null ? null : new Date(row.last_error_at as number),
 })
+
+/** One row of the append-only period history, with parsed blocker counts. */
+const periodActionFromRow = (row: Row): JournalPeriodAction => ({
+  tenantId: row.tenant_id as string,
+  action: row.action as 'close' | 'reopen',
+  through: row.closed_through === null ? null : new Date(row.closed_through as number),
+  note: row.note as string | null,
+  reason: row.reason as string | null,
+  acceptedOpen: row.accepted_open as string | null,
+  blockerCounts: parseBlockerCounts(row.blocker_counts),
+  at: new Date(row.created_at as number),
+})
+
+/** Blocker counts are stored as a JSON object of non-negative integers. */
+function parseBlockerCounts(raw: unknown): Readonly<Record<string, number>> {
+  if (typeof raw !== 'string' || raw.trim() === '') return {}
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+    const out: Record<string, number> = {}
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 0) out[key] = value
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
 
 class SqliteReader implements StoreReader {
   constructor(private readonly connection: () => Database.Database) {}
@@ -536,7 +708,17 @@ class SqliteReader implements StoreReader {
     return row === undefined ? null : toMovement(row)
   }
 
+  async listMovementSourceRecords(tenantId: string, movementId: string): Promise<SourceRecord[]> {
+    return this.all(`SELECT sr.* FROM source_records sr JOIN movement_source_records msr ON msr.source_record_id=sr.id
+      JOIN movements m ON m.id=msr.movement_id WHERE m.tenant_id=? AND m.id=? ORDER BY sr.id`, [tenantId, movementId])
+      .map((r) => ({ tenantId: String(r.tenant_id), network: String(r.network), kind: r.kind as SourceRecord['kind'],
+        id: String(r.horizon_id), digest: String(r.digest), json: JSON.parse(String(r.json)) as Json,
+        firstSeenAt: new Date(Number(r.first_seen_at)) }))
+  }
+
   async listMovements(q: MovementQuery): Promise<Movement[]> {
+    const order = movementOrder(q)
+    const desc = order === 'desc'
     const w = new Where()
       .add('tenant_id = ?', q.tenantId)
       .in('id', q.ids)
@@ -545,13 +727,20 @@ class SqliteReader implements StoreReader {
       .add('entity_id = ?', q.entityId)
       .add('tx_hash = ?', q.txHash)
       .add('counterparty = ?', q.counterparty)
+      .add('counter_asset = ?', q.counterAsset)
       .add('kind = ?', q.kind)
+      .add('asset = ?', q.asset)
+      .add('direction = ?', q.direction)
       .add('ledger >= ?', q.fromLedger)
       .add('ledger < ?', q.toLedger)
       .add('occurred_at >= ?', ms(q.occurredFrom) ?? undefined)
       .add('occurred_at < ?', ms(q.occurredBefore) ?? undefined)
-      .add('seq > ?', q.afterSeq)
-    return this.all(`SELECT * FROM movements${w} ORDER BY seq${w.limit(q.limit)}`, w.params).map(toMovement)
+      .add(desc ? 'seq < ?' : 'seq > ?', q.afterSeq)
+      // Id, hash and return memos are in memo_value; a text memo's bytes are in memo_text.
+      .add('(memo_value = ? OR memo_text = ?)', q.memo, q.memo === undefined ? undefined : Buffer.from(q.memo, 'utf8'))
+    addAmountFilters(w, q)
+    const orderBy = order === 'newest' ? 'ledger DESC, seq DESC' : `seq${desc ? ' DESC' : ''}`
+    return this.all(`SELECT * FROM movements${w} ORDER BY ${orderBy}${w.limit(q.limit)}`, w.params).map(toMovement)
   }
 
   async getExpectation(tenantId: string, id: string): Promise<Expectation | null> {
@@ -588,26 +777,66 @@ w.add('tenant_id = ?', query.tenantId)
   }
 
   async listExpectations(q: ExpectationQuery): Promise<Expectation[]> {
+    const desc = q.order === 'desc'
     const w = new Where()
       .add('tenant_id = ?', q.tenantId)
       .in('id', q.ids)
       .add('account = ?', q.account)
       .add('asset = ?', q.asset)
       .add('direction = ?', q.direction)
+      .add('due_at >= ?', ms(q.dueFrom) ?? undefined)
+      .add('due_at < ?', ms(q.dueTo) ?? undefined)
       .in('status', q.status)
+      .add('expires_at <= ?', q.expiresBefore?.getTime())
       .add('muxed_id = ?', q.muxedId === undefined ? undefined : q.muxedId.toString())
-      .add('seq > ?', q.afterSeq)
-    return this.all(`SELECT * FROM expectations${w} ORDER BY seq${w.limit(q.limit)}`, w.params).map(toExpectation)
+      .add(desc ? 'seq < ?' : 'seq > ?', q.afterSeq)
+    if (q.memo !== undefined) {
+      if (q.memo.type === 'text') {
+        w.add("memo_type = 'text' AND memo_text = ?", Buffer.from(q.memo.value, 'utf8'))
+      } else {
+        w.add('memo_type = ? AND memo_value = ?', q.memo.type, String(q.memo.value))
+      }
+    }
+    addAmountFilters(w, q)
+    if (q.overdueBefore !== undefined) {
+      w.add("status IN ('open', 'partially_paid') AND due_at IS NOT NULL AND due_at < ?", q.overdueBefore.getTime())
+    }
+    if (q.referencePrefix !== undefined) {
+      w.add('instr(reference, ?) = 1', q.referencePrefix)
+    }
+    return this.all(`SELECT * FROM expectations${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`, w.params).map(toExpectation)
   }
 
   async listAllocations(q: AllocationQuery): Promise<Allocation[]> {
     const w = new Where()
       .add('tenant_id = ?', q.tenantId)
+      .add('id = ?', q.id)
       .add('movement_id = ?', q.movementId)
+      .add('expectation_id = ?', q.expectationId)
       .in('movement_id', q.movementIds)
       .add('expectation_id = ?', q.expectationId)
       .in('expectation_id', q.expectationIds)
-    return this.all(`SELECT * FROM allocations${w} ORDER BY seq`, w.params).map(toAllocation)
+    return this.all(`SELECT * FROM allocations${w}${q.includeReversed ? '' : ' AND reversed_at IS NULL'} ORDER BY seq`, w.params).map(toAllocation)
+  }
+
+  async sumAllocations(q: SumAllocationsQuery): Promise<Map<string, bigint>> {
+    const totals = new Map<string, bigint>()
+    if (q.expectationIds.length === 0) return totals
+    for (let i = 0; i < q.expectationIds.length; i += 500) {
+      const chunk = q.expectationIds.slice(i, i + 500)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const rows = this.all(
+        `SELECT expectation_id, nostro_raw_sum(amount) AS total
+           FROM allocations
+          WHERE tenant_id = ? AND expectation_id IN (${placeholders})
+          GROUP BY expectation_id`,
+        [q.tenantId, ...chunk],
+      ) as { expectation_id: string; total: string }[]
+      for (const r of rows) {
+        totals.set(r.expectation_id, BigInt(r.total))
+      }
+    }
+    return totals
   }
 
   async getDecision(tenantId: string, movementId: string): Promise<DecisionRecord | null> {
@@ -632,6 +861,7 @@ w.add('tenant_id = ?', query.tenantId)
   }
 
   async listExceptions(q: ExceptionQuery): Promise<ExceptionRecord[]> {
+    const desc = q.order === 'desc'
     const w = new Where()
       .add('tenant_id = ?', q.tenantId)
       .in('id', q.ids)
@@ -641,8 +871,8 @@ w.add('tenant_id = ?', query.tenantId)
       .in('movement_id', q.movementIds)
       .add('expectation_id = ?', q.expectationId)
       .in('expectation_id', q.expectationIds)
-      .add('seq > ?', q.afterSeq)
-    return this.all(`SELECT * FROM exceptions${w} ORDER BY seq${w.limit(q.limit)}`, w.params).map(toException)
+      .add(desc ? 'seq < ?' : 'seq > ?', q.afterSeq)
+    return this.all(`SELECT * FROM exceptions${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`, w.params).map(toException)
   }
 
   async listEvents(q: EventQuery): Promise<OutboxEvent[]> {
@@ -650,7 +880,7 @@ w.add('tenant_id = ?', query.tenantId)
     if (q.afterSeq !== undefined && q.afterSeq < prunedThrough) {
       throw new EventHistoryPrunedError(q.tenantId, q.afterSeq, prunedThrough)
     }
-    const w = new Where().add('tenant_id = ?', q.tenantId).add('seq > ?', q.afterSeq)
+    const w = new Where().add('tenant_id = ?', q.tenantId).add('subject_id = ?', q.subjectId).add('seq > ?', q.afterSeq)
     return this.all(`SELECT * FROM events${w} ORDER BY seq${w.limit(q.limit)}`, w.params).map(toEvent)
   }
 
@@ -681,8 +911,12 @@ w.add('tenant_id = ?', query.tenantId)
        SELECT DISTINCT consumer AS account FROM webhook_delivery_attempts WHERE tenant_id = ?
        UNION
        SELECT DISTINCT consumer AS account FROM webhook_rewinds WHERE tenant_id = ?
+       UNION
+       SELECT consumer AS account FROM webhook_retry_states WHERE tenant_id = ?
+       UNION
+       SELECT DISTINCT consumer AS account FROM webhook_parked_events WHERE tenant_id = ?
        ORDER BY account`,
-      [tenantId, tenantId, tenantId],
+      [tenantId, tenantId, tenantId, tenantId, tenantId],
     )
     return rows.map((r) => r.account as string)
   }
@@ -690,6 +924,20 @@ w.add('tenant_id = ?', query.tenantId)
   async listRewinds(q: RewindQuery): Promise<Rewind[]> {
     const w = new Where().add('tenant_id = ?', q.tenantId).add('consumer = ?', q.consumer)
     return this.all(`SELECT * FROM webhook_rewinds${w} ORDER BY seq DESC${w.limit(q.limit ?? DELIVERY_ATTEMPT_LIMIT)}`, w.params).map(toRewind)
+  }
+
+  async getWebhookRetryState(tenantId: string, consumer: string): Promise<WebhookRetryState | null> {
+    const row = this.one('SELECT * FROM webhook_retry_states WHERE tenant_id = ? AND consumer = ?', [tenantId, consumer])
+    return row === undefined ? null : toWebhookRetryState(row)
+  }
+
+  async getParkedEvents(tenantId: string, consumer: string): Promise<ParkedEvent[]> {
+    return this.all('SELECT * FROM webhook_parked_events WHERE tenant_id = ? AND consumer = ? ORDER BY event_seq, id', [tenantId, consumer]).map(toParkedEvent)
+  }
+
+  async getIdempotencyKey(tenantId: string, fingerprint: string): Promise<IdempotencyKey | null> {
+    const row = this.one('SELECT * FROM idempotency_keys WHERE tenant_id = ? AND fingerprint = ?', [tenantId, fingerprint])
+    return row === undefined ? null : toIdempotencyKey(row)
   }
 
   async getEntity(tenantId: string, id: string): Promise<Entity | null> {
@@ -757,13 +1005,17 @@ w.add('tenant_id = ?', query.tenantId)
   }
 
   async listJournalEntries(q: JournalQuery): Promise<JournalEntry[]> {
+    const desc = q.order === 'desc'
     const w = new Where()
       .add('tenant_id = ?', q.tenantId)
       .add('movement_id = ?', q.movementId)
+      .add('expectation_id = ?', q.expectationId)
+      .add('reverses_entry_id = ?', q.reversesEntryId)
       .in('movement_id', q.movementIds)
-      .add('seq > ?', q.afterSeq)
+      .add(desc ? 'seq < ?' : 'seq > ?', q.afterSeq)
       .add('effective_at >= ?', q.effectiveFrom?.getTime())
       .add('effective_at < ?', q.effectiveBefore?.getTime())
+      .add('posted_at < ?', q.postedBefore?.getTime())
       .add(
         'EXISTS (SELECT 1 FROM journal_lines l WHERE l.entry_id = journal_entries.id AND l.account = ?)',
         q.account,
@@ -772,7 +1024,7 @@ w.add('tenant_id = ?', query.tenantId)
         'EXISTS (SELECT 1 FROM journal_lines l WHERE l.entry_id = journal_entries.id AND l.entity_id = ?)',
         q.entityId,
       )
-    const selected = `SELECT * FROM journal_entries${w} ORDER BY seq${w.limit(q.limit)}`
+    const selected = `SELECT * FROM journal_entries${w} ORDER BY seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`
     const entries = this.all(selected, w.params)
     if (entries.length === 0) return []
     const lines = this.all(
@@ -784,12 +1036,28 @@ w.add('tenant_id = ?', query.tenantId)
     return entries.map((e) => toJournalEntry(e, byEntry.get(e.id as string) ?? []))
   }
 
+  async rematchWindow(k: CursorKey) {
+    const sql = `SELECT
+      (SELECT value FROM cursors WHERE tenant_id = ? AND network = ? AND source = ? AND account = ?) AS saved,
+      (SELECT MAX(seq) FROM events WHERE tenant_id = ? AND type IN ('expectation.created','expectation.amended')) AS latest,
+      (SELECT pruned_through FROM event_prune_state WHERE tenant_id = ?) AS pruned`
+    const args = [k.tenantId, k.network, k.source, k.account, k.tenantId, k.tenantId]
+    const row = this.one(sql, args)!
+    const pruned = Number(row!.pruned ?? 0)
+    return { position: row!.saved == null ? null : Number(row!.saved), latest: Math.max(pruned, Number(row!.latest ?? 0)), pruned }
+  }
+
   async getCursor(k: CursorKey): Promise<string | null> {
     const row = this.one(
       'SELECT value FROM cursors WHERE tenant_id = ? AND network = ? AND source = ? AND account = ?',
       [k.tenantId, k.network, k.source, k.account],
     )
     return row === undefined ? null : (row.value as string)
+  }
+
+  async getNetwork(label: string): Promise<NetworkPin | null> {
+    const row = this.one('SELECT label, passphrase, pinned_at FROM networks WHERE label = ?', [label])
+    return row === undefined ? null : { label: String(row.label), passphrase: String(row.passphrase), pinnedAt: new Date(Number(row.pinned_at)) }
   }
 
   async findApiKeyByDigest(digest: string): Promise<ApiKeyRow | null> {
@@ -808,6 +1076,29 @@ w.add('tenant_id = ?', query.tenantId)
     return this.all('SELECT * FROM watched_accounts WHERE tenant_id = ? ORDER BY added_at, account', [tenantId]).map(toWatched)
   }
 
+  async listIgnoredDiscoveredAccounts(tenantId: string): Promise<string[]> {
+    return this.all('SELECT account FROM ignored_discovered_accounts WHERE tenant_id = ? ORDER BY account', [tenantId]).map(
+      (r) => r.account as string,
+    )
+  }
+
+  async listDiscoveryRules(tenantId: string): Promise<DiscoveryRule[]> {
+    return this.all('SELECT * FROM discovery_rules WHERE tenant_id = ? ORDER BY sponsor', [tenantId]).map(toDiscoveryRule)
+  }
+
+  async getDiscoveryRule(tenantId: string, sponsor: string): Promise<DiscoveryRule | null> {
+    const row = this.one('SELECT * FROM discovery_rules WHERE tenant_id = ? AND sponsor = ?', [tenantId, sponsor])
+    return row === undefined ? null : toDiscoveryRule(row)
+  }
+
+  async listWalletLimits(q: WalletLimitQuery): Promise<WalletLimit[]> {
+    const w = new Where()
+      .add('tenant_id = ?', q.tenantId)
+      .add('account = ?', q.account)
+      .add('asset = ?', q.asset)
+    return this.all(`SELECT * FROM wallet_limits${w} ORDER BY account, asset`, w.params).map(toWalletLimit)
+  }
+
   async listSyncState(tenantId: string): Promise<SyncStateRow[]> {
     return this.all('SELECT * FROM sync_state WHERE tenant_id = ? ORDER BY account, source, network', [tenantId]).map(toSyncState)
   }
@@ -824,6 +1115,13 @@ w.add('tenant_id = ?', query.tenantId)
       note: row.note as string | null,
       closedAt: new Date(row.created_at as number),
     })
+  }
+
+  async listJournalPeriodHistory(tenantId: string): Promise<JournalPeriodAction[]> {
+    return this.all(
+      'SELECT action, closed_through, note, reason, accepted_open, blocker_counts, created_at FROM journal_period_actions WHERE tenant_id = ? ORDER BY seq',
+      [tenantId],
+    ).map(periodActionFromRow)
   }
 
   async listRefundLinks(q: RefundQuery): Promise<RefundLink[]> {
@@ -865,6 +1163,72 @@ w.add('tenant_id = ?', query.tenantId)
     const rows = this.all(sql, params)
     return Promise.resolve(rows.map(toValuation))
   }
+
+  async listApiWrites(q: ApiWriteQuery): Promise<ApiWriteAuditEntry[]> {
+    const desc = q.order === 'desc'
+    const w = new Where()
+      .add('s.tenant_id = ?', q.tenantId)
+      .add("s.phase = 'started'")
+      .add('s.key_id = ?', q.keyId)
+      .add('COALESCE(f.subject_id, s.subject_id) = ?', q.subjectId)
+      .add('s.operation_id = ?', q.operationId)
+      .add('s.occurred_at >= ?', ms(q.from) ?? undefined)
+      .add('s.occurred_at < ?', ms(q.to) ?? undefined)
+      .add(desc ? 's.seq < ?' : 's.seq > ?', q.afterSeq)
+    const rows = this.all(
+      `SELECT s.seq AS seq, s.request_id AS request_id, s.tenant_id AS tenant_id,
+              s.occurred_at AS started_at, f.occurred_at AS finished_at,
+              s.key_id AS key_id, s.key_label AS key_label, s.method AS method,
+              s.operation_id AS operation_id, COALESCE(f.subject_id, s.subject_id) AS subject_id,
+              s.body_sha256 AS body_sha256, f.status_code AS status_code, f.problem_code AS problem_code
+         FROM api_writes s
+         LEFT JOIN api_writes f
+           ON f.tenant_id = s.tenant_id AND f.request_id = s.request_id AND f.phase = 'finished'
+        ${w}
+        ORDER BY s.seq${desc ? ' DESC' : ''}${w.limit(q.limit)}`,
+      w.params,
+    )
+    return rows.map((row) =>
+      Object.freeze({
+        seq: Number(row.seq),
+        requestId: row.request_id as string,
+        tenantId: row.tenant_id as string,
+        startedAt: new Date(row.started_at as number),
+        finishedAt: row.finished_at === null ? null : new Date(row.finished_at as number),
+        keyId: row.key_id as string,
+        keyLabel: row.key_label as string | null,
+        method: row.method as 'POST' | 'DELETE',
+        operationId: row.operation_id as string,
+        subjectId: row.subject_id as string | null,
+        bodySha256: row.body_sha256 as string | null,
+        statusCode: row.status_code === null ? null : Number(row.status_code),
+        problemCode: row.problem_code as string | null,
+      }),
+    )
+  }
+}
+
+function addAmountFilters(
+  w: Where,
+  q: { readonly amount?: Money; readonly minAmount?: Money; readonly maxAmount?: Money },
+): void {
+  if (q.amount !== undefined) {
+    w.add('asset = ?', q.amount.asset)
+    w.add('decimals = ?', q.amount.decimals)
+    w.add('amount = ?', q.amount.raw.toString())
+  }
+  if (q.minAmount !== undefined) {
+    const raw = q.minAmount.raw.toString()
+    w.add('asset = ?', q.minAmount.asset)
+    w.add('decimals = ?', q.minAmount.decimals)
+    w.add('(length(amount) > length(?) OR (length(amount) = length(?) AND amount >= ?))', raw, raw, raw)
+  }
+  if (q.maxAmount !== undefined) {
+    const raw = q.maxAmount.raw.toString()
+    w.add('asset = ?', q.maxAmount.asset)
+    w.add('decimals = ?', q.maxAmount.decimals)
+    w.add('(length(amount) < length(?) OR (length(amount) = length(?) AND amount <= ?))', raw, raw, raw)
+  }
 }
 
 function toValuation(row: Row): MovementValuation {
@@ -904,13 +1268,26 @@ class SqliteTx extends SqliteReader implements StoreTx {
     return this.getJournalPeriod(tenantId)
   }
 
-  async closeJournalPeriod(tenantId: string, through: Date, note: string | null): Promise<void> {
-    checkJournalPeriodClose(tenantId, through, note)
-    await this.lockJournalPeriod(tenantId)
+  async closeJournalPeriod(
+    tenantId: string,
+    through: Date,
+    note: string | null,
+    acceptedOpen?: string | null,
+    blockerCounts?: Readonly<Record<string, number>>,
+  ): Promise<void> {
+    const current = await this.lockJournalPeriod(tenantId)
+    checkJournalPeriodClose(tenantId, through, note, current?.through ?? null, acceptedOpen ?? null)
     this.exec(
-      `INSERT INTO journal_period_actions (tenant_id, action, closed_through, note, reason, created_at)
-       VALUES (?, 'close', ?, ?, NULL, ?)`,
-      [tenantId, through.getTime(), note, this.now().getTime()],
+      `INSERT INTO journal_period_actions (tenant_id, action, closed_through, note, reason, accepted_open, blocker_counts, created_at)
+       VALUES (?, 'close', ?, ?, NULL, ?, ?, ?)`,
+      [
+        tenantId,
+        through.getTime(),
+        note,
+        acceptedOpen ?? null,
+        JSON.stringify(blockerCounts ?? {}),
+        this.now().getTime(),
+      ],
     )
   }
 
@@ -918,8 +1295,8 @@ class SqliteTx extends SqliteReader implements StoreTx {
     const period = await this.lockJournalPeriod(tenantId)
     checkJournalPeriodReopen(tenantId, reason, period !== null)
     this.exec(
-      `INSERT INTO journal_period_actions (tenant_id, action, closed_through, note, reason, created_at)
-       VALUES (?, 'reopen', NULL, NULL, ?, ?)`,
+      `INSERT INTO journal_period_actions (tenant_id, action, closed_through, note, reason, accepted_open, blocker_counts, created_at)
+       VALUES (?, 'reopen', NULL, NULL, ?, NULL, '{}', ?)`,
       [tenantId, reason, this.now().getTime()],
     )
   }
@@ -927,6 +1304,13 @@ class SqliteTx extends SqliteReader implements StoreTx {
   private exec(sql: string, params: readonly Param[]): void {
     if (!this.open) throw new TransactionClosedError()
     statement(this.db, sql).run(...params)
+  }
+
+  async accrualSetMode(tenantId: string, active: boolean): Promise<void> {
+    this.exec(
+      'INSERT INTO accrual_modes (tenant_id, active) VALUES (?, ?) ON CONFLICT (tenant_id) DO UPDATE SET active = excluded.active',
+      [tenantId, active ? 1 : 0],
+    )
   }
 
   /** Append to the event log, in this transaction. */
@@ -968,10 +1352,28 @@ class SqliteTx extends SqliteReader implements StoreTx {
       throw new ConstraintError('api_key_digest_unique', 'that key is already stored')
     }
     this.exec(
-      'INSERT INTO api_keys (id, tenant_id, label, digest, scopes, created_at, revoked_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)',
-      [input.id, input.tenantId, input.label, input.digest, JSON.stringify([...input.scopes]), input.createdAt.getTime()],
+      'INSERT INTO api_keys (id, tenant_id, label, digest, scopes, created_at, revoked_at, last_used_at, expires_at, rate_per_minute) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)',
+      [
+        input.id,
+        input.tenantId,
+        input.label,
+        input.digest,
+        JSON.stringify([...input.scopes]),
+        input.createdAt.getTime(),
+        input.expiresAt == null ? null : input.expiresAt.getTime(),
+        input.ratePerMinute ?? null,
+      ],
     )
     return toApiKey(this.one('SELECT * FROM api_keys WHERE id = ?', [input.id])!)
+  }
+
+  async replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow> {
+    if (this.one('SELECT 1 FROM api_keys WHERE id = ?', [id]) === undefined) throw new NotFoundError('api_key', id)
+    this.exec(
+      'UPDATE api_keys SET replaced_by = ?, expires_at = MIN(COALESCE(expires_at, ?), ?) WHERE id = ?',
+      [replacedBy, expiresAt.getTime(), expiresAt.getTime(), id],
+    )
+    return toApiKey(this.one('SELECT * FROM api_keys WHERE id = ?', [id])!)
   }
 
   async revokeApiKey(id: string, at: Date): Promise<ApiKeyRow> {
@@ -989,7 +1391,39 @@ class SqliteTx extends SqliteReader implements StoreTx {
     }
   }
 
+  async insertApiWrite(input: NewApiWriteRow): Promise<ApiWriteRow> {
+    const info = this.db
+      .prepare(
+        `INSERT INTO api_writes (
+           request_id, phase, tenant_id, occurred_at, key_id, key_label,
+           method, operation_id, subject_id, body_sha256, status_code, problem_code
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.requestId,
+        input.phase,
+        input.tenantId,
+        input.occurredAt.getTime(),
+        input.keyId,
+        input.keyLabel,
+        input.method,
+        input.operationId,
+        input.subjectId,
+        input.bodySha256,
+        input.statusCode,
+        input.problemCode,
+      )
+    return Object.freeze({
+      ...input,
+      seq: Number(info.lastInsertRowid),
+      occurredAt: new Date(input.occurredAt.getTime()),
+    })
+  }
+
   async addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow> {
+    if (row.source !== 'discovered') {
+      this.exec('DELETE FROM ignored_discovered_accounts WHERE tenant_id = ? AND account = ?', [row.tenantId, row.account])
+    }
     const existing = this.one('SELECT * FROM watched_accounts WHERE tenant_id = ? AND account = ?', [row.tenantId, row.account])
     if (existing !== undefined) return toWatched(existing)
     this.exec('INSERT INTO watched_accounts (tenant_id, account, source, added_at) VALUES (?, ?, ?, ?)', [
@@ -1002,9 +1436,104 @@ class SqliteTx extends SqliteReader implements StoreTx {
   }
 
   async removeWatchedAccount(tenantId: string, account: string): Promise<boolean> {
-    const existing = this.one('SELECT 1 FROM watched_accounts WHERE tenant_id = ? AND account = ?', [tenantId, account])
+    const existing = this.one('SELECT source FROM watched_accounts WHERE tenant_id = ? AND account = ?', [tenantId, account])
     if (existing === undefined) return false
     this.exec('DELETE FROM watched_accounts WHERE tenant_id = ? AND account = ?', [tenantId, account])
+    if (existing.source === 'discovered') {
+      this.exec(
+        `INSERT INTO ignored_discovered_accounts (tenant_id, account, removed_at) VALUES (?, ?, ?)
+         ON CONFLICT (tenant_id, account) DO UPDATE SET removed_at = excluded.removed_at`,
+        [tenantId, account, this.now().getTime()],
+      )
+    }
+    return true
+  }
+
+  async addDiscoveryRule(n: NewDiscoveryRule): Promise<DiscoveryRule> {
+    assertValidNewDiscoveryRule(n)
+    const now = this.now().getTime()
+    const existing = this.one('SELECT * FROM discovery_rules WHERE tenant_id = ? AND sponsor = ?', [n.tenantId, n.sponsor])
+    if (existing !== undefined) {
+      const nextMax = n.maxAccounts ?? Number(existing.max_accounts)
+      return toDiscoveryRule(
+        this.one(
+          'UPDATE discovery_rules SET max_accounts = ?, updated_at = ? WHERE tenant_id = ? AND sponsor = ? RETURNING *',
+          [nextMax, now, n.tenantId, n.sponsor],
+        )!,
+      )
+    }
+    return toDiscoveryRule(
+      this.one(
+        `INSERT INTO discovery_rules (id, tenant_id, sponsor, max_accounts, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING *`,
+        [this.ids(), n.tenantId, n.sponsor, n.maxAccounts ?? 1_000, now, now],
+      )!,
+    )
+  }
+
+  async removeDiscoveryRule(tenantId: string, sponsor: string): Promise<boolean> {
+    const existing = this.one('SELECT 1 FROM discovery_rules WHERE tenant_id = ? AND sponsor = ?', [tenantId, sponsor])
+    if (existing === undefined) return false
+    this.exec('DELETE FROM discovery_rules WHERE tenant_id = ? AND sponsor = ?', [tenantId, sponsor])
+    return true
+  }
+
+  async recordDiscoveryRun(
+    tenantId: string,
+    sponsor: string,
+    result: { readonly at: Date; readonly count: number; readonly error: string | null },
+  ): Promise<DiscoveryRule | null> {
+    const row = this.one(
+      `UPDATE discovery_rules
+          SET last_run_at = ?, last_count = ?, last_error = ?, updated_at = ?
+        WHERE tenant_id = ? AND sponsor = ?
+        RETURNING *`,
+      [result.at.getTime(), result.count, result.error, this.now().getTime(), tenantId, sponsor],
+    )
+    return row === undefined ? null : toDiscoveryRule(row)
+  }
+
+  async setWalletLimit(n: NewWalletLimit): Promise<WalletLimit> {
+    assertValidNewWalletLimit(n)
+    const now = this.now().getTime()
+    const row = this.one(
+      `INSERT INTO wallet_limits (id, tenant_id, account, asset, min_decimals, min_amount, max_decimals, max_amount, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, account, asset) DO UPDATE SET
+         min_decimals = excluded.min_decimals,
+         min_amount = excluded.min_amount,
+         max_decimals = excluded.max_decimals,
+         max_amount = excluded.max_amount,
+         updated_at = excluded.updated_at
+       RETURNING *`,
+      [
+        this.ids(),
+        n.tenantId,
+        n.account,
+        n.asset,
+        n.minAmount?.decimals ?? null,
+        n.minAmount?.raw.toString() ?? null,
+        n.maxAmount?.decimals ?? null,
+        n.maxAmount?.raw.toString() ?? null,
+        now,
+        now,
+      ],
+    )!
+    return toWalletLimit(row)
+  }
+
+  async removeWalletLimit(tenantId: string, account: string, assetId: AssetId): Promise<boolean> {
+    const existing = this.one('SELECT 1 FROM wallet_limits WHERE tenant_id = ? AND account = ? AND asset = ?', [
+      tenantId,
+      account,
+      assetId,
+    ])
+    if (existing === undefined) return false
+    this.exec('DELETE FROM wallet_limits WHERE tenant_id = ? AND account = ? AND asset = ?', [
+      tenantId,
+      account,
+      assetId,
+    ])
     return true
   }
 
@@ -1049,6 +1578,56 @@ class SqliteTx extends SqliteReader implements StoreTx {
       [attempt.tenantId, attempt.consumer, attempt.tenantId, attempt.consumer, DELIVERY_ATTEMPT_LIMIT - 1, attempt.at.getTime() - DELIVERY_ATTEMPT_TTL_MS],
     )
     return toDeliveryAttempt(this.one('SELECT * FROM webhook_delivery_attempts WHERE id = ?', [id])!)
+  }
+
+  async setWebhookRetryState(tenantId: string, consumer: string, state: WebhookRetryState): Promise<void> {
+    this.exec(
+      `INSERT INTO webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, consumer) DO UPDATE SET
+         consecutive_failures = excluded.consecutive_failures,
+         next_attempt_at = excluded.next_attempt_at,
+         last_failure_reason = excluded.last_failure_reason`,
+      [tenantId, consumer, state.consecutiveFailures, state.nextAttemptAt.getTime(), state.lastFailureReason ?? null],
+    )
+  }
+
+  async clearWebhookRetryState(tenantId: string, consumer: string): Promise<void> {
+    this.exec('DELETE FROM webhook_retry_states WHERE tenant_id = ? AND consumer = ?', [tenantId, consumer])
+  }
+
+  async parkEvent(tenantId: string, consumer: string, eventSeq: number, reason: string): Promise<ParkedEvent> {
+    const id = this.ids()
+    this.exec(
+      `INSERT INTO webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count)
+       VALUES (?, ?, ?, ?, ?, ?, 1)`,
+      [id, tenantId, consumer, eventSeq, this.now().getTime(), reason],
+    )
+    return toParkedEvent(this.one('SELECT * FROM webhook_parked_events WHERE id = ?', [id])!)
+  }
+
+  async unparkEvent(tenantId: string, consumer: string, eventSeq: number): Promise<void> {
+    this.exec('DELETE FROM webhook_parked_events WHERE tenant_id = ? AND consumer = ? AND event_seq = ?', [tenantId, consumer, eventSeq])
+  }
+
+  async clearParkedEventsBeforeSeq(tenantId: string, consumer: string, seq: number): Promise<void> {
+    this.exec('DELETE FROM webhook_parked_events WHERE tenant_id = ? AND consumer = ? AND event_seq < ?', [tenantId, consumer, seq])
+  }
+
+  async setIdempotencyKey(key: IdempotencyKey): Promise<void> {
+    this.exec(
+      `INSERT INTO idempotency_keys (id, tenant_id, fingerprint, status_code, response_body, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, fingerprint) DO UPDATE SET
+         id = excluded.id, status_code = excluded.status_code, response_body = excluded.response_body,
+         created_at = excluded.created_at, expires_at = excluded.expires_at`,
+      [key.id, key.tenantId, key.fingerprint, key.statusCode, key.responseBody, key.createdAt.getTime(), key.expiresAt.getTime()],
+    )
+  }
+
+  async pruneIdempotencyKeys(before: Date): Promise<number> {
+    if (!this.open) throw new TransactionClosedError()
+    return statement(this.db, 'DELETE FROM idempotency_keys WHERE expires_at <= ?').run(before.getTime()).changes
   }
 
   async rewindConsumer(input: RewindInput): Promise<Rewind | null> {
@@ -1122,7 +1701,10 @@ class SqliteTx extends SqliteReader implements StoreTx {
     if (await this.getEntity(n.tenantId, n.entityId) === null) {
       throw new ConstraintError('entity_unknown', `entity ${n.entityId} does not exist in this tenant`)
     }
-    const record: AccountEntity = Object.freeze({ ...n, createdAt: this.now() })
+    const record: AccountEntity = Object.freeze({
+      ...n,
+      createdAt: this.now(),
+    })
     this.exec(
       `INSERT INTO account_entities (tenant_id, network, account, entity_id, created_at)
        VALUES (?, ?, ?, ?, ?)
@@ -1143,7 +1725,10 @@ class SqliteTx extends SqliteReader implements StoreTx {
     if (sameEntity !== n.sameEntity) {
       throw new ConstraintError('internal_transfer_invalid', 'sameEntity disagrees with the linked movements')
     }
-    const existingLinks = await this.listInternalTransferLinks({ tenantId: n.tenantId, movementIds: n.movementIds })
+    const existingLinks = await this.listInternalTransferLinks({
+      tenantId: n.tenantId,
+      movementIds: n.movementIds,
+    })
     if (existingLinks.length > 0) {
       throw new ConstraintError('internal_transfer_duplicate', 'a movement is already part of another internal transfer')
     }
@@ -1219,6 +1804,23 @@ class SqliteTx extends SqliteReader implements StoreTx {
     return record
   }
 
+  async pinNetwork(pin: { readonly label: string; readonly passphrase: string }): Promise<void> {
+    this.exec('INSERT INTO networks (label, passphrase, pinned_at) VALUES (?, ?, ?) ON CONFLICT (label) DO NOTHING', [pin.label, pin.passphrase, Date.now()])
+  }
+
+  async insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void> {
+    for (const r of records) {
+      const movement = await this.getMovement(r.tenantId, r.movementId)
+      if (movement === null || movement.network !== r.network) throw new Error('source record movement is missing or outside its tenant/network')
+      this.exec(`INSERT INTO source_records (tenant_id,network,kind,horizon_id,digest,json,first_seen_at)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT (tenant_id,network,kind,horizon_id,digest) DO NOTHING`,
+      [r.tenantId,r.network,r.kind,r.id,r.digest,JSON.stringify(r.json),r.firstSeenAt.getTime()])
+      const row = this.one(`SELECT id FROM source_records WHERE tenant_id=? AND network=? AND kind=? AND horizon_id=? AND digest=?`,
+        [r.tenantId,r.network,r.kind,r.id,r.digest])!
+      this.exec(`INSERT INTO movement_source_records (tenant_id,movement_id,source_record_id) VALUES (?,?,?) ON CONFLICT DO NOTHING`, [r.tenantId,r.movementId,row.id as number | bigint])
+    }
+  }
+
   async insertMovements(batch: readonly NewMovement[]): Promise<InsertMovementsResult> {
     batch.forEach(assertValidNewMovement)
     const inserted: Movement[] = []
@@ -1234,9 +1836,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
       const row = this.one(
         `INSERT INTO movements (
            id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
-           asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
+           asset, decimals, amount, counter_asset, counter_decimals, counter_amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
            ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
          ON CONFLICT (tenant_id, network, source, external_id) DO NOTHING
          RETURNING *`,
         [
@@ -1253,6 +1855,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
           n.amount.asset,
           n.amount.decimals,
           n.amount.raw.toString(),
+          n.counterAmount?.asset ?? null,
+          n.counterAmount?.decimals ?? null,
+          n.counterAmount?.raw.toString() ?? null,
           n.counterparty ?? null,
           n.muxedId == null ? null : n.muxedId.toString(),
           memoType,
@@ -1319,12 +1924,19 @@ class SqliteTx extends SqliteReader implements StoreTx {
     const row = this.one(
       `INSERT INTO schedules (
          id, tenant_id, reference_pattern, account, direction, asset, decimals, amount,
-         memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at, due_after_days, expires_after_days
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING *`,
-      [id, n.tenantId, n.referencePattern, n.account, n.direction ?? 'credit', n.amount.asset, n.amount.decimals, n.amount.raw.toString(), memoType, memoValue, memoText, JSON.stringify(n.payers ?? []), JSON.stringify(n.cadence), n.startAt.getTime(), ms(n.endAt), null, now, now],
+      [id, n.tenantId, n.referencePattern, n.account, n.direction ?? 'credit', n.amount.asset, n.amount.decimals, n.amount.raw.toString(), memoType, memoValue, memoText, JSON.stringify(n.payers ?? []), JSON.stringify(n.cadence), n.startAt.getTime(), ms(n.endAt), null, now, now, n.dueAfterDays ?? 0, n.expiresAfterDays ?? null],
     ) as Row
     return toSchedule(row)
+  }
+
+  async advanceSchedule(tenantId: string, id: string, through: Date): Promise<boolean> {
+    const result = this.db.prepare(`UPDATE schedules SET generated_through = ?
+      WHERE tenant_id = ? AND id = ? AND ended_at IS NULL
+      AND (generated_through IS NULL OR generated_through < ?)`).run(through.getTime(), tenantId, id, through.getTime())
+    return result.changes === 1
   }
 
   async endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule> {
@@ -1333,7 +1945,36 @@ class SqliteTx extends SqliteReader implements StoreTx {
     return toSchedule(row)
   }
 
+  async insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]> {
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        assertValidNewExpectation(batch[i]!)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (err instanceof ValidationError) throw new ValidationError(`expectation at index ${i}`, msg)
+        throw new Error(`expectation at index ${i}: ${msg}`)
+      }
+    }
+    const out: Expectation[] = []
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        out.push(await this.insertExpectationSingle(batch[i]!))
+      } catch (err) {
+        if (err instanceof ConstraintError) {
+          throw new ConstraintError(err.constraint, `expectation at index ${i}: ${err.message}`)
+        }
+        throw err
+      }
+    }
+    return out
+  }
+
   async insertExpectation(n: NewExpectation): Promise<Expectation> {
+    const [created] = await this.insertExpectations([n])
+    return created!
+  }
+
+  private async insertExpectationSingle(n: NewExpectation): Promise<Expectation> {
     assertValidNewExpectation(n)
     if ((await this.getExpectationByReference(n.tenantId, n.reference)) !== null) {
       throw new ConstraintError(
@@ -1404,9 +2045,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
       row = this.one(
         `INSERT INTO expectations (
            id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
-           memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata,
+           memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata, schedule_id, schedule_period,
            fingerprint_suffix, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)
          RETURNING *`,
         [
           id,
@@ -1425,6 +2066,8 @@ class SqliteTx extends SqliteReader implements StoreTx {
           ms(n.dueAt),
           ms(n.expiresAt),
           JSON.stringify(n.metadata ?? {}),
+          n.scheduleId ?? null,
+          n.schedulePeriod ?? null,
           fingerprintSuffix == null ? null : fingerprintSuffix.toString(),
           now,
           now,
@@ -1442,6 +2085,9 @@ class SqliteTx extends SqliteReader implements StoreTx {
     for (const values of referenceIndexRows(id, n.tenantId, n.reference, n.memo ?? null)) index.run(...values)
     const exp = toExpectation(row)
     this.emit(expectationCreated(exp))
+    if (await this.accrualGetMode(n.tenantId)) {
+      await this.postAccrualExpectation(exp.id, n.tenantId, exp.direction, exp.amount, exp.reference)
+    }
     return exp
   }
 
@@ -1455,12 +2101,19 @@ class SqliteTx extends SqliteReader implements StoreTx {
       )!,
     )
     this.emit(expectationChanged(next, null))
+    await closeExpiry(this, e, next.status)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(next.id, tenantId, next.direction, next.amount, next.reference)
+    }
     return next
   }
 
   async amendExpectation(tenantId: string, id: string, changes: ExpectationChanges, reason: string): Promise<Expectation> {
     const e = this.expectation(tenantId, id)
-    const allocations = await this.listAllocations({ tenantId, expectationId: id })
+    const allocations = await this.listAllocations({
+      tenantId,
+      expectationId: id,
+    })
     let muxedIdTaken = false
     if (changes.muxedId !== undefined && changes.muxedId !== e.muxedId && changes.muxedId !== null) {
       const taken = this.one('SELECT id FROM expectations WHERE tenant_id = ? AND account = ? AND muxed_id = ? AND id != ?', [tenantId, e.account, changes.muxedId.toString(), id])
@@ -1498,7 +2151,24 @@ class SqliteTx extends SqliteReader implements StoreTx {
     )
     for (const values of referenceIndexRows(saved.id, saved.tenantId, saved.reference, saved.memo)) index.run(...values)
     this.emit(expectationAmended(saved, e, reason))
+    await closeExpiry(this, e, saved.status, saved.expiresAt)
+    if (await this.accrualGetMode(tenantId)) {
+      await this.postAccrualExpectation(saved.id, tenantId, saved.direction, saved.amount, saved.reference)
+    }
     return saved
+  }
+
+  async reverseAllocation(tenantId: string, id: string, reason: string): Promise<Allocation> {
+    const { movement, allocation } = await reversalInputs(this, tenantId, id, reason)
+    const e = this.expectation(tenantId, allocation.expectationId)
+    const now = this.now()
+    this.db.prepare(`UPDATE allocations SET reversed_at = ?, reversal_reason = ? WHERE tenant_id = ? AND id = ? AND reversed_at IS NULL`).run(now.getTime(), reason, tenantId, id)
+    const remaining = await this.listAllocations({ tenantId, expectationId: e.id })
+    const status = remaining.length ? 'partially_paid' : 'open'
+    this.db.prepare(`UPDATE expectations SET status = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`).run(status, now.getTime(), tenantId, e.id)
+    const reversed = { ...allocation, reversedAt: now, reversalReason: reason }
+    this.emit(allocationReversed(reversed, { ...e, status, updatedAt: now }, movement))
+    return reversed
   }
 
   async allocate(n: NewAllocation): Promise<Allocation> {
@@ -1511,7 +2181,13 @@ class SqliteTx extends SqliteReader implements StoreTx {
       e,
       await this.listAllocations({ tenantId: n.tenantId, movementId: m.id }),
       await this.listAllocations({ tenantId: n.tenantId, expectationId: e.id }),
-      refundCoverage(m,await this.listRefundLinks({tenantId:n.tenantId,movementIds:[m.id]})),
+      refundCoverage(
+        m,
+        await this.listRefundLinks({
+          tenantId: n.tenantId,
+          movementIds: [m.id],
+        }),
+      ),
     )
     const now = this.now().getTime()
     const row = this.one(
@@ -1536,6 +2212,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
     const updated = this.one('UPDATE expectations SET status = ?, updated_at = ? WHERE id = ? RETURNING *', [status, now, e.id])!
     const allocation = toAllocation(row)
     if (status !== e.status) this.emit(expectationChanged(toExpectation(updated), allocation))
+    await closeExpiry(this, e, status)
     return allocation
   }
 
@@ -1555,7 +2232,36 @@ class SqliteTx extends SqliteReader implements StoreTx {
     const period = await this.lockJournalPeriod(n.tenantId)
     // Transactions are serialised, so no other poster can append between this read and the insert.
     const movement = n.movementId == null ? null : this.movement(n.tenantId, n.movementId)
-    const existing = movement === null ? [] : await this.listJournalEntries({ tenantId: n.tenantId, movementId: movement.id })
+    if (n.reversesEntryId != null) {
+      const [target] = await this.listJournalEntries({
+        tenantId: n.tenantId,
+        entryId: n.reversesEntryId,
+      })
+      if (target === undefined) throw new NotFoundError('journal_entry', n.reversesEntryId)
+      if (target.kind !== 'manual' || target.reversesEntryId !== null)
+        throw new ValidationError('reversesEntryId', 'only unreversed manual entries can be reversed')
+      if (
+        (
+          await this.listJournalEntries({
+            tenantId: n.tenantId,
+            reversesEntryId: n.reversesEntryId,
+          })
+        ).length > 0
+      )
+        throw new ConstraintError('journal_already_reversed', `journal entry ${target.id} has already been reversed`)
+    }
+    const existing =
+      movement !== null
+        ? await this.listJournalEntries({
+            tenantId: n.tenantId,
+            movementId: movement.id,
+          })
+        : n.expectationId == null
+          ? []
+          : await this.listJournalEntries({
+              tenantId: n.tenantId,
+              expectationId: n.expectationId,
+            })
     const now = this.now()
     const entryToPost = { ...n, effectiveAt: n.effectiveAt ?? now }
     checkJournalEntry(entryToPost, movement, existing, period?.through ?? null)
@@ -1565,34 +2271,51 @@ class SqliteTx extends SqliteReader implements StoreTx {
         throw new NotFoundError('exception', line.exceptionId)
       }
     }
+    if (n.expectationId != null && (await this.getExpectation(n.tenantId, n.expectationId)) === null) {
+      throw new NotFoundError('expectation', n.expectationId)
+    }
     const nowMs = now.getTime()
     const entryId = this.ids()
     const lines = n.lines.map(
       (l, i) =>
         this.one(
           `INSERT INTO journal_lines (
-             entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-          [
-            entryId,
-            i + 1,
-             n.tenantId,
-             l.account,
-             l.entityId ?? movement?.entityId ?? null,
-             l.role,
-            l.side,
-            l.amount.asset,
-            l.amount.decimals,
-            l.amount.raw.toString(),
-            l.expectationId ?? null,
-            l.exceptionId ?? null,
-          ],
-        )!,
+             entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        [
+          entryId,
+          i + 1,
+          n.tenantId,
+          l.account,
+          l.entityId ?? movement?.entityId ?? null,
+          l.role,
+          l.side,
+          l.amount.asset,
+          l.amount.decimals,
+          l.amount.raw.toString(),
+          l.expectationId ?? null,
+          l.exceptionId ?? null,
+          JSON.stringify(
+            l.dimensions ?? (l.expectationId == null ? null : this.expectation(n.tenantId, l.expectationId).metadata),
+          ),
+        ],
+      )!,
     )
     const entry = this.one(
-      `INSERT INTO journal_entries (id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-      [entryId, n.tenantId, movement?.id ?? null, n.postingNo ?? null, n.kind, entryToPost.effectiveAt.getTime(), nowMs, n.description],
+      `INSERT INTO journal_entries (id, tenant_id, movement_id, expectation_id, posting_no, kind, effective_at, posted_at, description, reverses_entry_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      [
+        entryId,
+        n.tenantId,
+        movement?.id ?? null,
+        n.expectationId ?? null,
+        n.postingNo ?? null,
+        n.kind,
+        entryToPost.effectiveAt.getTime(),
+        nowMs,
+        n.description,
+        n.reversesEntryId ?? null,
+      ],
     )!
     const created = toJournalEntry(entry, lines)
     this.emit(journalPosted(created))
@@ -1650,7 +2373,10 @@ class SqliteTx extends SqliteReader implements StoreTx {
   }
 
   async linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink> {
-    const [existing]=await this.listRefundLinks({tenantId,refundMovementId})
+    const [existing] = await this.listRefundLinks({
+      tenantId,
+      refundMovementId,
+    })
     if (existing) {
       if (existing.creditMovementId !== creditMovementId) throw new ConstraintError('refund_invalid','refund already linked to another credit')
       return existing
@@ -1689,41 +2415,68 @@ class SqliteTx extends SqliteReader implements StoreTx {
 /** The migration that enforces the journal rules in the database. */
 const JOURNAL_RULES_MIGRATION = 20
 
-export class SqliteStore extends SqliteReader implements MigratableStore {
+export class SqliteStore extends SqliteReader implements MigratableStore, LoadableStore, TenantAdminStore {
   private eventPruneAuthorized = false
+  private tenantRemovalId: string | null = null
+
+
+  private batchRow(r: Row): ExportBatch {
+    return {
+      destination: String(r.destination), number: Number(r.number), format: String(r.format),
+      firstSeq: Number(r.first_seq), lastSeq: Number(r.last_seq), entityId: r.entity_id === null ? null : String(r.entity_id),
+      lineCount: Number(r.line_count), totals: JSON.parse(String(r.totals)) as Record<string, string>,
+      checksum: String(r.checksum), createdAt: new Date(Number(r.created_at)),
+    }
+  }
+
   async exportGetMark(tenantId: string, destination: string): Promise<string | null> {
     const row = this.one(
-      'SELECT last_seq FROM exports WHERE tenant_id = ? AND destination = ?',
+      'SELECT last_seq FROM export_batches WHERE tenant_id = ? AND destination = ? ORDER BY number DESC LIMIT 1',
       [tenantId, destination],
     )
     return row === undefined ? null : String(row.last_seq)
   }
 
   async exportSetMark(tenantId: string, destination: string, lastSeq: number): Promise<void> {
-    await this.serial(async () => {
-      this.writer.prepare(`INSERT INTO exports (tenant_id,destination,last_seq,last_exported_at,control_totals,checksum)
-        VALUES (?, ?, ?, ?, '{}', '') ON CONFLICT(tenant_id,destination)
-        DO UPDATE SET last_seq=excluded.last_seq,last_exported_at=excluded.last_exported_at`)
-        .run(tenantId, destination, lastSeq, this.now().getTime())
+    const last = (await this.exportListBatches(tenantId, destination)).at(-1)
+    await this.exportClaimBatch({
+      tenantId, destination, number: last === undefined ? 1 : last.number + 1, format: '',
+      firstSeq: (last?.lastSeq ?? 0) + 1, lastSeq, entityId: null, lineCount: 0, totals: {}, checksum: '',
     })
+  }
+
+  async exportClaimBatch(batch: NewExportBatch): Promise<ExportBatch | null> {
+    const now = this.now().getTime()
+    const changes = await this.serial(async () =>
+      this.writer.prepare(`INSERT INTO export_batches
+        (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant_id, destination, number) DO NOTHING`)
+        .run(batch.tenantId, batch.destination, batch.number, batch.format, batch.firstSeq, batch.lastSeq,
+          batch.entityId, batch.lineCount, JSON.stringify(batch.totals), batch.checksum, now).changes,
+    )
+    if (changes === 0) return null
+    const { tenantId: _tenant, ...rest } = batch
+    return { ...rest, totals: { ...batch.totals }, createdAt: new Date(now) }
+  }
+
+  async exportListBatches(tenantId: string, destination?: string): Promise<readonly ExportBatch[]> {
+    const rows = destination === undefined
+      ? this.all('SELECT * FROM export_batches WHERE tenant_id = ? ORDER BY destination, number', [tenantId])
+      : this.all('SELECT * FROM export_batches WHERE tenant_id = ? AND destination = ? ORDER BY number', [tenantId, destination])
+    return rows.map((r) => this.batchRow(r))
   }
 
   async postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void> {
     await this.transaction(tx => tx.postAccrualExpectation(expectationId, tenantId, direction, amount, reference))
   }
 
-  async exportListBatches(tenantId: string): Promise<readonly { readonly destination: string; readonly last_seq: number; readonly last_exported_at: number; readonly control_totals: string; readonly checksum: string }[]> {
-    const rows = this.all(
-      'SELECT destination, last_seq, last_exported_at, control_totals, checksum FROM exports WHERE tenant_id = ?',
-      [tenantId],
-    ) as { destination: string; last_seq: number; last_exported_at: number; control_totals: string; checksum: string }[]
-    return rows
-  }
   private readonly writer: Database.Database
   private readonly reader: Database.Database
+  private readonly filename: string
   private tail: Promise<unknown> = Promise.resolve()
   private readonly ids: () => string
   private readonly now: () => Date
+  private versionChecked = false
 
   constructor(options: SqliteStoreOptions) {
     const { filename } = options
@@ -1738,15 +2491,46 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
     writer.pragma('foreign_keys = ON')
     registerJournalFunctions(writer)
     writer.function('nostro_event_prune_allowed', () => Number(this.eventPruneAuthorized))
+    writer.function('nostro_tenant_removal_allowed', (t: unknown) =>
+      Number(typeof t === 'string' && this.tenantRemovalId !== null && t === this.tenantRemovalId),
+    )
     const reader = new Database(filename, { readonly: true, timeout: busy })
     super(() => reader)
+    // Reads such as sumAllocations() aggregate with the journal functions too.
+    registerJournalFunctions(reader)
     // Pruning deletes through the reader connection, so the append-only
     // trigger needs the same authorisation function registered there.
     reader.function('nostro_event_prune_allowed', () => Number(this.eventPruneAuthorized))
+    reader.function('nostro_tenant_removal_allowed', (t: unknown) =>
+      Number(typeof t === 'string' && this.tenantRemovalId !== null && t === this.tenantRemovalId),
+    )
     this.writer = writer
     this.reader = reader
+    this.filename = resolve(filename)
     this.ids = options.ids ?? randomUUID
     this.now = options.now ?? (() => new Date())
+  }
+
+  /** Create an atomic, integrity-checked copy without overwriting an existing file. */
+  async backup(path: string): Promise<void> {
+    const destination = resolve(path)
+    if (destination === this.filename) throw new Error('backup destination must differ from the live database')
+    if (existsSync(destination)) throw new Error(`backup already exists: ${destination}`)
+    const temporary = `${destination}.tmp-${randomUUID()}`
+    try {
+      await this.writer.backup(temporary)
+      const check = new Database(temporary, { readonly: true })
+      try {
+        const result = check.pragma('integrity_check', { simple: true })
+        if (result !== 'ok') throw new Error(`backup integrity check failed: ${String(result)}`)
+      } finally {
+        check.close()
+      }
+      renameSync(temporary, destination)
+    } catch (err) {
+      if (existsSync(temporary)) unlinkSync(temporary)
+      throw err
+    }
   }
 
   /** Run `fn` inside `BEGIN IMMEDIATE`, one at a time in this process. */
@@ -1781,7 +2565,12 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
     )
     for (const row of rows) {
       const memo: Memo | null =
-        row.memo_type === 'text' ? { type: 'text', value: (row.memo_text ?? Buffer.alloc(0)).toString('utf8') } : null
+        row.memo_type === 'text'
+          ? {
+              type: 'text',
+              value: (row.memo_text ?? Buffer.alloc(0)).toString('utf8'),
+            }
+          : null
       for (const normalized of expectationReferenceKeys(row.reference, memo)) {
         insert.run(row.tenant_id, normalized, row.id)
       }
@@ -1791,7 +2580,10 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
   private verifyJournalRules(): void {
     const offenders = new Set<string>()
     const collect = (sql: string) => {
-      for (const row of this.writer.prepare(sql).all() as { entry_id: string }[]) offenders.add(row.entry_id)
+      for (const row of this.writer.prepare(sql).all() as {
+        entry_id: string
+      }[])
+        offenders.add(row.entry_id)
     }
     collect(`SELECT l.entry_id AS entry_id
                FROM journal_lines l
@@ -1837,24 +2629,89 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
   migrate(): Promise<void> {
     return this.serial(async () => {
       const version = this.writer.pragma('user_version', { simple: true }) as number
+      if (version > MIGRATIONS.length) {
+        throw new SchemaVersionError(version, MIGRATIONS.length)
+      }
+      const hasMigrationsTable = (): boolean =>
+        this.writer.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'migrations'").get() !== undefined
+
+      if (hasMigrationsTable()) {
+        const applied = this.writer.prepare('SELECT version, checksum FROM migrations ORDER BY version').all() as { version: number; checksum: string }[]
+        for (const row of applied) {
+          if (row.version > MIGRATIONS.length) {
+            throw new SchemaVersionError(row.version, MIGRATIONS.length)
+          }
+          if (!isAcceptedMigrationChecksum(row.version, row.checksum)) {
+            throw new SchemaChecksumError(row.version, MIGRATION_CHECKSUMS[row.version - 1] ?? 'unknown', row.checksum)
+          }
+        }
+        const recorded = new Set(applied.map((r) => r.version))
+        const now = this.now().getTime()
+        const insert = this.writer.prepare('INSERT OR IGNORE INTO migrations (version, checksum, applied_at) VALUES (?, ?, ?)')
+        for (let v = 1; v <= version; v++) {
+          if (!recorded.has(v)) {
+            insert.run(v, MIGRATION_CHECKSUMS[v - 1]!, now)
+          }
+        }
+      }
+
       for (let v = version + 1; v <= MIGRATIONS.length; v++) {
         // Existing entries are checked before the triggers that assume them.
         if (v === JOURNAL_RULES_MIGRATION && version >= 2) this.verifyJournalRules()
         this.writer.exec(MIGRATIONS[v - 1]!)
         this.writer.pragma(`user_version = ${v}`)
+        if (hasMigrationsTable()) {
+          const now = this.now().getTime()
+          const insert = this.writer.prepare('INSERT OR IGNORE INTO migrations (version, checksum, applied_at) VALUES (?, ?, ?)')
+          for (let prev = 1; prev <= v; prev++) {
+            insert.run(prev, MIGRATION_CHECKSUMS[prev - 1]!, now)
+          }
+        }
       }
       if (version < 6) this.backfillReferenceIndex()
+      this.versionChecked = true
     })
   }
 
   /** The database's `user_version`, and the version `migrate()` brings it to. */
   schemaVersion(): Promise<SchemaVersion> {
-    const current = this.reader.pragma('user_version', { simple: true }) as number
+    const current = this.reader.pragma('user_version', {
+      simple: true,
+    }) as number
     return Promise.resolve({ current, latest: MIGRATIONS.length })
+  }
+
+  /** Introspect the live SQLite schema and compare against a fresh migration manifest. */
+  checkSchema(): Promise<SchemaCheckResult> {
+    const actual = introspectSqliteSchema(this.reader, MIGRATIONS.length)
+    const fresh = new Database(':memory:')
+    try {
+      fresh.pragma('foreign_keys = ON')
+      registerJournalFunctions(fresh)
+      fresh.function('nostro_event_prune_allowed', () => 0)
+      fresh.function('nostro_tenant_removal_allowed', () => 0)
+      for (let v = 1; v <= MIGRATIONS.length; v++) {
+        fresh.exec(MIGRATIONS[v - 1]!)
+        fresh.pragma(`user_version = ${v}`)
+      }
+      const expected = introspectSqliteSchema(fresh, MIGRATIONS.length)
+      return Promise.resolve(compareSchemaManifest(expected, actual))
+    } finally {
+      fresh.close()
+    }
   }
 
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T> {
     return this.serial(async () => {
+      if (!this.versionChecked) {
+        const current = this.writer.pragma('user_version', { simple: true }) as number
+        if (current > MIGRATIONS.length) {
+          throw new SchemaVersionError(current, MIGRATIONS.length)
+        }
+        if (current === MIGRATIONS.length) {
+          this.versionChecked = true
+        }
+      }
       const tx = new SqliteTx(this.writer, this.ids, this.now, (allowed) => {
         this.eventPruneAuthorized = allowed
       })
@@ -1866,10 +2723,370 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
     })
   }
 
+  async loadRecords(
+    tenantId: string,
+    records: AsyncIterable<DumpRecord> | Iterable<DumpRecord>,
+  ): Promise<Record<string, number>> {
+    return this.transaction(async (tx) => {
+      const db = this.writer
+      for (const tbl of ['movements', 'expectations', 'exceptions', 'events', 'journal_entries', 'entities', 'watched_accounts', 'cursors']) {
+        const hit = db.prepare(`SELECT 1 FROM ${tbl} WHERE tenant_id = ? LIMIT 1`).get(tenantId)
+        if (hit !== undefined) {
+          throw new Error(`Tenant ${tenantId} already exists and has records; load refuses non-empty tenants.`)
+        }
+      }
+
+      const counts: Record<string, number> = {}
+      const eventSeqMap = new Map<number, number>()
+      const journalSeqMap = new Map<number, number>()
+      const deferredCursors: { network: string; source: string; account: string; value: string }[] = []
+      const deferredAttempts: Extract<DumpRecord, { kind: 'delivery_attempt' }>['data'][] = []
+      const deferredRewinds: Extract<DumpRecord, { kind: 'rewind' }>['data'][] = []
+      const deferredParked: Extract<DumpRecord, { kind: 'parked_event' }>['data'][] = []
+      const deferredBatches: Extract<DumpRecord, { kind: 'export_batch' }>['data'][] = []
+      let deferredPruneThrough: number | null = null
+
+      for await (const rec of records) {
+        counts[rec.kind] = (counts[rec.kind] ?? 0) + 1
+        switch (rec.kind) {
+          case 'entity':
+            db.prepare('INSERT INTO entities (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.name, rec.data.createdAt.getTime(),
+            )
+            break
+          case 'account_entity':
+            db.prepare('INSERT INTO account_entities (tenant_id, network, account, entity_id, created_at) VALUES (?, ?, ?, ?, ?)').run(
+              tenantId, rec.data.network, rec.data.account, rec.data.entityId, rec.data.createdAt.getTime(),
+            )
+            break
+          case 'account_opening':
+            db.prepare('INSERT INTO account_openings (id, tenant_id, network, account, ledger, occurred_at, balances_json, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.network, rec.data.account, rec.data.ledger, rec.data.occurredAt.getTime(), JSON.stringify(rec.data.balances.map(storedOpeningBalance)), rec.data.note, rec.data.createdAt.getTime(),
+            )
+            break
+          case 'watched_account':
+            db.prepare('INSERT INTO watched_accounts (tenant_id, account, source, added_at) VALUES (?, ?, ?, ?)').run(
+              tenantId, rec.data.account, rec.data.source, rec.data.addedAt.getTime(),
+            )
+            break
+          case 'sync_state':
+            db.prepare('INSERT INTO sync_state (tenant_id, network, source, account, cursor, last_attempt_at, last_success_at, caught_up, last_error, last_error_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              tenantId, rec.data.network, rec.data.source, rec.data.account, rec.data.cursor, rec.data.lastAttemptAt.getTime(), ms(rec.data.lastSuccessAt), rec.data.caughtUp ? 1 : 0, rec.data.lastError, ms(rec.data.lastErrorAt),
+            )
+            break
+          case 'schedule': {
+            const [mt, mv, mb] = memoColumns(rec.data.memo)
+            db.prepare('INSERT INTO schedules (id, tenant_id, reference_pattern, account, direction, asset, decimals, amount, memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at, due_after_days, expires_after_days, generated_through) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.referencePattern, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), JSON.stringify(rec.data.cadence), rec.data.startAt.getTime(), ms(rec.data.endAt), ms(rec.data.endedAt), rec.data.createdAt.getTime(), rec.data.updatedAt.getTime(), rec.data.dueAfterDays, rec.data.expiresAfterDays, ms(rec.data.generatedThrough),
+            )
+            break
+          }
+          case 'expectation': {
+            const [mt, mv, mb] = memoColumns(rec.data.memo)
+            db.prepare('INSERT INTO expectations (id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id, memo_type, memo_value, memo_text, payers, due_at, expires_at, status, cancel_reason, metadata, fingerprint_suffix, created_at, updated_at, schedule_id, schedule_period) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.reference, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), ms(rec.data.dueAt), ms(rec.data.expiresAt), rec.data.status, rec.data.cancelReason, JSON.stringify(rec.data.metadata), rec.data.fingerprintSuffix == null ? null : rec.data.fingerprintSuffix.toString(), rec.data.createdAt.getTime(), rec.data.updatedAt.getTime(), rec.data.scheduleId ?? null, rec.data.schedulePeriod ?? null,
+            )
+            for (const normalized of expectationReferenceKeys(rec.data.reference, rec.data.memo)) {
+              db.prepare('INSERT OR IGNORE INTO expectation_reference_index (tenant_id, normalized, expectation_id) VALUES (?, ?, ?)').run(tenantId, normalized, rec.data.id)
+            }
+            break
+          }
+          case 'movement': {
+            const [mt, mv, mb] = memoColumns(rec.data.memo)
+            db.prepare('INSERT INTO movements (id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind, asset, decimals, amount, counter_asset, counter_decimals, counter_amount, counterparty, muxed_id, memo_type, memo_value, memo_text, ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.network, rec.data.source, rec.data.externalId, rec.data.revision, rec.data.account, rec.data.entityId, rec.data.direction, rec.data.kind, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.counterAmount?.asset ?? null, rec.data.counterAmount?.decimals ?? null, rec.data.counterAmount?.raw.toString() ?? null, rec.data.counterparty, rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, rec.data.ledger, rec.data.txHash, rec.data.operationId, rec.data.occurredAt.getTime(), rec.data.enrichment, rec.data.disposition, rec.data.ignoredReason, rec.data.createdAt.getTime(),
+            )
+            break
+          }
+          case 'allocation':
+            db.prepare('INSERT INTO allocations (id, tenant_id, movement_id, expectation_id, asset, decimals, amount, strategy, score, decision, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.movementId, rec.data.expectationId, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.strategy, rec.data.score, rec.data.decision == null ? null : JSON.stringify(rec.data.decision), rec.data.createdAt.getTime(),
+            )
+            break
+          case 'exception':
+            db.prepare('INSERT INTO exceptions (id, tenant_id, code, status, movement_id, expectation_id, account, asset, decimals, amount, detail, evidence, opened_at, resolved_at, resolution_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.code, rec.data.status, rec.data.movementId, rec.data.expectationId, rec.data.account, rec.data.amount?.asset ?? null, rec.data.amount?.decimals ?? null, rec.data.amount?.raw.toString() ?? null, rec.data.detail, JSON.stringify(rec.data.evidence), rec.data.openedAt.getTime(), ms(rec.data.resolvedAt), rec.data.resolutionNote,
+            )
+            break
+          case 'decision':
+            db.prepare('INSERT INTO decisions (tenant_id, movement_id, decided_at, snapshot) VALUES (?, ?, ?, ?)').run(
+              tenantId, rec.data.movementId, rec.data.decidedAt.getTime(), JSON.stringify(rec.data.snapshot),
+            )
+            break
+          case 'internal_transfer_link':
+            db.prepare('INSERT INTO internal_transfer_links (id, tenant_id, network, tx_hash, movement_a, movement_b, same_entity, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.network, rec.data.txHash, rec.data.movementIds[0], rec.data.movementIds[1], rec.data.sameEntity ? 1 : 0, rec.data.createdAt.getTime(),
+            )
+            break
+          case 'movement_source_record':
+            await tx.insertMovementSourceRecords([{ ...rec.data, tenantId }])
+            break
+          case 'refund_link':
+            db.prepare('INSERT INTO refund_links (id, tenant_id, credit_movement_id, refund_movement_id, asset, decimals, amount, residual_amount, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.creditMovementId, rec.data.refundMovementId, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.residualAmount.raw.toString(), rec.data.createdAt.getTime(),
+            )
+            break
+          case 'movement_valuation':
+            db.prepare('INSERT INTO movement_valuations (tenant_id, movement_id, reporting_asset, price_n, price_d, price_source, price_timestamp, decimals, value, valued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              tenantId, rec.data.movementId, rec.data.reportingAsset, rec.data.priceNumerator.toString(), rec.data.priceDenominator.toString(), rec.data.priceSource, rec.data.priceTimestamp.getTime(), rec.data.value.decimals, rec.data.value.raw.toString(), rec.data.valuedAt.getTime(),
+            )
+            break
+          case 'journal_period':
+            db.prepare('INSERT INTO journal_period_actions (tenant_id, action, closed_through, note, reason, created_at) VALUES (?, ?, ?, ?, NULL, ?)').run(
+              tenantId, 'close', rec.data.through.getTime(), rec.data.note, rec.data.closedAt.getTime(),
+            )
+            break
+          case 'journal_entry': {
+            rec.data.lines.forEach((line, idx) => {
+              db.prepare('INSERT INTO journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id, dimensions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+                rec.data.id, idx + 1, tenantId, line.account, line.entityId ?? null, line.role, line.side, line.amount.asset, line.amount.decimals, line.amount.raw.toString(), line.expectationId, line.exceptionId,
+                JSON.stringify(line.dimensions ?? null),
+              )
+            })
+            const row = db.prepare('INSERT INTO journal_entries (id, tenant_id, movement_id, expectation_id, reverses_entry_id, posting_no, kind, effective_at, posted_at, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq').get(
+              rec.data.id, tenantId, rec.data.movementId, rec.data.expectationId ?? null, rec.data.reversesEntryId ?? null, rec.data.postingNo, rec.data.kind, rec.data.effectiveAt.getTime(), rec.data.postedAt.getTime(), rec.data.description,
+            ) as { seq: number }
+            journalSeqMap.set(rec.data.seq, row.seq)
+            break
+          }
+          case 'export_batch':
+            deferredBatches.push(rec.data)
+            break
+          case 'accrual_mode':
+            db.prepare('INSERT OR REPLACE INTO accrual_modes (tenant_id, active) VALUES (?, ?)').run(tenantId, rec.data.enabled ? 1 : 0)
+            break
+          case 'event': {
+            const row = db.prepare('INSERT INTO events (id, tenant_id, type, subject_id, payload, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING seq').get(
+              rec.data.id, tenantId, rec.data.type, rec.data.subjectId, JSON.stringify(rec.data.payload), rec.data.createdAt.getTime(),
+            ) as { seq: number }
+            eventSeqMap.set(rec.data.seq, row.seq)
+            break
+          }
+          case 'event_prune_state':
+            deferredPruneThrough = rec.data.prunedThrough
+            break
+          case 'cursor':
+            deferredCursors.push(rec.data)
+            break
+          case 'delivery_attempt':
+            deferredAttempts.push(rec.data)
+            break
+          case 'rewind':
+            deferredRewinds.push(rec.data)
+            break
+          case 'webhook_retry_state':
+            db.prepare('INSERT INTO webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason) VALUES (?, ?, ?, ?, ?)').run(
+              tenantId, rec.data.consumer, rec.data.consecutiveFailures, rec.data.nextAttemptAt.getTime(), rec.data.lastFailureReason ?? null,
+            )
+            break
+          case 'parked_event':
+            deferredParked.push(rec.data)
+            break
+        }
+      }
+
+      const mapEventSeq = eventSeqMapper(eventSeqMap)
+
+      if (deferredPruneThrough !== null) {
+        db.prepare('INSERT OR REPLACE INTO event_prune_state (tenant_id, pruned_through) VALUES (?, ?)').run(
+          tenantId, mapEventSeq(deferredPruneThrough),
+        )
+      }
+      for (const c of deferredCursors) {
+        const val = isOutboxCursor(c) ? String(mapEventSeq(Number(c.value))) : c.value
+        db.prepare('INSERT OR REPLACE INTO cursors (tenant_id, network, source, account, value) VALUES (?, ?, ?, ?, ?)').run(
+          tenantId, c.network, c.source, c.account, val,
+        )
+      }
+      for (const a of oldestFirst(deferredAttempts)) {
+        db.prepare('INSERT INTO webhook_delivery_attempts (id, tenant_id, consumer, event_id, event_seq, attempt_at, http_status, error, duration_ms, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+          a.id, tenantId, a.consumer, a.eventId, mapEventSeq(a.eventSeq), a.at.getTime(), a.httpStatus, a.error, a.durationMs, a.outcome,
+        )
+      }
+      for (const r of oldestFirst(deferredRewinds)) {
+        db.prepare('INSERT INTO webhook_rewinds (id, tenant_id, consumer, from_seq, to_seq, actor, at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+          r.id, tenantId, r.consumer, mapEventSeq(r.fromSeq), mapEventSeq(r.toSeq), r.actor, r.at.getTime(),
+        )
+      }
+      for (const p of deferredParked) {
+        db.prepare('INSERT INTO webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+          p.id, tenantId, p.consumer, mapEventSeq(p.eventSeq), p.parkedAt.getTime(), p.parkedReason, p.refusalCount,
+        )
+      }
+      for (const b of deferredBatches) {
+        db.prepare('INSERT INTO export_batches (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+          tenantId, b.destination, b.number, b.format, journalSeqMap.get(b.firstSeq) ?? b.firstSeq, journalSeqMap.get(b.lastSeq) ?? b.lastSeq, b.entityId, b.lineCount, JSON.stringify(b.totals), b.checksum, b.createdAt.getTime(),
+        )
+      }
+
+      await verifyLoadedMovements(tx, tenantId)
+      return counts
+    })
+  }
+
+  async listTenants(): Promise<TenantSummary[]> {
+    const rows = this.reader.prepare(`
+      SELECT
+        tenant_id,
+        SUM(movements) AS movements,
+        SUM(journal_entries) AS journal_entries,
+        SUM(open_exceptions) AS open_exceptions,
+        MIN(first_at) AS first_at,
+        MAX(last_at) AS last_at
+      FROM (
+        SELECT tenant_id, COUNT(*) AS movements, 0 AS journal_entries, 0 AS open_exceptions, MIN(created_at) AS first_at, MAX(created_at) AS last_at FROM movements GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, COUNT(*), 0, MIN(posted_at), MAX(posted_at) FROM journal_entries GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), MIN(opened_at), MAX(COALESCE(resolved_at, opened_at)) FROM exceptions GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(updated_at) FROM expectations GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM allocations GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(decided_at), MAX(decided_at) FROM decisions GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM events GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(updated_at) FROM schedules GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM journal_period_actions GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM refund_links GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM internal_transfer_links GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(valued_at), MAX(valued_at) FROM movement_valuations GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM account_openings GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM entities GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM account_entities GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM api_keys GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(added_at), MAX(added_at) FROM watched_accounts GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(last_attempt_at), MAX(last_attempt_at) FROM sync_state GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(attempt_at), MAX(attempt_at) FROM webhook_delivery_attempts GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(at), MAX(at) FROM webhook_rewinds GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(created_at), MAX(created_at) FROM export_batches GROUP BY tenant_id
+        UNION ALL SELECT tenant_id, 0, 0, 0, MIN(CASE WHEN last_exported_at < 100000000000 THEN last_exported_at * 1000 ELSE last_exported_at END), MAX(CASE WHEN last_exported_at < 100000000000 THEN last_exported_at * 1000 ELSE last_exported_at END) FROM exports GROUP BY tenant_id
+        UNION ALL SELECT DISTINCT tenant_id, 0, 0, 0, NULL, NULL FROM cursors
+        UNION ALL SELECT DISTINCT tenant_id, 0, 0, 0, NULL, NULL FROM expectation_reference_index
+        UNION ALL SELECT DISTINCT tenant_id, 0, 0, 0, NULL, NULL FROM accrual_modes
+        UNION ALL SELECT DISTINCT tenant_id, 0, 0, 0, NULL, NULL FROM event_prune_state
+      )
+      GROUP BY tenant_id
+      ORDER BY tenant_id
+    `).all() as { tenant_id: string; movements: number; journal_entries: number; open_exceptions: number; first_at: number | null; last_at: number | null }[]
+
+    return rows.map((r) => ({
+      tenantId: r.tenant_id,
+      movements: Number(r.movements),
+      journalEntries: Number(r.journal_entries),
+      openExceptions: Number(r.open_exceptions),
+      firstActivity: r.first_at === null ? null : new Date(Number(r.first_at)),
+      lastActivity: r.last_at === null ? null : new Date(Number(r.last_at)),
+    }))
+  }
+
+  async removeTenant(input: RemoveTenantInput): Promise<TenantRemovalRecord> {
+    validateRemoveTenantInput(input)
+    const { tenantId, actor, reason, dryRun } = input
+    if (dryRun) {
+      const watchedAccounts = (
+        this.reader.prepare('SELECT account FROM watched_accounts WHERE tenant_id = ? ORDER BY account').all(tenantId) as { account: string }[]
+      ).map((r) => r.account)
+      const activeApiKeys = this.reader
+        .prepare('SELECT id, label FROM api_keys WHERE tenant_id = ? AND revoked_at IS NULL ORDER BY id')
+        .all(tenantId) as { id: string; label: string }[]
+      const counts: Record<string, number> = {}
+      for (const table of TENANT_DELETE_ORDER) {
+        const row = this.reader.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE tenant_id = ?`).get(tenantId) as { n: number }
+        counts[table] = Number(row.n)
+      }
+      return {
+        id: this.ids(),
+        tenantId,
+        removedAt: this.now(),
+        actor,
+        reason,
+        counts,
+        blockers: { watchedAccounts, activeApiKeys },
+      }
+    }
+
+    return this.serial(async () => {
+      const watchedAccounts = (
+        this.writer.prepare('SELECT account FROM watched_accounts WHERE tenant_id = ? ORDER BY account').all(tenantId) as { account: string }[]
+      ).map((r) => r.account)
+      const activeApiKeys = this.writer
+        .prepare('SELECT id, label FROM api_keys WHERE tenant_id = ? AND revoked_at IS NULL ORDER BY id')
+        .all(tenantId) as { id: string; label: string }[]
+      assertNoRemovalBlockers(tenantId, { watchedAccounts, activeApiKeys })
+
+      const counts: Record<string, number> = {}
+      this.tenantRemovalId = tenantId
+      try {
+        for (const table of TENANT_DELETE_ORDER) {
+          const info = this.writer.prepare(`DELETE FROM ${table} WHERE tenant_id = ?`).run(tenantId)
+          counts[table] = Number(info.changes)
+        }
+      } finally {
+        this.tenantRemovalId = null
+      }
+
+      const id = this.ids()
+      const removedAt = this.now()
+      this.writer
+        .prepare(
+          `INSERT INTO tenant_removals (id, removed_tenant_id, removed_at, actor, reason, row_counts)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, tenantId, removedAt.getTime(), actor, reason, JSON.stringify(counts))
+      return { id, tenantId, removedAt, actor, reason, counts }
+    })
+  }
+
   async close(): Promise<void> {
     // Let queued transactions finish before the connections go away.
     await this.tail
     this.reader.close()
     this.writer.close()
   }
+}
+
+const normalizeSql = (sql: string | null): string =>
+  (sql ?? '').replace(/\s+/g, ' ').trim()
+
+/** Introspect a SQLite database into a canonical SchemaManifest. */
+export function introspectSqliteSchema(db: Database.Database, version = MIGRATIONS.length): SchemaManifest {
+  const tableRows = db
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    .all() as { name: string; sql: string | null }[]
+
+  const tables: Record<string, SchemaTableManifest> = {}
+  for (const t of tableRows) {
+    const colRows = db.pragma(`table_info("${t.name}")`) as {
+      name: string
+      type: string
+      notnull: number
+      pk: number
+    }[]
+    const columns: Record<string, { type: string; nullable: boolean }> = {}
+    for (const c of colRows) {
+      columns[c.name] = { type: c.type.toUpperCase(), nullable: c.notnull === 0 && c.pk === 0 }
+    }
+
+    const indexRows = db
+      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all(t.name) as { name: string; sql: string | null }[]
+    const indexes: Record<string, string> = {}
+    for (const idx of indexRows) {
+      indexes[idx.name] = normalizeSql(idx.sql)
+    }
+
+    const triggerRows = db
+      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? ORDER BY name")
+      .all(t.name) as { name: string; sql: string | null }[]
+    const triggers: Record<string, string> = {}
+    for (const trg of triggerRows) {
+      triggers[trg.name] = normalizeSql(trg.sql)
+    }
+
+    const constraints: Record<string, string> = {}
+    const tableSql = normalizeSql(t.sql)
+    if (tableSql !== '') {
+      constraints['__ddl__'] = tableSql
+    }
+
+    tables[t.name] = { columns, indexes, constraints, triggers }
+  }
+
+  return { version, tables }
 }

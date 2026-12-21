@@ -12,12 +12,14 @@ import type {
   NewAccountEntity,
   NewAccountOpening,
   NewAllocation,
+  NewDiscoveryRule,
   NewEntity,
   NewException,
   NewExpectation,
   NewInternalTransferLink,
   NewJournalEntry,
   NewMovement,
+  NewWalletLimit,
 } from "./types.js";
 import {
   EXCEPTION_CODES,
@@ -204,6 +206,7 @@ export function assertValidNewMovement(m: NewMovement): void {
     );
   }
   positive("amount", m.amount);
+  if (m.counterAmount != null) positive("counterAmount", m.counterAmount);
   if (m.counterparty != null) {
     const c = m.counterparty;
     if (!(ACCOUNT_RE.test(c) || MUXED_RE.test(c) || CONTRACT_RE.test(c))) {
@@ -353,14 +356,48 @@ export function assertValidNewJournalEntry(e: NewJournalEntry): void {
       `must be one of ${JOURNAL_ENTRY_KINDS.join(", ")}`,
     );
   }
-  text("description", e.description, 500);
-  if (e.effectiveAt !== undefined) date("effectiveAt", e.effectiveAt);
-  if (e.movementId != null) text("movementId", e.movementId);
-  if ((e.movementId == null) !== (e.postingNo == null)) {
+  text('description', e.description, 500)
+  if (e.effectiveAt !== undefined) date('effectiveAt', e.effectiveAt)
+  if (e.movementId != null) text('movementId', e.movementId)
+  if (e.expectationId != null) text('expectationId', e.expectationId)
+  if (e.reversesEntryId != null) text('reversesEntryId', e.reversesEntryId)
+  const hasMovement = e.movementId != null
+  const hasExpectation = e.expectationId != null
+  if (hasMovement && hasExpectation) {
     throw new ValidationError(
-      "postingNo",
-      "is required with a movementId, and only then",
-    );
+      'expectationId',
+      'cannot be combined with movementId',
+    )
+  }
+  if (
+    e.kind === 'accrual' &&
+    (!hasExpectation || hasMovement || e.postingNo == null)
+  ) {
+    throw new ValidationError(
+      'expectationId',
+      'an accrual needs an expectationId and postingNo',
+    )
+  }
+  if (e.kind !== 'accrual' && hasExpectation) {
+    throw new ValidationError(
+      'expectationId',
+      'is only allowed for accrual entries',
+    )
+  }
+  if (
+    e.reversesEntryId != null &&
+    (e.kind !== 'manual' || hasMovement || hasExpectation)
+  ) {
+    throw new ValidationError(
+      'reversesEntryId',
+      'is only allowed for manual entries',
+    )
+  }
+  if ((hasMovement || hasExpectation) !== (e.postingNo != null)) {
+    throw new ValidationError(
+      'postingNo',
+      'is required with a movementId or accrual expectationId, and only then',
+    )
   }
   if (
     e.postingNo != null &&
@@ -373,8 +410,23 @@ export function assertValidNewJournalEntry(e: NewJournalEntry): void {
   }
   const decimals = new Map<string, number>();
   e.lines.forEach((line, i) => {
-    text(`lines[${i}].account`, line.account);
-    if (line.entityId != null) text(`lines[${i}].entityId`, line.entityId, 100);
+    text(`lines[${i}].account`, line.account)
+    if (line.entityId != null) text(`lines[${i}].entityId`, line.entityId, 100)
+    if (line.dimensions != null) {
+      if (
+        typeof line.dimensions !== 'object' ||
+        Array.isArray(line.dimensions)
+      ) {
+        throw new ValidationError(
+          `lines[${i}].dimensions`,
+          'must be an object of string keys and values',
+        )
+      }
+      for (const [key, value] of Object.entries(line.dimensions)) {
+        text(`lines[${i}].dimensions.${key}`, key, 1024)
+        text(`lines[${i}].dimensions.${key}`, value, 1024)
+      }
+    }
     if (!LINE_ROLES.includes(line.role)) {
       throw new ValidationError(
         `lines[${i}].role`,
@@ -401,4 +453,34 @@ export function assertValidNewJournalEntry(e: NewJournalEntry): void {
     if (line.exceptionId != null)
       text(`lines[${i}].exceptionId`, line.exceptionId);
   });
+}
+
+export function assertValidNewWalletLimit(limit: NewWalletLimit): void {
+  text("tenantId", limit.tenantId);
+  account("account", limit.account);
+  text("asset", limit.asset);
+  const min = limit.minAmount ?? null;
+  const max = limit.maxAmount ?? null;
+  if (min === null && max === null) {
+    throw new ValidationError("limit", "at least one of minAmount or maxAmount must be set");
+  }
+  if (min !== null) {
+    if (min.asset !== limit.asset) throw new ValidationError("minAmount", "asset must match limit.asset");
+    if (min.raw < 0n) throw new ValidationError("minAmount", "must be non-negative");
+  }
+  if (max !== null) {
+    if (max.asset !== limit.asset) throw new ValidationError("maxAmount", "asset must match limit.asset");
+    if (max.raw < 0n) throw new ValidationError("maxAmount", "must be non-negative");
+  }
+  if (min !== null && max !== null && min.compare(max) > 0) {
+    throw new ValidationError("minAmount", "cannot exceed maxAmount");
+  }
+}
+
+export function assertValidNewDiscoveryRule(rule: NewDiscoveryRule): void {
+  text("tenantId", rule.tenantId);
+  classicAccount("sponsor", rule.sponsor);
+  if (rule.maxAccounts !== undefined && (!Number.isSafeInteger(rule.maxAccounts) || rule.maxAccounts < 1)) {
+    throw new ValidationError("maxAccounts", "must be a positive integer");
+  }
 }

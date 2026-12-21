@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { resolve as resolvePath } from 'node:path'
 import type { Command } from '../command.js'
 import { COMMON_HELP } from '../command.js'
+import { parseCsv } from '../csv.js'
 import { assetLabel } from '../format.js'
 import { clean, json, write } from '../io.js'
 
@@ -117,40 +118,91 @@ ${COMMON_HELP}`,
 }
 
 
-function parseBatchCsv(text: string): { exceptionId: string; decision: ExceptionDecision }[] {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '')
-  if (lines.length === 0) throw new UsageError('The batch file is empty.')
-  const header = splitCsv(lines[0]!).map((s) => s.trim().toLowerCase())
-  const start = header[0] === 'exception id' ? 1 : 0
-  const rows: { exceptionId: string; decision: ExceptionDecision }[] = []
-  for (let i = start; i < lines.length; i++) {
-    const cols = splitCsv(lines[i]!)
-    const exceptionId = cols[0]?.trim() ?? ''
-    const action = (cols[1]?.trim() ?? '') as ExceptionDecision['action']
-    const ref = cols[2]?.trim() ?? ''
-    const note = cols.slice(3).join(',').trim() || cols[2]?.trim() || ''
-    if (!exceptionId || !action) throw new UsageError(`Bad batch row ${i + 1}: need exception id and action.`)
+type DecisionRow = { exceptionId: string; decision: ExceptionDecision }
+
+function parseBatchCsv(text: string): DecisionRow[] {
+  let records
+  try {
+    records = parseCsv(text)
+  } catch (err) {
+    throw new UsageError((err as Error).message)
+  }
+  // A blank line between rows is not a row.
+  records = records.filter((r) => r.cells.some((c) => c.trim() !== ''))
+  if (records.length === 0) throw new UsageError('The batch file is empty.')
+
+  const header = records[0]!.cells.map((s) => s.trim().toLowerCase())
+  // Only column names decide this: "apply" is also an action, so a data row can hold it.
+  const hasHeader = header.includes('exception_id') || header.includes('exception id') || header.includes('id') || header.includes('action')
+  const index = (name: string, aliases: string[] = []): number => {
+    for (const n of [name, ...aliases]) {
+      const i = header.indexOf(n)
+      if (i >= 0) return i
+    }
+    return -1
+  }
+
+  const rows: DecisionRow[] = []
+  if (hasHeader) {
+    const idIdx = index('exception_id', ['id', 'exception id'])
+    const actionIdx = index('action')
+    // `nostro exceptions --csv` names this column reference[=amount].
+    const applyIdx = index('apply', ['reference[=amount]', 'reference', 'references'])
+    const noteIdx = index('note')
+    if (idIdx < 0 || actionIdx < 0) throw new UsageError('Decision file header must include exception_id (or id) and action.')
+    for (let i = 1; i < records.length; i++) {
+      const rec = records[i]!
+      const cell = (n: number) => (n >= 0 ? (rec.cells[n] ?? '') : '')
+      const exceptionId = cell(idIdx).trim()
+      const action = cell(actionIdx).trim().toLowerCase()
+      const note = cell(noteIdx)
+      const applyCell = cell(applyIdx)
+      const apply = applyCell === '' ? [] : applyCell.split(';').map((s) => s.trim()).filter(Boolean)
+      // Refuse rows that would lose text: unknown extra columns are allowed only when they are
+      // known export columns; for now accept but never silently drop note/apply content.
+      rows.push(makeDecisionRow(rec.line, exceptionId, action, apply, note))
+    }
+    return rows
+  }
+
+  // Legacy format: no header. Columns are exception_id, action, ref..., note (last).
+  for (const rec of records) {
+    const cols = rec.cells
+    const exceptionId = (cols[0] ?? '').trim()
+    const action = ((cols[1] ?? '').trim().toLowerCase())
+    if (!exceptionId || !action) throw new UsageError(`Bad batch row ${rec.line}: need exception id and action.`)
     if (action === 'apply') {
+      if (cols.length < 4) throw new UsageError(`Bad batch row ${rec.line}: apply needs at least one reference and a note.`)
       const refs = cols.slice(2, -1).map((s) => s.trim()).filter(Boolean)
-      const n = cols[cols.length - 1]?.trim() ?? ''
-      rows.push({ exceptionId, decision: { action: 'apply', allocations: refs.map(allocation), note: n } as ExceptionDecision })
-    } else if (action === 'ignore') {
-      rows.push({ exceptionId, decision: { action: 'ignore', note: ref || note } as ExceptionDecision })
-    } else if (action === 'close') {
-      rows.push({ exceptionId, decision: { action: 'close', status: 'resolved', note: ref || note } })
+      const note = cols[cols.length - 1] ?? ''
+      // If there are extra columns that would be lost by old parser, refuse.
+      if (refs.length === 0) throw new UsageError(`Bad batch row ${rec.line}: apply needs a reference.`)
+      rows.push({ exceptionId, decision: { action: 'apply', allocations: refs.map(allocation), note } as ExceptionDecision })
+    } else if (action === 'ignore' || action === 'close' || action === 'dismiss') {
+      // Legacy: exception_id,action,note, or exception_id,action,,note with the reference column left empty.
+      // Anything more would lose text.
+      const emptyReference = cols.length === 4 && (cols[2] ?? '').trim() === ''
+      if (cols.length > 3 && !emptyReference) throw new UsageError(`Bad batch row ${rec.line}: extra columns would lose text; use a header (exception_id,action,apply,note).`)
+      const note = emptyReference ? cols[3]! : cols.slice(2).join(',')
+      rows.push(makeDecisionRow(rec.line, exceptionId, action, [], note))
     } else {
-      throw new UsageError(`Bad batch row ${i + 1}: unknown action ${action}.`)
+      throw new UsageError(`Bad batch row ${rec.line}: unknown action ${action}.`)
     }
   }
   return rows
 }
 
-function splitCsv(line: string): string[] {
-  const out: string[] = []; let cur = ''; let q = false
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i]!
-    if (q) { if (c === '"' && line[i + 1] === '"') { cur += '"'; i++ } else if (c === '"') q = false; else cur += c }
-    else { if (c === ',') { out.push(cur); cur = '' } else if (c === '"') q = true; else cur += c }
+function makeDecisionRow(line: number, exceptionId: string, action: string, apply: string[], note: string): DecisionRow {
+  if (!exceptionId) throw new UsageError(`Bad batch row ${line}: need exception id.`)
+  if (!action) throw new UsageError(`Bad batch row ${line}: need action.`)
+  if (note.trim() === '') throw new UsageError(`Bad batch row ${line}: note is required.`)
+  if (action === 'apply') {
+    if (apply.length === 0) throw new UsageError(`Bad batch row ${line}: apply needs a reference in the apply column.`)
+    return { exceptionId, decision: { action: 'apply', allocations: apply.map(allocation), note } as ExceptionDecision }
   }
-  out.push(cur); return out
+  if (action === 'ignore') return { exceptionId, decision: { action: 'ignore', note } as ExceptionDecision }
+  if (action === 'close') return { exceptionId, decision: { action: 'close', status: 'resolved', note } }
+  if (action === 'dismiss') return { exceptionId, decision: { action: 'close', status: 'dismissed', note } }
+  throw new UsageError(`Bad batch row ${line}: unknown action ${action}.`)
 }
+

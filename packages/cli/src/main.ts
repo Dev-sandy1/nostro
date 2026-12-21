@@ -11,26 +11,39 @@ import { loadConfig } from './config.js'
 import { REMOTE_COMMANDS, problemError, remote } from './backend.js'
 import type { Command } from './command.js'
 import { chart } from './commands/chart.js'
+import { checkWallets } from './commands/check-wallets.js'
+import { accrual } from './commands/accrual.js'
 import { configCommand } from './commands/config.js'
+import { discover } from './commands/discover.js'
 import { doctor } from './commands/doctor.js'
 import { entity } from './commands/entity.js'
 import { keys } from './commands/keys.js'
+import { limit } from './commands/limit.js'
 import { importCommand } from './commands/import.js'
+import { importHistoryCommand } from './commands/import-history.js'
 import { events } from './commands/events.js'
 import { exceptions } from './commands/exceptions.js'
 import { expect } from './commands/expect.js'
 import { expectations } from './commands/expectations.js'
+import { reverse } from './commands/reverse.js'
 import { cancel } from './commands/cancel.js'
 import { amend } from './commands/amend.js'
+import { audit } from './commands/audit.js'
 import { exportJournal } from './commands/export.js'
 import { journalCommand } from './commands/journal.js'
 import { migrate } from './commands/migrate.js'
+import { backup } from './commands/backup.js'
 import { movements } from './commands/movements.js'
 import { open } from './commands/open.js'
 import { post } from './commands/post.js'
 import { pruneEventsCommand } from './commands/prune-events.js'
+import { dumpCommand } from './commands/dump.js'
+import { loadCommand } from './commands/load.js'
+import { tenants } from './commands/tenants.js'
 import { period } from './commands/period.js'
+import { paymentRequestCommand } from './commands/payment-request.js'
 import { reconcile } from './commands/reconcile.js'
+import { reingest } from './commands/reingest.js'
 import { replay } from './commands/replay.js'
 import { schedule } from './commands/schedule.js'
 import { report } from './commands/report.js'
@@ -44,14 +57,20 @@ import { clean, write } from './io.js'
 
 export const COMMANDS: readonly Command[] = [
   migrate,
+  backup,
+  accrual,
   keys,
   sync,
+  reingest,
   entity,
   open,
   expect,
   expectations,
+  paymentRequestCommand,
   importCommand,
+  importHistoryCommand,
   cancel,
+  reverse,
   amend,
   reconcile,
   replay,
@@ -67,9 +86,16 @@ export const COMMANDS: readonly Command[] = [
   chart,
   report,
   doctor,
+  checkWallets,
+  limit,
+  discover,
   exportJournal,
   journalCommand,
   pruneEventsCommand,
+  dumpCommand,
+  loadCommand,
+  tenants,
+  audit,
   serve,
   configCommand,
 ]
@@ -143,6 +169,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     const loaded = loadConfig(io, path, profile)
     const resolvedIo = loaded === undefined ? io : { ...io, config: loaded }
     if (command.name !== 'config') {
+      const hasApi = string(args, 'api') !== undefined || resolvedIo.env.NOSTRO_API_URL !== undefined
+      if (hasApi && !REMOTE_COMMANDS.has(command.name)) {
+        throw new CliError(`${command.name} needs a local database; --api is a remote connection without one.`)
+      }
       const mode = remote(args, resolvedIo)
       if (mode !== undefined && !REMOTE_COMMANDS.has(command.name)) {
         throw new CliError(`${command.name} needs a local database; --api is a remote connection without one.`)

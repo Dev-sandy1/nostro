@@ -24,7 +24,7 @@ function assetOf(raw: string): AssetId {
   try {
     return parseAsset(raw)
   } catch {
-    throw new UsageError(`--asset must be native (or XLM) or CODE:ISSUER, not ${JSON.stringify(raw)}.`)
+    throw new UsageError(`--asset must be native (or XLM), CODE:ISSUER, contract:C..., or pool:<64 lowercase hex>, not ${JSON.stringify(raw)}.`)
   }
 }
 
@@ -101,14 +101,9 @@ export function expectationOf(args: Args, tenantId: string): NewExpectation {
   }
 }
 
-/** Inserts one expectation, and posts its accrual when accrual is switched on for the tenant. */
+/** Store writes own any enabled-mode accrual posting. */
 export async function recordExpectation(tx: StoreTx, expectation: NewExpectation): Promise<Expectation> {
-  const e = await tx.insertExpectation(expectation)
-  const accrualActive = await tx.accrualGetMode(expectation.tenantId)
-  if (accrualActive) {
-    await tx.postAccrualExpectation(e.id, expectation.tenantId, e.direction, e.amount, e.reference)
-  }
-  return e
+  return tx.insertExpectation(expectation)
 }
 
 export const expect: Command = {
@@ -122,7 +117,7 @@ normalised, settles it. A muxed id or a memo id is matched exactly and is the st
 Options:
   --account <G...>    The account the money arrives at (or leaves from, with --debit)
   --amount <amount>   The amount, e.g. 25 or 25.5000000; never rounded
-  --asset <asset>     native (or XLM, the default) or CODE:ISSUER
+  --asset <asset>     native, CODE:ISSUER, contract:C..., or pool:<64 lowercase hex>
   --debit             Money you will pay out, rather than money you are owed
   --muxed-id <n>      The muxed (M...) id you gave the payer for this
   --issue-muxed-id    Issue the next free muxed id for this account

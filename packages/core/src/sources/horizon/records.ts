@@ -8,7 +8,7 @@
  */
 
 export interface HorizonAssetAmount {
-  /** Canonical form: `native` or `CODE:ISSUER`. */
+  /** Canonical form supported by parseAsset(). */
   readonly asset: string
   readonly amount: string
 }
@@ -46,6 +46,11 @@ export interface HorizonEffect {
   // liquidity_pool_deposited / liquidity_pool_withdrew
   readonly reserves_deposited?: readonly HorizonAssetAmount[]
   readonly reserves_received?: readonly HorizonAssetAmount[]
+  readonly liquidity_pool_id?: string
+  readonly shares_received?: string
+  readonly shares_redeemed?: string
+  readonly shares_revoked?: string
+  readonly liquidity_pool?: { readonly id: string }
 }
 
 export interface HorizonTransaction {
@@ -87,6 +92,14 @@ export interface HorizonOperation {
   // payment, path payments, clawback
   readonly from?: string
   readonly to?: string
+  readonly asset_type?: string
+  readonly asset_code?: string
+  readonly asset_issuer?: string
+  readonly amount?: string
+  readonly source_asset_type?: string
+  readonly source_asset_code?: string
+  readonly source_asset_issuer?: string
+  readonly source_amount?: string
   // create_account
   readonly funder?: string
   // create_account, account_merge
@@ -107,14 +120,33 @@ export interface HorizonBalance {
   /** The ledger the trustline last changed in. Absent on the native line, which lives on the account itself. */
   readonly last_modified_ledger?: number
   readonly liquidity_pool_id?: string
+  readonly selling_liabilities?: string
+  readonly buying_liabilities?: string
+  readonly is_authorized?: boolean
+  readonly is_authorized_to_maintain_liabilities?: boolean
+  readonly sponsor?: string
 }
 
-/** `GET /accounts/{id}`. */
+/** `GET /accounts/{id}` or one record of `GET /accounts?sponsor=...`. */
 export interface HorizonAccount {
   readonly id: string
+  readonly paging_token?: string
   /** The ledger the account entry, and so its native balance, last changed in. */
   readonly last_modified_ledger: number
+  readonly subentry_count?: number
+  readonly num_sponsoring?: number
+  readonly num_sponsored?: number
+  readonly sponsor?: string
   readonly balances: readonly HorizonBalance[]
+}
+
+/** One record from `GET /ledgers`. */
+export interface HorizonLedgerRecord {
+  readonly id: string
+  readonly paging_token: string
+  readonly sequence: number
+  readonly base_reserve_in_stroops?: number
+  readonly base_fee_in_stroops?: number
 }
 
 /** One record from `GET /assets`. */

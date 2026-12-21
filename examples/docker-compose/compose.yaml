@@ -3,8 +3,7 @@
 name: nostro-example
 
 x-nostro: &nostro
-  build: ../..
-  image: nostro:example
+  image: ghcr.io/nostro-labs/nostro:latest
 
 services:
   postgres:

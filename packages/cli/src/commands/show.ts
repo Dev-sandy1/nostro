@@ -1,8 +1,10 @@
-import type { Expectation, ExceptionRecord, JournalEntryJson, Movement, StoreReader } from '@nostro-labs/nostro'
-import { allocationJson, exceptionJson, expectationJson, movementDetail } from '@nostro-labs/nostro'
+import type { Expectation, ExceptionRecord, JournalEntryJson, Movement } from '@nostro-labs/nostro'
+import { allocationJson, exceptionJson, expectationJson, movementJson } from '@nostro-labs/nostro'
+import { movementsTable } from './movements.js'
 import { COMMON, CliError, UsageError, flag, positionals, tenant } from '../args.js'
+import { withBackend } from '../backend.js'
 import type { Command } from '../command.js'
-import { COMMON_HELP, withStore } from '../command.js'
+import { COMMON_HELP } from '../command.js'
 import { assetLabel, memoLabel, money, when } from '../format.js'
 import { clean, json, write } from '../io.js'
 
@@ -13,39 +15,58 @@ export type Found =
   | { readonly kind: 'movement'; readonly movement: Movement }
   | { readonly kind: 'exception'; readonly exception: ExceptionRecord }
   | { readonly kind: 'expectation'; readonly expectation: Expectation }
+  | { readonly kind: 'transaction'; readonly txHash: string; readonly movements: readonly Movement[] }
+
+const TX_HASH = /^[0-9a-f]{64}$/i
 
 /**
- * Finds the record for an id or reference. An id is tried as a movement, then
- * an exception, then an expectation; a reference is tried only when no id
- * matched. An id that matches two kinds is refused rather than guessed at.
+ * Finds the record for a transaction hash, an id or a reference. A hash finds
+ * every movement of that transaction: one is shown, several are listed for the
+ * caller to pick from. An id is tried as a movement, then an exception, then
+ * an expectation; a reference is tried only when nothing else matched. An id
+ * that matches two kinds is refused rather than guessed at.
  */
-export async function locate(store: StoreReader, tenantId: string, given: string): Promise<Found> {
+export async function locate(backend: { listMovements: Function; getMovement: Function; getException: Function; getExpectation: Function; getExpectationByReference: Function }, tenantId: string, given: string): Promise<Found> {
+  if (TX_HASH.test(given)) {
+    const txHash = given.toLowerCase()
+    const inTx = await backend.listMovements({ tenantId, txHash, limit: 1000, order: 'asc' })
+    if (inTx.length === 1) return { kind: 'movement', movement: inTx[0]! }
+    if (inTx.length > 1) return { kind: 'transaction', txHash, movements: inTx }
+  }
   const matches: Found[] = []
   if (UUID.test(given)) {
-    const movement = await store.getMovement(tenantId, given)
-    if (movement !== null) matches.push({ kind: 'movement', movement })
-    const exception = await store.getException(tenantId, given)
-    if (exception !== null) matches.push({ kind: 'exception', exception })
-    const expectation = await store.getExpectation(tenantId, given)
+    const movement = await backend.getMovement(tenantId, given)
+    if (movement !== null) matches.push({ kind: 'movement', movement: movement.movement ?? movement })
+    const exception = await backend.getException(tenantId, given)
+    if (exception !== null) matches.push({ kind: 'exception', exception: exception.exception ?? exception })
+    const expectation = await backend.getExpectation(tenantId, given)
     if (expectation !== null) matches.push({ kind: 'expectation', expectation })
   }
   if (matches.length > 1) {
     throw new CliError(`${JSON.stringify(given)} matches more than one record; nothing is shown.`)
   }
   if (matches.length === 1) return matches[0]!
-  const byReference = await store.getExpectationByReference(tenantId, given)
+  const byReference = await backend.getExpectationByReference(tenantId, given)
   if (byReference !== null) return { kind: 'expectation', expectation: byReference }
-  throw new CliError(`No movement, exception or expectation matches ${JSON.stringify(given)}.`)
+  throw new CliError(
+    TX_HASH.test(given)
+      ? `No movement, exception or expectation matches ${JSON.stringify(given)}: no movement of that transaction is recorded.`
+      : `No movement, exception or expectation matches ${JSON.stringify(given)}.`,
+  )
 }
 
 export const show: Command = {
   name: 'show',
   summary: "Trace one payment: its movement, allocations, exceptions and journal, or an expectation's payments",
-  usage: '<id-or-reference> [options]',
-  help: `Takes a movement id, an exception id, an expectation id, or an expectation reference (its invoice
-number, say), and prints the record with everything linked to it.
+  usage: '<id, transaction hash or reference> [options]',
+  help: `Takes a movement id, a transaction hash, an exception id, an expectation id, or an expectation
+reference (its invoice number, say), and prints the record with everything linked to it.
 
-A movement shows its allocations, exceptions, journal entries and decision. An exception shows its
+A transaction hash (64 hex characters) finds every movement of that transaction. With one, it is
+shown. With several (a payment and its fee, say), they are listed and nothing more is shown: run
+show again with the id you want. That exits with status 1.
+
+A movement shows its allocations, exceptions, journal entries and decision. Use --source with a movement id to print its retained Horizon inputs. An exception shows its
 movement and expectation. An expectation shows the allocations that paid it and its exceptions.
 An id that matches more than one kind is refused, not guessed at.
 
@@ -53,50 +74,72 @@ An id that matches more than one kind is refused, not guessed at.
 
 Options:
 ${COMMON_HELP}`,
-  options: { ...COMMON },
+  options: { ...COMMON, source: { type: 'boolean' } },
   async run(args, io) {
     const [given] = positionals(args, 1)
-    if (given === undefined) throw new UsageError('Give a movement id, exception id, expectation id or reference.')
+    if (given === undefined) throw new UsageError('Give a movement id, transaction hash, exception id, expectation id or reference.')
     const tenantId = tenant(args, io)
     const asJson = flag(args, 'json')
+    const withSource = flag(args, 'source')
 
-    return withStore(args, io, async (store) => {
-      const found = await locate(store, tenantId, given)
+    return withBackend(args, io, async (backend) => {
+      const found = await locate(backend, tenantId, given)
+
+      if (found.kind === 'transaction') {
+        if (asJson) {
+          await write(io.stdout, json({ txHash: found.txHash, movements: found.movements.map(movementJson) }))
+        } else {
+          await write(io.stdout, movementsTable(found.movements))
+        }
+        await write(
+          io.stderr,
+          `Transaction ${found.txHash} has ${found.movements.length} movements; run "nostro show <id>" with one of the ids above.\n`,
+        )
+        return 1
+      }
 
       if (found.kind === 'movement') {
-        const detail = await movementDetail({ store, tenantId, movement: found.movement })
+        const detail = await backend.getMovement(tenantId, found.movement.id) as any
+        if (detail === null) throw new CliError(`No movement ${found.movement.id}.`)
+        const sourceRecords = withSource ? await backend.listSourceRecords(tenantId, found.movement.id) : undefined
         if (asJson) {
-          await write(io.stdout, json(detail))
+          await write(io.stdout, json(sourceRecords === undefined ? detail : { ...detail, sourceRecords }))
           return 0
         }
-        const m = found.movement
+        const m: any = detail.movement
+        const amountText = typeof m.amount === 'string' ? `${m.amount} ${assetLabel(m.asset)}` : money(m.amount)
+        const occurred = typeof m.occurredAt === 'string' ? m.occurredAt.slice(0, 16).replace('T', ' ') : when(m.occurredAt)
+        const memo = m.memo?.type ? (m.memo.type === 'text' ? (m.memo.text ?? m.memo.value ?? '') : (m.memo.type === 'id' ? String(m.memo.id ?? m.memo.value ?? '') : (m.memo.hash ?? m.memo.value ?? ''))) : memoLabel(m.memo)
         await write(
           io.stdout,
           lines([
             `Movement ${m.id}`,
-            `  ${m.direction} ${money(m.amount)}   occurred ${when(m.occurredAt)} UTC   ledger ${m.ledger}   ${m.disposition}`,
-            `  counterparty ${clean(m.counterparty ?? '-')}   memo ${clean(memoLabel(m.memo) || '-')}`,
+            `  ${m.direction} ${amountText}${m.counterAmount === null ? '' : `   ${m.direction === 'credit' ? 'payer sent' : 'recipient received'} ${money(m.counterAmount)}`}   occurred ${occurred} UTC   ledger ${m.ledger}   ${m.disposition}`,
+            `  counterparty ${clean(m.counterparty ?? '-')}   memo ${clean(String(memo || '-'))}`,
             `  account ${clean(m.account)}   transaction ${clean(m.txHash ?? '-')}`,
-            section('Allocations', detail.allocations.map((a) => allocationLine({ expectationId: a.expectationId, strategy: a.strategy, score: a.score, amountText: `${a.amount} ${assetLabel(a.asset)}` }))),
-            section('Exceptions', detail.exceptions.map((x) => `${x.code} ${x.status}: ${clean(x.detail)}`)),
-            section('Journal', detail.journal.map((j) => journalLine(j))),
-            detail.decision === null ? '' : 'Decision: recorded (see --json for the snapshot)',
+            section('Allocations', (detail.allocations ?? []).map((a: any) => allocationLine({ expectationId: a.expectationId, strategy: a.strategy, score: a.score ?? null, amountText: typeof a.amount === 'string' ? `${a.amount} ${assetLabel(a.asset)}` : `${a.amount.toString?.() ?? a.amount} ${assetLabel(a.asset ?? a.amount?.asset)}` }))),
+            section('Exceptions', (detail.exceptions ?? []).map((x: any) => `${x.code} ${x.status}: ${clean(x.detail)}`)),
+            section('Journal', (detail.journal ?? []).map((j: any) => journalLine(j))),
+            sourceRecords === undefined ? '' : section('Source records', (sourceRecords as any[]).map((r: any) => `${r.kind} ${r.id} sha256:${r.digest}\n${JSON.stringify(r.json, null, 2)}`)),
+            detail.decision == null ? '' : 'Decision: recorded (see --json for the snapshot)',
           ]),
         )
         return 0
       }
 
       if (found.kind === 'exception') {
-        const x = found.exception
-        const movement = x.movementId === null ? null : await store.getMovement(tenantId, x.movementId)
-        const expectation = x.expectationId === null ? null : await store.getExpectation(tenantId, x.expectationId)
+        const detail = await backend.getException(tenantId, found.exception.id)
+        if (detail === null) throw new CliError(`No exception ${found.exception.id}.`)
+        const x = detail.exception
+        const movement = detail.movement
+        const expectation = detail.expectation
         if (asJson) {
-          const detail = movement === null ? null : await movementDetail({ store, tenantId, movement })
+          const movementDetail = movement === null ? null : await backend.getMovement(tenantId, movement.id)
           await write(
             io.stdout,
             json({
               exception: exceptionJson(x),
-              movement: detail,
+              movement: movementDetail,
               expectation: expectation === null ? null : expectationJson(expectation),
             }),
           )
@@ -116,8 +159,8 @@ ${COMMON_HELP}`,
       }
 
       const e = found.expectation
-      const allocations = await store.listAllocations({ tenantId, expectationId: e.id })
-      const exceptions = await store.listExceptions({ tenantId, expectationId: e.id })
+      const allocations = await backend.listAllocations(tenantId, e.id)
+      const exceptions = (await backend.listExceptions({ tenantId, limit: 10000 })).filter((x: any) => x.expectationId === e.id)
       if (asJson) {
         await write(
           io.stdout,
@@ -134,8 +177,8 @@ ${COMMON_HELP}`,
         lines([
           `Expectation ${clean(e.reference)} (${e.id})`,
           `  ${e.direction} ${money(e.amount)}   status ${e.status}   account ${clean(e.account)}`,
-          section('Paid by', allocations.map((a) => allocationLine({ expectationId: a.expectationId, strategy: a.strategy, score: a.score, amountText: money(a.amount) }))),
-          section('Exceptions', exceptions.map((x) => `${x.code} ${x.status}: ${clean(x.detail)}`)),
+          section('Paid by', allocations.map((a: any) => allocationLine({ expectationId: a.expectationId, strategy: a.strategy, score: a.score, amountText: money(a.amount) }))),
+          section('Exceptions', exceptions.map((x: any) => `${x.code} ${x.status}: ${clean(x.detail)}`)),
         ]),
       )
       return 0

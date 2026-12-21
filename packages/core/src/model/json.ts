@@ -31,6 +31,8 @@ import type {
   Movement,
   MovementKind,
   Side,
+  WalletLimit,
+  DiscoveryRule,
 } from './types.js'
 
 export interface MemoJson {
@@ -52,6 +54,8 @@ export interface MovementJson {
   readonly kind: MovementKind
   readonly amount: string
   readonly asset: AssetId
+  readonly counterAmount: string | null
+  readonly counterAsset: AssetId | null
   readonly counterparty: string | null
   readonly muxedId: string | null
   readonly memo: MemoJson | null
@@ -80,6 +84,8 @@ export interface ExpectationJson {
   readonly expiresAt: string | null
   readonly status: ExpectationStatus
   readonly cancelReason: string | null
+  readonly scheduleId?: string | null
+  readonly schedulePeriod?: string | null
   readonly metadata: Readonly<Record<string, string>>
   readonly fingerprintSuffix: string | null
   readonly createdAt: string
@@ -87,6 +93,8 @@ export interface ExpectationJson {
 }
 
 export interface AllocationJson {
+  readonly reversedAt?: string | null
+  readonly reversalReason?: string | null
   readonly id: string
   readonly movementId: string
   readonly expectationId: string
@@ -125,12 +133,16 @@ export interface JournalLineJson {
   readonly asset: AssetId
   readonly expectationId: string | null
   readonly exceptionId: string | null
+  /** The linked expectation's metadata at posting time (issue #217). */
+  readonly dimensions?: Readonly<Record<string, string>> | null
 }
 
 export interface JournalEntryJson {
   readonly id: string
   readonly seq: number
   readonly movementId: string | null
+  readonly expectationId: string | null
+  readonly reversesEntryId: string | null
   readonly postingNo: number | null
   readonly kind: JournalEntryKind
   readonly effectiveAt: string
@@ -159,6 +171,8 @@ export function movementJson(m: Movement): MovementJson {
     kind: m.kind,
     amount: m.amount.toString(),
     asset: m.amount.asset,
+    counterAmount: m.counterAmount === null ? null : m.counterAmount.toString(),
+    counterAsset: m.counterAmount === null ? null : m.counterAmount.asset,
     counterparty: m.counterparty,
     muxedId: m.muxedId === null ? null : m.muxedId.toString(),
     memo: memoJson(m.memo),
@@ -189,6 +203,7 @@ export function expectationJson(e: Expectation): ExpectationJson {
     expiresAt: iso(e.expiresAt),
     status: e.status,
     cancelReason: e.cancelReason,
+    ...(e.scheduleId ? { scheduleId: e.scheduleId, schedulePeriod: e.schedulePeriod ?? null } : {}),
     metadata: { ...e.metadata },
     fingerprintSuffix: e.fingerprintSuffix === null ? null : e.fingerprintSuffix.toString(),
     createdAt: e.createdAt.toISOString(),
@@ -203,6 +218,7 @@ export function allocationJson(a: Allocation): AllocationJson {
     expectationId: a.expectationId,
     amount: a.amount.toString(),
     asset: a.amount.asset,
+    ...(a.reversedAt ? { reversedAt: a.reversedAt.toISOString(), reversalReason: a.reversalReason ?? null } : {}),
     strategy: a.strategy,
     score: a.score,
     decision: a.decision ?? null,
@@ -234,6 +250,8 @@ export function journalEntryJson(j: JournalEntry): JournalEntryJson {
     id: j.id,
     seq: j.seq,
     movementId: j.movementId,
+    expectationId: j.expectationId,
+    reversesEntryId: j.reversesEntryId,
     postingNo: j.postingNo,
     kind: j.kind,
     effectiveAt: j.effectiveAt.toISOString(),
@@ -248,11 +266,14 @@ export function journalEntryJson(j: JournalEntry): JournalEntryJson {
       asset: l.amount.asset,
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
+      ...(l.dimensions === undefined ? {} : { dimensions: l.dimensions }),
     })),
   }
 }
 
 export interface ScheduleJson {
+  dueAfterDays: number
+  expiresAfterDays: number | null
   id: string
   referencePattern: string
   account: string
@@ -273,6 +294,8 @@ export function scheduleJson(s: Schedule): ScheduleJson {
   return {
     id: s.id,
     referencePattern: s.referencePattern,
+    dueAfterDays: s.dueAfterDays,
+    expiresAfterDays: s.expiresAfterDays,
     account: s.account,
     direction: s.direction,
     amount: s.amount.toString(),
@@ -327,6 +350,8 @@ export function movementFromJson(j: MovementJson, tenantId = ''): Movement {
     direction: j.direction,
     kind: j.kind,
     amount: moneyFromJson(j.amount, j.asset),
+    counterAmount:
+      j.counterAmount != null && j.counterAsset != null ? moneyFromJson(j.counterAmount, j.counterAsset) : null,
     counterparty: j.counterparty,
     muxedId: j.muxedId === null ? null : BigInt(j.muxedId),
     memo: memoFromJson(j.memo),
@@ -357,6 +382,8 @@ export function expectationFromJson(j: ExpectationJson, tenantId = ''): Expectat
     expiresAt: dateOrNull(j.expiresAt),
     status: j.status,
     cancelReason: j.cancelReason,
+    scheduleId: j.scheduleId ?? null,
+    schedulePeriod: j.schedulePeriod ?? null,
     metadata: { ...j.metadata },
     fingerprintSuffix: j.fingerprintSuffix == null ? null : BigInt(j.fingerprintSuffix),
     createdAt: new Date(j.createdAt),
@@ -371,6 +398,7 @@ export function allocationFromJson(j: AllocationJson, tenantId = ''): Allocation
     movementId: j.movementId,
     expectationId: j.expectationId,
     amount: moneyFromJson(j.amount, j.asset),
+    ...(j.reversedAt ? { reversedAt: new Date(j.reversedAt), reversalReason: j.reversalReason ?? null } : {}),
     strategy: j.strategy,
     score: j.score,
     decision: j.decision ?? null,
@@ -403,6 +431,8 @@ export function journalEntryFromJson(j: JournalEntryJson, tenantId = ''): Journa
     tenantId,
     seq: j.seq,
     movementId: j.movementId,
+    expectationId: j.expectationId,
+    reversesEntryId: j.reversesEntryId,
     postingNo: j.postingNo,
     kind: j.kind,
     effectiveAt: new Date(j.effectiveAt),
@@ -416,6 +446,7 @@ export function journalEntryFromJson(j: JournalEntryJson, tenantId = ''): Journa
       amount: moneyFromJson(l.amount, l.asset),
       expectationId: l.expectationId,
       exceptionId: l.exceptionId,
+      ...(l.dimensions === undefined ? {} : { dimensions: l.dimensions }),
     })),
   }
 }
@@ -425,6 +456,9 @@ export function scheduleFromJson(j: ScheduleJson, tenantId = ''): Schedule {
     id: j.id,
     tenantId,
     referencePattern: j.referencePattern,
+    dueAfterDays: j.dueAfterDays ?? 0,
+    expiresAfterDays: j.expiresAfterDays ?? null,
+    generatedThrough: null,
     account: j.account,
     direction: j.direction,
     amount: moneyFromJson(j.amount, j.asset as AssetId),
@@ -442,4 +476,50 @@ export function scheduleFromJson(j: ScheduleJson, tenantId = ''): Schedule {
 export function refundLinkJson(link: RefundLink) {
   return {id:link.id,creditMovementId:link.creditMovementId,refundMovementId:link.refundMovementId,
     asset:link.amount.asset,amount:link.amount.toString(),residualAmount:link.residualAmount.toString(),createdAt:link.createdAt.toISOString()}
+}
+
+export interface WalletLimitJson {
+  readonly id: string
+  readonly account: string
+  readonly asset: AssetId
+  readonly minAmount: string | null
+  readonly maxAmount: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export function walletLimitJson(l: WalletLimit): WalletLimitJson {
+  return {
+    id: l.id,
+    account: l.account,
+    asset: l.asset,
+    minAmount: l.minAmount === null ? null : l.minAmount.toString(),
+    maxAmount: l.maxAmount === null ? null : l.maxAmount.toString(),
+    createdAt: l.createdAt.toISOString(),
+    updatedAt: l.updatedAt.toISOString(),
+  }
+}
+
+export interface DiscoveryRuleJson {
+  readonly id: string
+  readonly sponsor: string
+  readonly maxAccounts: number
+  readonly lastRunAt: string | null
+  readonly lastCount: number | null
+  readonly lastError: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export function discoveryRuleJson(r: DiscoveryRule): DiscoveryRuleJson {
+  return {
+    id: r.id,
+    sponsor: r.sponsor,
+    maxAccounts: r.maxAccounts,
+    lastRunAt: iso(r.lastRunAt),
+    lastCount: r.lastCount,
+    lastError: r.lastError,
+    createdAt: r.createdAt.toISOString(),
+    updatedAt: r.updatedAt.toISOString(),
+  }
 }

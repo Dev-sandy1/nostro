@@ -27,10 +27,11 @@
  *   starting balance) and carry no value, so they produce no movement.
  */
 import type { Memo, MovementKind, NewMovement } from '../../model/index.js'
-import { Money, NATIVE, asset, issuerOf, parseAsset } from '../../money/index.js'
+import { Money, NATIVE, asset, issuerOf, parseAsset, poolAsset } from '../../money/index.js'
 import type { AssetId } from '../../money/index.js'
 import type { HorizonEffect, HorizonOperation, HorizonTransaction } from './records.js'
 import { ledgerOfToid, operationIdOf } from './records.js'
+import { isKnownEffect, isKnownMemoType, isKnownOperation } from './known-types.js'
 
 export interface NormalizeContext {
   readonly tenantId: string
@@ -95,6 +96,35 @@ function issuerAdjusted(
 interface Described {
   readonly kind: MovementKind
   readonly counterparty: string | null
+  readonly counterAmount?: Money | null
+}
+
+function pathCounterAmount(
+  op: HorizonOperation | undefined,
+  direction: 'credit' | 'debit',
+  ownAmount: Money,
+): Money | null {
+  if (
+    op === undefined ||
+    (op.type !== 'path_payment_strict_send' && op.type !== 'path_payment_strict_receive')
+  ) {
+    return null
+  }
+  const type = direction === 'credit' ? op.source_asset_type : op.asset_type
+  const code = direction === 'credit' ? op.source_asset_code : op.asset_code
+  const issuer = direction === 'credit' ? op.source_asset_issuer : op.asset_issuer
+  const rawStr = direction === 'credit' ? op.source_amount : op.amount
+  if (type === undefined || rawStr === undefined) return null
+  const counter = Money.parse(rawStr, assetOf(type, code, issuer))
+  if (counter.isZero()) return null
+  if (
+    counter.asset === ownAmount.asset &&
+    counter.decimals === ownAmount.decimals &&
+    counter.equals(ownAmount)
+  ) {
+    return null
+  }
+  return counter
 }
 
 /** Work out the kind and the other side of a credit or debit from its operation. */
@@ -146,7 +176,10 @@ function describe(
       break
     }
   }
-  return { kind: issuerAdjusted(kind, account, counterparty, direction, assetId), counterparty }
+  return {
+    kind: issuerAdjusted(kind, account, counterparty, direction, assetId),
+    counterparty,
+  }
 }
 
 /**
@@ -184,7 +217,8 @@ export function normalizeEffects(
       txHash: op?.transaction_hash ?? null,
       operationId: opId,
       occurredAt: new Date(effect.created_at),
-      enrichment: op === undefined ? ('missing' as const) : ('complete' as const),
+      // An unknown memo type must not look like an empty memo (#169).
+      enrichment: op === undefined || (tx !== undefined && !isKnownMemoType(tx.memo_type)) ? ('missing' as const) : ('complete' as const),
     }
     const push = (
       externalId: string,
@@ -204,11 +238,16 @@ export function normalizeEffects(
         const direction = effect.type === 'account_credited' ? 'credit' : 'debit'
         const assetId = assetOf(effect.asset_type, effect.asset_code, effect.asset_issuer)
         const amount = effect.amount ?? '0'
+        const parsedAmount = Money.parse(amount, assetId)
+        const counterAmount = pathCounterAmount(op, direction, parsedAmount)
         push(
           effect.id,
           direction,
-          Money.parse(amount, assetId),
-          describe(op, ctx.account, direction, assetId, amount, used),
+          parsedAmount,
+          {
+            ...describe(op, ctx.account, direction, assetId, amount, used),
+            ...(counterAmount === null ? {} : { counterAmount }),
+          },
         )
         break
       }
@@ -256,6 +295,19 @@ export function normalizeEffects(
             counterparty: null,
           }),
         )
+        const shares = deposit ? effect.shares_received : effect.shares_redeemed
+        const poolId = effect.liquidity_pool_id ?? effect.liquidity_pool?.id
+        if (shares !== undefined && poolId !== undefined) {
+          const shareAsset = poolAsset(poolId)
+          push(`${effect.id}:shares`, deposit ? 'credit' : 'debit', Money.parse(shares, shareAsset), { kind: 'transfer', counterparty: null })
+        }
+        break
+      }
+      case 'liquidity_pool_revoked': {
+        const poolId = effect.liquidity_pool_id ?? effect.liquidity_pool?.id
+        if (effect.shares_revoked !== undefined && poolId !== undefined) {
+          push(`${effect.id}:shares`, 'debit', Money.parse(effect.shares_revoked, poolAsset(poolId)), { kind: 'transfer', counterparty: null })
+        }
         break
       }
       default:
@@ -294,4 +346,41 @@ export function normalizeFee(tx: HorizonTransaction, ctx: NormalizeContext): New
     occurredAt: new Date(tx.created_at),
     enrichment: 'complete',
   }
+}
+
+/** A Horizon type outside the table in `known-types.ts`, seen while normalising one account. */
+export interface UnknownHorizonType {
+  readonly reason: 'unknown_effect' | 'unknown_operation'
+  readonly type: string
+  readonly effectId: string
+  readonly operationId: string
+  /** The raw record, kept as evidence. */
+  readonly record: HorizonEffect | HorizonOperation
+}
+
+/**
+ * The effect and operation types in a run that nostro does not know (#169).
+ * `normalizeEffects` gives no movement for an unknown effect and reads an
+ * unknown operation as a plain transfer; this tells the caller about both.
+ */
+export function unknownHorizonTypes(
+  effects: readonly HorizonEffect[],
+  operations: ReadonlyMap<string, HorizonOperation>,
+  ctx: Pick<NormalizeContext, 'account'>,
+): UnknownHorizonType[] {
+  const out: UnknownHorizonType[] = []
+  const seenOps = new Set<string>()
+  for (const effect of effects) {
+    if (effect.account !== ctx.account) continue
+    const operationId = operationIdOf(effect)
+    if (isKnownEffect(effect.type) === undefined) {
+      out.push({ reason: 'unknown_effect', type: effect.type, effectId: effect.id, operationId, record: effect })
+    }
+    const op = operations.get(operationId)
+    if (op !== undefined && !seenOps.has(operationId) && isKnownOperation(op.type) === undefined) {
+      seenOps.add(operationId)
+      out.push({ reason: 'unknown_operation', type: op.type, effectId: effect.id, operationId, record: op })
+    }
+  }
+  return out
 }

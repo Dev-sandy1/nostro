@@ -27,15 +27,18 @@
 import { recogniseRefund } from './refunds.js'
 import type { PostOptions } from '../journal/index.js'
 import { postMovement } from '../journal/index.js'
-import type { ExceptionCode, Expectation, Movement } from '../model/index.js'
+import type { Direction, ExceptionCode, Expectation, Movement } from '../model/index.js'
+import { tradeLeg } from '../model/index.js'
+import { Money } from '../money/index.js'
 import type { Store, StoreTx } from '../store/index.js'
-import { sumAmounts } from '../store/index.js'
+import { ConstraintError } from '../store/index.js'
 import type { DecideOptions } from './engine.js'
 import { decide } from './engine.js'
 import { snapshotDecision, snapshotSpecialDecision } from './decisions.js'
 import { DEFAULT_STRATEGIES } from './strategies/index.js'
 import type { Candidate } from './types.js'
 import { normalizeReference } from './reference.js'
+import { isPoolAsset } from '../money/index.js'
 
 export interface ReconcileOptions extends DecideOptions, PostOptions {
   readonly store: Store
@@ -58,55 +61,275 @@ export interface ReconcileReport {
   readonly journalEntries: number
   /** Already handled by another reconciler by the time this one got to it. */
   readonly skipped: number
-  readonly errors: readonly { readonly movementId: string; readonly error: Error }[]
+  readonly errors: readonly {
+    readonly movementId: string
+    readonly error: Error
+  }[]
 }
 
-async function candidatesFor(tx: StoreTx, movement: Movement): Promise<Candidate[]> {
-  const { tenantId, account, direction } = movement
-  const found = new Map<string, Expectation>()
-  const add = (list: readonly Expectation[]) => {
-    for (const e of list) {
-      // A muxed id only means something on its own base account.
-      if (e.status !== 'cancelled' && e.account === account && e.direction === direction) found.set(e.id, e)
+const EXPECTATION_EVENTS = new Set([
+  'expectation.created',
+  'expectation.amended',
+  'expectation.partially_paid',
+  'expectation.settled',
+  'expectation.cancelled',
+])
+
+const RETRYABLE_ALLOCATION_CONSTRAINTS = new Set([
+  'allocation_over_expectation',
+  'allocation_expectation_cancelled',
+  'expectation_not_open',
+])
+
+function remainingOf(expectation: Expectation, allocatedRaw: bigint | undefined): Money {
+  const paid = allocatedRaw ?? 0n
+  const left = expectation.amount.raw - paid
+  return Money.fromRaw(left < 0n ? 0n : left, expectation.amount.asset, expectation.amount.decimals)
+}
+
+/**
+ * Per-reconcile() view of open and partially paid expectations, keyed by
+ * (account, direction). Synced at the start of each movement's transaction via
+ * the event log so only expectations that changed are reloaded.
+ */
+class ExpectationCache {
+  private readonly buckets = new Map<string, Map<string, Candidate>>()
+  private readonly loaded = new Set<string>()
+  private lastEventSeq: number | null = null
+
+  constructor(private readonly tenantId: string) {}
+
+  invalidate(): void {
+    this.buckets.clear()
+    this.loaded.clear()
+    this.lastEventSeq = null
+  }
+
+  async sync(tx: StoreTx): Promise<void> {
+    if (this.lastEventSeq === null) {
+      this.lastEventSeq = await tx.getLatestEventSeq(this.tenantId)
+      return
+    }
+    if (this.loaded.size === 0) {
+      this.lastEventSeq = await tx.getLatestEventSeq(this.tenantId)
+      return
+    }
+    const prunedThrough = await tx.getEventsPrunedThrough(this.tenantId)
+    if (this.lastEventSeq < prunedThrough) {
+      this.buckets.clear()
+      this.loaded.clear()
+      this.lastEventSeq = await tx.getLatestEventSeq(this.tenantId)
+      return
+    }
+    const changedIds = new Set<string>()
+    for (;;) {
+      const events = await tx.listEvents({ tenantId: this.tenantId, afterSeq: this.lastEventSeq, limit: 500 })
+      for (const ev of events) {
+        this.lastEventSeq = ev.seq
+        if (EXPECTATION_EVENTS.has(ev.type)) {
+          changedIds.add(ev.subjectId)
+        }
+      }
+      if (events.length < 500) break
+    }
+    if (changedIds.size === 0) return
+
+    const ids = [...changedIds]
+    const reloaded = await tx.listExpectations({ tenantId: this.tenantId, ids })
+    const sums = reloaded.length === 0 ? new Map<string, bigint>() : await tx.sumAllocations({ tenantId: this.tenantId, expectationIds: reloaded.map((e) => e.id) })
+    const byId = new Map(reloaded.map((e) => [e.id, e]))
+
+    for (const id of ids) {
+      for (const bucket of this.buckets.values()) {
+        bucket.delete(id)
+      }
+      const exp = byId.get(id)
+      if (exp !== undefined && (exp.status === 'open' || exp.status === 'partially_paid')) {
+        const key = `${exp.account}\0${exp.direction}`
+        if (this.loaded.has(key)) {
+          let bucket = this.buckets.get(key)
+          if (!bucket) {
+            bucket = new Map()
+            this.buckets.set(key, bucket)
+          }
+          bucket.set(exp.id, { expectation: exp, remaining: remainingOf(exp, sums.get(exp.id)) })
+        }
+      }
     }
   }
-  add(await tx.listExpectations({ tenantId, account, direction, status: ['open', 'partially_paid'] }))
-  if (movement.muxedId !== null) add(await tx.listExpectations({ tenantId, muxedId: movement.muxedId }))
-  if (movement.memo?.type === 'id') add(await tx.listExpectations({ tenantId, muxedId: movement.memo.value }))
+
+  async openFor(tx: StoreTx, account: string, direction: Direction): Promise<Map<string, Candidate>> {
+    const key = `${account}\0${direction}`
+    if (!this.loaded.has(key)) {
+      const exps = await tx.listExpectations({
+        tenantId: this.tenantId,
+        account,
+        direction,
+        status: ['open', 'partially_paid'],
+      })
+      const sums = exps.length === 0
+        ? new Map<string, bigint>()
+        : await tx.sumAllocations({ tenantId: this.tenantId, expectationIds: exps.map((e) => e.id) })
+      const bucket = new Map<string, Candidate>()
+      for (const e of exps) {
+        bucket.set(e.id, { expectation: e, remaining: remainingOf(e, sums.get(e.id)) })
+      }
+      this.buckets.set(key, bucket)
+      this.loaded.add(key)
+    }
+    return this.buckets.get(key)!
+  }
+}
+
+async function candidatesFor(tx: StoreTx, movement: Movement, cache?: ExpectationCache): Promise<Candidate[]> {
+  const { tenantId, account, direction } = movement
+  const candidatesById = new Map<string, Candidate>()
+  const extraById = new Map<string, Expectation>()
+
+  if (cache !== undefined) {
+    const open = await cache.openFor(tx, account, direction)
+    for (const [id, c] of open) candidatesById.set(id, c)
+  } else {
+    const open = await tx.listExpectations({ tenantId, account, direction, status: ['open', 'partially_paid'] })
+    for (const e of open) extraById.set(e.id, e)
+  }
+
+  const addExtra = (list: readonly Expectation[], includeCancelled = false) => {
+    for (const e of list) {
+      // A muxed id only means something on its own base account.
+      if (
+        (includeCancelled || e.status !== 'cancelled') &&
+        e.account === account &&
+        e.direction === direction &&
+        !candidatesById.has(e.id)
+      ) {
+        extraById.set(e.id, e)
+      }
+    }
+  }
+  if (movement.muxedId !== null) {
+    addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: movement.muxedId }), true)
+  }
+  if (movement.memo?.type === 'id') {
+    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'id', value: movement.memo.value } }), true)
+    addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: movement.memo.value }), true)
+    addExtra(await tx.getExpectationsByNormalizedReference(tenantId, movement.memo.value.toString()), true)
+  }
+  if (movement.memo?.type === 'hash') {
+    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'hash', value: movement.memo.value } }), true)
+  }
   if (movement.memo?.type === 'text') {
+    addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'text', value: movement.memo.value } }), true)
     const normalized = normalizeReference(movement.memo.value)
-    if (normalized !== '') add(await tx.getExpectationsByNormalizedReference(tenantId, normalized))
+    if (normalized !== '') {
+      addExtra(await tx.getExpectationsByNormalizedReference(tenantId, normalized), true)
+      if (/^\d{1,20}$/.test(normalized)) {
+        const asId = BigInt(normalized)
+        if (asId <= 18446744073709551615n) {
+          addExtra(await tx.listExpectations({ tenantId, account, direction, memo: { type: 'id', value: asId } }), true)
+          addExtra(await tx.listExpectations({ tenantId, account, direction, muxedId: asId }), true)
+        }
+      }
+    }
   }
 
-  const allocations = await tx.listAllocations({
-    tenantId,
-    expectationIds: [...found.keys()],
-  })
-  const allocationsByExpectation = new Map<string, typeof allocations>()
-  for (const allocation of allocations) {
-    allocationsByExpectation.set(allocation.expectationId, [
-      ...(allocationsByExpectation.get(allocation.expectationId) ?? []),
-      allocation,
-    ])
+  if (extraById.size > 0) {
+    const sums = await tx.sumAllocations({ tenantId, expectationIds: [...extraById.keys()] })
+    for (const e of extraById.values()) {
+      candidatesById.set(e.id, { expectation: e, remaining: remainingOf(e, sums.get(e.id)) })
+    }
   }
-
-  const candidates: Candidate[] = []
-  for (const expectation of found.values()) {
-    const paid = sumAmounts(
-      (allocationsByExpectation.get(expectation.id) ?? []).map((a) => a.amount),
-      expectation.amount,
-    )
-    candidates.push({ expectation, remaining: expectation.amount.subtract(paid) })
-  }
-  return candidates
+  return [...candidatesById.values()]
 }
 
 type Outcome = 'allocated' | 'partial' | 'ignored' | 'skipped' | ExceptionCode
 
-const INTERNAL_TRANSFER_REASON = 'internal transfer between watched accounts'
+function tradeLegReason(movement: Movement): string {
+  const trade = tradeLeg(movement)!
+  return `Horizon trade ${trade.tradeId} (${trade.side} leg) recorded as a conversion.`
+}
 
-async function isAimedAtExpectation(tx: StoreTx, movement: Movement, options: DecideOptions): Promise<boolean> {
-  const candidates = await candidatesFor(tx, movement)
+async function reclassifyLegacyTrade(
+  tx: StoreTx,
+  tenantId: string,
+  movementId: string,
+  options: ReconcileOptions,
+): Promise<number | null> {
+  const movement = await tx.getMovement(tenantId, movementId)
+  if (movement === null || movement.disposition !== 'exception' || tradeLeg(movement) === null) return null
+  if ((await tx.listAllocations({ tenantId, movementId })).length > 0) return null
+  const reason = tradeLegReason(movement)
+  const exceptions = await tx.listExceptions({ tenantId, movementId, status: 'open' })
+  const tradeExceptions = exceptions.filter((e) => e.code === 'UNEXPECTED_DEBIT' || e.code === 'UNEXPECTED_CREDIT')
+  if (tradeExceptions.length === 0) return null
+  for (const exception of tradeExceptions) {
+    await tx.resolveException(tenantId, exception.id, { status: 'dismissed', note: reason })
+  }
+  await tx.setDisposition(tenantId, movementId, 'ignored', reason)
+  return Number((await postMovement(tx, tenantId, movementId, options)) !== null)
+}
+
+async function legacyTradeMovementIds(store: Store, tenantId: string, limit: number): Promise<string[]> {
+  const ids = new Set<string>()
+  for (const code of ['UNEXPECTED_DEBIT', 'UNEXPECTED_CREDIT'] as const) {
+    let afterSeq = 0
+    while (ids.size < limit) {
+      const page = await store.listExceptions({ tenantId, status: 'open', code, afterSeq, limit: 100 })
+      if (page.length === 0) break
+      afterSeq = page[page.length - 1]!.seq
+      const movements = await store.listMovements({
+        tenantId,
+        ids: page.flatMap((exception) => (exception.movementId === null ? [] : [exception.movementId])),
+      })
+      const allocated = new Set(
+        (await store.listAllocations({ tenantId, movementIds: movements.map((movement) => movement.id) })).map(
+          (allocation) => allocation.movementId,
+        ),
+      )
+      for (const movement of movements) {
+        if (movement.disposition === 'exception' && tradeLeg(movement) !== null && !allocated.has(movement.id))
+          ids.add(movement.id)
+      }
+    }
+    if (ids.size >= limit) break
+  }
+  return [...ids].slice(0, limit)
+}
+
+const INTERNAL_TRANSFER_REASON = 'internal transfer between watched accounts'
+const POOL_REASON = 'liquidity pool'
+
+/**
+ * A pool deposit, withdrawal or revocation (issue #174): when any movement of
+ * the operation is in pool shares, every movement of it is ignored with the
+ * reason `liquidity pool` and posted against the conversion role. None of them
+ * reaches matching or opens an exception. Returns the ids it decided, or null.
+ */
+async function recognisePoolOperation(
+  tx: StoreTx,
+  movement: Movement,
+  options: ReconcileOptions,
+): Promise<{ ids: string[]; posted: number } | null> {
+  const tenantId = movement.tenantId
+  const group = movement.operationId === null
+    ? [movement]
+    : (await tx.listMovements({ tenantId, account: movement.account })).filter(
+        (m) => m.network === movement.network && m.operationId === movement.operationId,
+      )
+  if (!group.some((m) => isPoolAsset(m.amount.asset))) return null
+  const ids: string[] = []
+  let posted = 0
+  for (const m of group) {
+    if (m.disposition !== 'pending') continue
+    await tx.setDisposition(tenantId, m.id, 'ignored', POOL_REASON)
+    ids.push(m.id)
+    if ((await postMovement(tx, tenantId, m.id, options)) !== null) posted++
+  }
+  return { ids, posted }
+}
+
+async function isAimedAtExpectation(tx: StoreTx, movement: Movement, options: DecideOptions, cache?: ExpectationCache): Promise<boolean> {
+  const candidates = await candidatesFor(tx, movement, cache)
   if (candidates.length === 0) return false
   if (decide(movement, candidates, options).outcome === 'allocate') return true
   const strategies = options.strategies ?? DEFAULT_STRATEGIES
@@ -132,10 +355,11 @@ async function recogniseInternalTransfer(
   tx: StoreTx,
   movement: Movement,
   options: ReconcileOptions,
+  cache?: ExpectationCache,
 ): Promise<number | null> {
-  if (movement.txHash === null || movement.kind !== 'transfer') return null
+  if (movement.txHash === null || movement.kind !== 'transfer' || tradeLeg(movement) !== null) return null
   const tenantId = movement.tenantId
-  if (await isAimedAtExpectation(tx, movement, options)) return null
+  if (await isAimedAtExpectation(tx, movement, options, cache)) return null
   if ((await tx.listAllocations({ tenantId, movementId: movement.id })).length > 0) return null
   if ((await tx.listRefundLinks({ tenantId, movementIds: [movement.id] })).length > 0) return null
   if ((await tx.listInternalTransferLinks({ tenantId, movementIds: [movement.id] })).length > 0) return null
@@ -144,6 +368,7 @@ async function recogniseInternalTransfer(
     (m) =>
       m.id !== movement.id &&
       m.kind === 'transfer' &&
+      tradeLeg(m) === null &&
       (m.disposition === 'pending' || m.disposition === 'exception') &&
       m.network === movement.network &&
       m.account === movement.counterparty &&
@@ -156,7 +381,7 @@ async function recogniseInternalTransfer(
   )
   if (partners.length !== 1) return null
   const partner = partners[0]!
-  if (await isAimedAtExpectation(tx, partner, options)) return null
+  if (await isAimedAtExpectation(tx, partner, options, cache)) return null
   if ((await tx.listAllocations({ tenantId, movementId: partner.id })).length > 0) return null
   if ((await tx.listRefundLinks({ tenantId, movementIds: [partner.id] })).length > 0) return null
   if ((await tx.listInternalTransferLinks({ tenantId, movementIds: [partner.id] })).length > 0) return null
@@ -200,7 +425,10 @@ async function recogniseInternalTransfer(
   for (const id of [movement.id, partner.id]) {
     const open = (await tx.listExceptions({ tenantId, movementId: id })).filter((e) => e.status === 'open')
     for (const exception of open) {
-      await tx.resolveException(tenantId, exception.id, { status: 'dismissed', note: INTERNAL_TRANSFER_REASON })
+      await tx.resolveException(tenantId, exception.id, {
+        status: 'dismissed',
+        note: INTERNAL_TRANSFER_REASON,
+      })
     }
   }
   let posted = 0
@@ -214,18 +442,25 @@ async function reconcileOne(
   tenantId: string,
   id: string,
   options: ReconcileOptions,
-): Promise<{ outcome: Outcome; posted: number }> {
+  cache?: ExpectationCache,
+): Promise<{ outcome: Outcome; posted: number; group?: readonly string[] }> {
+  await cache?.sync(tx)
   const movement = await tx.getMovement(tenantId, id)
   if (movement === null || movement.disposition !== 'pending') return { outcome: 'skipped', posted: 0 }
-  const internal = await recogniseInternalTransfer(tx, movement, options)
+  const pool = await recognisePoolOperation(tx, movement, options)
+  if (pool !== null) return { outcome: 'ignored', posted: pool.posted, group: pool.ids }
+  const internal = await recogniseInternalTransfer(tx, movement, options, cache)
   if (internal !== null) return { outcome: 'ignored', posted: internal }
 
   let extraPostings = 0
   const outcome = await decideOne(tx, tenantId, id, options, () => {
     extraPostings++
-  })
+  }, cache)
   if (outcome === 'skipped') return { outcome, posted: 0 }
-  return { outcome, posted: extraPostings + Number((await postMovement(tx, tenantId, id, options)) !== null) }
+  return {
+    outcome,
+    posted: extraPostings + Number((await postMovement(tx, tenantId, id, options)) !== null),
+  }
 }
 
 async function decideOne(
@@ -234,9 +469,27 @@ async function decideOne(
   id: string,
   options: ReconcileOptions,
   onPost: () => void = () => {},
+  cache?: ExpectationCache,
 ): Promise<Outcome> {
   const movement = await tx.getMovement(tenantId, id)
   if (movement === null || movement.disposition !== 'pending') return 'skipped'
+
+  const trade = tradeLeg(movement)
+  const alreadyAllocated = trade !== null && (await tx.listAllocations({ tenantId, movementId: id })).length > 0
+  if (trade !== null && !alreadyAllocated) {
+    const reason = tradeLegReason(movement)
+    const candidates = await candidatesFor(tx, movement, cache)
+    const decision = { outcome: 'ignore' as const, reason }
+    const decidedAt = new Date()
+    await tx.recordDecision({
+      tenantId,
+      movementId: id,
+      decidedAt,
+      snapshot: snapshotDecision(movement, candidates, decision, options, decidedAt),
+    })
+    await tx.setDisposition(tenantId, id, 'ignored', reason)
+    return 'ignored'
+  }
 
   if (movement.direction === 'debit' && movement.kind === 'transfer' && movement.memo?.type === 'return') {
     return recogniseRefund(
@@ -244,14 +497,14 @@ async function decideOne(
       movement,
       options,
       async (creditId) => {
-        await decideOne(tx, tenantId, creditId, options, onPost)
+        await decideOne(tx, tenantId, creditId, options, onPost, cache)
         if (await postMovement(tx, tenantId, creditId, options)) onPost()
       },
       onPost,
     )
   }
 
-  const candidates = await candidatesFor(tx, movement)
+  const candidates = await candidatesFor(tx, movement, cache)
   const decision = decide(movement, candidates, options)
   const decidedAt = new Date()
   const snapshot = snapshotDecision(movement, candidates, decision, options, decidedAt)
@@ -274,57 +527,73 @@ async function decideOne(
       await tx.setDisposition(tenantId, id, 'exception')
       return decision.code
     case 'allocate': {
-      await tx.allocate({
-        tenantId,
-        movementId: id,
-        expectationId: decision.expectationId,
-        amount: decision.amount,
-        strategy: decision.strategy,
-        score: decision.score,
-      })
-      if (decision.residual === null) {
-        await tx.setDisposition(tenantId, id, 'allocated')
-        return 'allocated'
-      }
-      await tx.openException({
-        tenantId,
-        code: 'OVERPAYMENT',
-        movementId: id,
-        expectationId: decision.expectationId,
-        account: movement.account,
-        amount: decision.residual,
-        detail:
-          `Paid ${movement.amount.toString()}; ${decision.amount.toString()} settled the expectation, ` +
-          `${decision.residual.toString()} is left over.`,
-        evidence: decision.evidence,
-      })
-      await tx.setDisposition(tenantId, id, 'partial')
-      return 'partial'
+      return allocateDecision(tx, movement, decision, snapshot)
     }
   }
 }
 
 export async function reconcile(options: ReconcileOptions): Promise<ReconcileReport> {
   const { store, tenantId } = options
-  const pending = await store.listMovements({ tenantId, disposition: 'pending', limit: options.limit ?? 100 })
+  const pending = await store.listMovements({
+    tenantId,
+    disposition: 'pending',
+    limit: options.limit ?? 100,
+  })
   const counts = { allocated: 0, partial: 0, ignored: 0, skipped: 0 }
   let journalEntries = 0
+  let processed = 0
   const exceptions: Partial<Record<ExceptionCode, number>> = {}
   const errors: { movementId: string; error: Error }[] = []
+  const handledByGroup = new Set<string>()
+
+  const cache = new ExpectationCache(tenantId)
 
   for (const { id } of pending) {
+    if (handledByGroup.has(id)) continue
     try {
-      const { outcome, posted } = await store.transaction((tx) => reconcileOne(tx, tenantId, id, options))
+      let result: { outcome: Outcome; posted: number; group?: readonly string[] }
+      try {
+        result = await store.transaction((tx) => reconcileOne(tx, tenantId, id, options, cache))
+      } catch (err) {
+        if (err instanceof ConstraintError && RETRYABLE_ALLOCATION_CONSTRAINTS.has(err.constraint)) {
+          cache.invalidate()
+          result = await store.transaction((tx) => reconcileOne(tx, tenantId, id, options, cache))
+        } else {
+          throw err
+        }
+      }
+      journalEntries += result.posted
+      if (result.group !== undefined) {
+        // A pool operation decides its other movements too; count each once.
+        for (const other of result.group) if (other !== id) handledByGroup.add(other)
+        counts.ignored += result.group.filter((other) => other !== id).length
+      }
+      if (result.outcome in counts) counts[result.outcome as keyof typeof counts] += 1
+      else exceptions[result.outcome as ExceptionCode] = (exceptions[result.outcome as ExceptionCode] ?? 0) + 1
+    } catch (err) {
+      errors.push({
+        movementId: id,
+        error: err instanceof Error ? err : new Error(String(err)),
+      })
+    }
+  }
+
+  processed += pending.length - counts.skipped - errors.length
+  const legacyTradeIds = await legacyTradeMovementIds(store, tenantId, options.limit ?? 100)
+  for (const id of legacyTradeIds) {
+    try {
+      const posted = await store.transaction((tx) => reclassifyLegacyTrade(tx, tenantId, id, options))
+      if (posted === null) continue
+      counts.ignored++
+      processed++
       journalEntries += posted
-      if (outcome in counts) counts[outcome as keyof typeof counts] += 1
-      else exceptions[outcome as ExceptionCode] = (exceptions[outcome as ExceptionCode] ?? 0) + 1
     } catch (err) {
       errors.push({ movementId: id, error: err instanceof Error ? err : new Error(String(err)) })
     }
   }
 
   return {
-    processed: pending.length - counts.skipped - errors.length,
+    processed,
     ...counts,
     journalEntries,
     exceptions,
@@ -393,4 +662,108 @@ export async function pairInternalTransfers(
     journalEntries,
     errors,
   }
+}
+
+async function allocateDecision(
+  tx: StoreTx, movement: Movement, decision: Extract<ReturnType<typeof decide>, { outcome: 'allocate' }>,
+  snapshot: ReturnType<typeof snapshotDecision>,
+): Promise<'allocated' | 'partial'> {
+  const { tenantId, id } = movement
+  const allocations = decision.allocations ?? [{ expectationId: decision.expectationId, amount: decision.amount }]
+  for (const a of allocations) {
+    await tx.allocate({
+      tenantId,
+      movementId: id,
+      expectationId: a.expectationId,
+      amount: a.amount,
+      strategy: decision.strategy,
+      score: decision.score,
+      decision: snapshot,
+    })
+  }
+  if (decision.residual === null) {
+    await tx.setDisposition(tenantId, id, 'allocated')
+    return 'allocated'
+  }
+  await tx.openException({
+    tenantId,
+    code: 'OVERPAYMENT',
+    movementId: id,
+    expectationId: allocations[allocations.length - 1]?.expectationId ?? decision.expectationId,
+    account: movement.account,
+    amount: decision.residual,
+    detail:
+      `Paid ${movement.amount.toString()}; allocated ${allocations.map((a) => a.amount.toString()).join(' + ')}; ` +
+      `${decision.residual.toString()} is left over.`,
+    evidence: decision.evidence,
+  })
+  await tx.setDisposition(tenantId, id, 'partial')
+  return 'partial'
+}
+
+const retryable = new Set<ExceptionCode>([
+  'UNMATCHED_NO_CANDIDATE', 'UNEXPECTED_CREDIT', 'UNEXPECTED_DEBIT', 'MEMO_MISSING', 'AMBIGUOUS_MATCH',
+])
+
+/** Revisit only unallocated exceptions explained by a new or amended invoice. */
+export async function rematch(options: ReconcileOptions & { all?: boolean }) {
+  const { store, tenantId, limit = 100 } = options
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('limit must be positive')
+  const key = { tenantId, network: 'nostro', source: 'rematch', account: 'invoices' }
+  const { position, latest, pruned } = await store.rematchWindow(key)
+  const report = { scanned: 0, allocated: 0, partial: 0 }
+  if (!options.all && position !== null && position >= latest) return report
+
+  // A private cursor never pins webhook retention. Recover a pruned gap with a full pass.
+  const full = options.all || (position !== null && position < pruned)
+  const changed = new Set<string>()
+  if (!full && position !== null) {
+    let seq = position
+    while (seq < latest) {
+      const events = await store.listEvents({ tenantId, afterSeq: seq, limit })
+      if (!events.length) break
+      for (const event of events) {
+        seq = event.seq
+        if (seq <= latest && (event.type === 'expectation.created' || event.type === 'expectation.amended')) {
+          changed.add(event.subjectId)
+        }
+      }
+    }
+  }
+  let afterSeq = 0
+  while (full || changed.size) {
+    const page = await store.listExceptions({ tenantId, status: 'open', afterSeq, limit })
+    for (const x of page) {
+      afterSeq = x.seq
+      const id = x.movementId
+      if (!id || !retryable.has(x.code)) continue
+      report.scanned++
+      const outcome = await store.transaction(async tx => {
+        const m = await tx.getMovement(tenantId, id)
+        if (!m || m.disposition !== 'exception') return
+        if ((await tx.listAllocations({ tenantId, movementId: id })).length) return
+        const open = await tx.listExceptions({ tenantId, movementId: id, status: 'open' })
+        if (open.length !== 1 || open[0]!.id !== x.id) return
+        const candidates = await candidatesFor(tx, m)
+        const decision = decide(m, candidates, options)
+        if (decision.outcome !== 'allocate' || !decision.identifier) return
+        if (!full && !changed.has(decision.expectationId)) return
+        const decidedAt = new Date()
+        const snapshot = snapshotDecision(m, candidates, decision, options, decidedAt)
+        await tx.recordDecision({ tenantId, movementId: id, decidedAt, snapshot })
+        await tx.resolveException(tenantId, x.id, { status: 'resolved', note: 'Rematched by ' + decision.strategy })
+        const result = await allocateDecision(tx, m, decision, snapshot)
+        await postMovement(tx, tenantId, id, options)
+        return result
+      })
+      if (outcome) report[outcome]++
+    }
+    if (page.length < limit) break
+  }
+  // Advance only after the complete pass. A retry sees already settled movements as ineligible.
+  await store.transaction(async tx => {
+    const current = await tx.getCursor(key)
+    if (current === null || Number(current) < latest) await tx.setCursor(key, String(latest))
+  })
+  return report
 }

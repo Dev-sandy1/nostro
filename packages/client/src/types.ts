@@ -31,6 +31,41 @@ export type Disposition = 'pending' | 'allocated' | 'partial' | 'exception' | 'i
 export type MovementKind = 'transfer' | 'mint' | 'burn' | 'clawback' | 'fee'
 export type ExpectationStatus = 'open' | 'partially_paid' | 'settled' | 'cancelled'
 export type ExceptionStatus = 'open' | 'resolved' | 'dismissed'
+export type WatchedAccountSource = 'config' | 'api' | 'discovered'
+
+export interface WatchedAccountJson extends JsonObject {
+  readonly account: string
+  readonly source: WatchedAccountSource
+  readonly addedAt: string
+  readonly sync: readonly JsonObject[]
+}
+
+export interface WalletLimitJson {
+  readonly id: string
+  readonly account: string
+  readonly asset: string
+  readonly minAmount: string | null
+  readonly maxAmount: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface SetWalletLimitBody {
+  readonly account: string
+  readonly asset: string
+  readonly minAmount?: string | null
+  readonly maxAmount?: string | null
+}
+
+export interface ListWalletLimitsParams {
+  readonly account?: string
+  readonly asset?: string
+}
+
+export interface RemoveWalletLimitParams {
+  readonly account: string
+  readonly asset: string
+}
 
 export interface MemoBody {
   readonly type: 'text' | 'id' | 'hash'
@@ -63,6 +98,10 @@ export interface CreateExpectationBody {
 }
 
 export interface CancelExpectationBody {
+  readonly reason: string
+}
+
+export interface ReverseAllocationBody {
   readonly reason: string
 }
 
@@ -104,6 +143,13 @@ export interface CreateScheduleBody {
   readonly endAt?: string
 }
 
+export interface ReverseJournalEntryBody {
+  readonly reason: string
+  readonly note?: string
+  readonly postedBy?: string
+  readonly effectiveAt?: string
+}
+
 export interface PostJournalEntryBody {
   readonly description: string
   readonly reason: string
@@ -117,6 +163,7 @@ export interface PostJournalEntryBody {
     readonly side: 'debit' | 'credit'
     readonly amount: string
     readonly asset?: string
+    readonly entityId?: string
   }[]
 }
 
@@ -137,12 +184,44 @@ export interface MoveAccountBody {
   readonly effectiveAt?: string
 }
 
+export interface CreateEntityBody {
+  readonly id: string
+  readonly name: string
+}
+
+export interface AssignEntityAccountBody {
+  readonly account: string
+  readonly network?: string
+}
+
+export interface CreateOperatorKeyBody {
+  readonly tenant: string
+  readonly label: string
+  readonly scopes: readonly string[]
+}
+
+export type ExportFormat = 'quickbooks' | 'xero' | 'beancount' | 'ofx'
+
+export interface ExportAccountingBody {
+  readonly from?: string
+  readonly to?: string
+  readonly entityId?: string
+  readonly account?: string
+  readonly asset?: string
+  readonly currency?: string
+  readonly ledger?: string
+  readonly includeUnmatched?: 'true' | 'false'
+  readonly accountMap?: Readonly<Record<string, string>>
+  readonly commodityMap?: Readonly<Record<string, string>>
+}
+
 // ---- Query parameters -----------------------------------------------------
 
 /** Every list query accepts the cursor from the previous page's `next`. */
 export interface PagingParams {
   readonly after?: string | number
   readonly limit?: number
+  readonly order?: 'asc' | 'desc'
 }
 
 export interface ListMovementsParams extends PagingParams {
@@ -155,7 +234,20 @@ export interface ListMovementsParams extends PagingParams {
   readonly fromLedger?: number
   readonly toLedger?: number
   readonly counterparty?: string
+  readonly counterAsset?: string
   readonly kind?: MovementKind
+  readonly asset?: string
+  readonly direction?: Direction
+  readonly amount?: string
+  readonly minAmount?: string
+  readonly maxAmount?: string
+  readonly decimals?: number
+  /** Exact match on the stored memo value, of any memo type (text, id digits, or hash hex). */
+  readonly memo?: string
+}
+
+export interface MovementsCsvParams extends Omit<ListMovementsParams, keyof PagingParams | 'memo'> {
+  readonly includeMemo?: 'true' | 'false'
 }
 
 export interface ReplayDecisionsParams {
@@ -174,6 +266,48 @@ export interface ListSchedulesParams extends PagingParams {
 export interface ListExpectationsParams extends PagingParams {
   readonly status?: string
   readonly account?: string
+  readonly asset?: string
+  readonly direction?: Direction
+  readonly amount?: string
+  readonly minAmount?: string
+  readonly maxAmount?: string
+  readonly decimals?: number
+  readonly dueFrom?: string
+  readonly dueTo?: string
+  readonly overdue?: 'true' | 'false'
+  readonly referencePrefix?: string
+}
+
+export interface ExpectationsCsvParams extends Omit<ListExpectationsParams, keyof PagingParams> {}
+
+export interface ExceptionsCsvParams {
+  readonly status?: ExceptionStatus
+  readonly code?: string
+  readonly movementId?: string
+  readonly expectationId?: string
+}
+
+export interface AllocationsCsvParams {
+  readonly movementId?: string
+  readonly expectationId?: string
+}
+
+export interface ListOpeningsParams {
+  readonly network?: string
+  readonly account?: string
+  readonly limit?: number
+}
+
+export interface ListOperatorKeysParams {
+  readonly tenant?: string
+}
+
+export interface ListAuditParams extends PagingParams {
+  readonly keyId?: string
+  readonly subjectId?: string
+  readonly operationId?: string
+  readonly from?: string
+  readonly to?: string
 }
 
 export interface GetExpectationByReferenceParams {
@@ -201,11 +335,15 @@ export interface JournalCsvParams {
   readonly from?: string
   readonly to?: string
   readonly entityId?: string
+  readonly dimension?: string | readonly string[]
 }
 
 export interface TrialBalanceParams {
   readonly asOf?: string
+  readonly knownAt?: string
   readonly entityId?: string
+  readonly by?: string
+  readonly consolidated?: 'true' | 'false'
 }
 
 export interface AccountLedgerParams {
@@ -213,24 +351,83 @@ export interface AccountLedgerParams {
   readonly asset: string
   readonly from?: string
   readonly to?: string
+  readonly knownAt?: string
   readonly entityId?: string
 }
 
 export interface BalanceSheetParams {
   readonly asOf?: string
+  readonly knownAt?: string
   readonly entityId?: string
+  readonly consolidated?: 'true' | 'false'
+}
+
+export interface IntercompanyParams {
+  readonly asOf?: string
 }
 
 export interface IncomeStatementParams {
   readonly from?: string
   readonly to?: string
+  readonly knownAt?: string
   readonly entityId?: string
+}
+
+export interface AgingReportParams {
+  readonly asOf?: string
+  readonly buckets?: string
+  readonly entityId?: string
+}
+
+export interface ReportChangesParams {
+  readonly asOf?: string
+  readonly knownAt: string
+  readonly knownAtBefore?: string
+  readonly entityId?: string
+}
+
+export interface CheckPeriodParams {
+  readonly through: string
+}
+
+export interface ClosePeriodBody {
+  readonly through: string
+  readonly note?: string
+  readonly acceptOpen?: string
+}
+
+export interface ReopenPeriodBody {
+  readonly reason: string
 }
 
 // ---- Compound responses ---------------------------------------------------
 // These are the server's wire shapes. Their records are JSON, so the CLI (or
 // any caller) can turn them into domain values with the `*FromJson` helpers
 // re-exported from this package.
+
+export interface GetPaymentRequestParams {
+  /** The network the payment will be made on. `testnet` adds `network_passphrase` to the link. */
+  readonly network: 'public' | 'testnet'
+}
+
+/** What a payer needs to settle an expectation. Amounts are exact decimal strings. */
+export interface PaymentRequest {
+  readonly expectationId: string
+  readonly reference: string
+  readonly network: 'public' | 'testnet'
+  /** The G... account to pay. */
+  readonly account: string
+  /** The M... address issued for the expectation, or null without a muxed id. */
+  readonly muxedAddress: string | null
+  /** The memo to send with a payment to `account`; null when none can identify it. */
+  readonly memo: { readonly type: 'text' | 'id' | 'hash' | 'return'; readonly value: string } | null
+  /** What is still owed. */
+  readonly amount: string
+  readonly asset: string
+  /** An unsigned SEP-7 `web+stellar:pay` link; null for a contract token. */
+  readonly uri: string | null
+  readonly warnings: readonly { readonly code: 'no_memo' | 'no_link' | 'expired'; readonly detail: string }[]
+}
 
 export interface ExpectationDetail {
   readonly expectation: ExpectationJson
@@ -244,6 +441,15 @@ export interface MovementDetail {
   readonly journal: JournalEntryJson[]
   readonly refunds: JsonObject[]
   readonly decision: JsonValue | null
+}
+
+export interface SourceRecordJson {
+  readonly network: string
+  readonly kind: 'effect' | 'operation' | 'transaction'
+  readonly id: string
+  readonly digest: string
+  readonly json: JsonValue
+  readonly firstSeenAt: string
 }
 
 export interface ExceptionDetail {
@@ -299,11 +505,38 @@ export interface Round {
   readonly id: string
   readonly state: string
 }
+export interface ConsolidationElimination {
+  readonly account: string
+  readonly asset: string
+  readonly role: 'due_from' | 'due_to'
+  readonly removed: string
+}
 export interface TrialBalanceReport {
   readonly balanced: boolean
+  readonly consolidated?: boolean
+  readonly eliminations?: readonly ConsolidationElimination[]
 }
 export interface BalanceSheetReport {
   readonly balanced: boolean
+  readonly consolidated?: boolean
+  readonly eliminations?: readonly ConsolidationElimination[]
+}
+export interface IntercompanyPairRow {
+  readonly entityA: string
+  readonly entityB: string
+  readonly nameA: string | null
+  readonly nameB: string | null
+  readonly asset: string
+  readonly paidAToB: string
+  readonly paidBToA: string
+  readonly net: string
+  readonly owedBy: string | null
+  readonly agreed: boolean
+}
+export interface IntercompanyReport {
+  readonly asOf: string | null
+  readonly agreed: boolean
+  readonly rows: readonly IntercompanyPairRow[]
 }
 export interface AccountLedgerReport {
   readonly lines: readonly JsonObject[]
@@ -313,4 +546,114 @@ export interface IncomeStatementReport {
 }
 export interface MoveAccountResult {
   readonly moved: number
+}
+export interface JournalPeriodAction {
+  readonly action: 'close' | 'reopen'
+  readonly through: string | null
+  readonly note: string | null
+  readonly reason: string | null
+  readonly acceptedOpen: string | null
+  readonly blockerCounts: Readonly<Record<string, number>>
+  readonly at: string
+}
+export interface PeriodCheckReport {
+  readonly ok: boolean
+  readonly through: string
+  readonly pendingMovements: { readonly count: number; readonly ids: readonly string[] }
+  readonly openExceptions: { readonly count: number; readonly ids: readonly string[] }
+  readonly syncBehind: {
+    readonly count: number
+    readonly accounts: readonly { readonly account: string; readonly reason: 'never_synced' | 'last_success_before' | 'not_caught_up' }[]
+  }
+  readonly unpostedMovements: { readonly count: number; readonly ids: readonly string[] }
+  readonly openMoney: readonly { readonly role: 'unapplied' | 'unexplained'; readonly asset: string; readonly amount: string }[]
+}
+export interface ClosePeriodResult {
+  readonly closed: boolean
+  readonly through: string
+}
+export interface ReopenPeriodResult {
+  readonly reopened: boolean
+  readonly reason: string
+}
+export interface AgingReportResult {
+  readonly asOf: string
+  readonly receivables: JsonObject
+  readonly payables: JsonObject
+  readonly unexplainedMoney: JsonObject
+}
+export interface ReportChangesResult {
+  readonly knownAtBefore: string | null
+  readonly knownAt: string
+  readonly entries: readonly {
+    readonly id: string
+    readonly seq: number
+    readonly kind: string
+    readonly postedAt: string
+    readonly effectiveAt: string
+    readonly description: string
+    readonly movementId: string | null
+    readonly accountEffects: Readonly<Record<string, string>>
+  }[]
+}
+
+export interface EntityRecord {
+  readonly id: string
+  readonly name: string
+  readonly createdAt: string
+}
+
+export interface AccountEntityRecord {
+  readonly tenantId: string
+  readonly network: string
+  readonly account: string
+  readonly entityId: string
+  readonly createdAt: string
+}
+
+export interface AccountOpeningRecord {
+  readonly id: string
+  readonly tenantId: string
+  readonly network: string
+  readonly account: string
+  readonly ledger: number
+  readonly occurredAt: string
+  readonly note: string | null
+  readonly balances: readonly { readonly asset: string; readonly amount: string; readonly lastModifiedLedger: number | null }[]
+  readonly createdAt: string
+}
+
+export interface ApiKeySummaryRecord {
+  readonly id: string
+  readonly tenant: string
+  readonly label: string
+  readonly scopes: readonly string[]
+  readonly createdAt: string
+  readonly revokedAt: string | null
+  readonly lastUsedAt: string | null
+}
+
+export interface ApiKeyCreatedRecord {
+  readonly id: string
+  readonly tenant: string
+  readonly label: string
+  readonly scopes: readonly string[]
+  readonly key: string
+  readonly createdAt: string
+}
+
+export interface ApiWriteAuditRecord {
+  readonly seq: number
+  readonly requestId: string
+  readonly tenantId: string
+  readonly startedAt: string
+  readonly finishedAt: string | null
+  readonly keyId: string
+  readonly keyLabel: string | null
+  readonly method: 'POST' | 'DELETE'
+  readonly operationId: string
+  readonly subjectId: string | null
+  readonly bodySha256: string | null
+  readonly statusCode: number | null
+  readonly problemCode: string | null
 }

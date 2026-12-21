@@ -78,11 +78,15 @@ export async function schedule(options: SchedulerOptions): Promise<ScheduleRepor
   const maxBackoffMs = options.maxBackoffMs ?? 60_000
   const getNow = options.now ?? (() => Date.now())
 
+  // Map each stream state to the source object it runs, so two sources may
+  // share a name (and network) without one hiding the other's cursor stream.
+  const stateSource = new Map<StreamState, MovementSource>()
+
   // Build initial state for every (source, account) pair.
   const states: StreamState[] = []
   for (const source of options.sources) {
     for (const account of options.accounts) {
-      states.push({
+      const state: StreamState = {
         source: source.name,
         network: source.network,
         account,
@@ -95,13 +99,16 @@ export async function schedule(options: SchedulerOptions): Promise<ScheduleRepor
         error: null,
         errorCount: 0,
         nextRunAt: 0,
-      })
+      }
+      states.push(state)
+      stateSource.set(state, source)
     }
   }
 
-  // Map source name → MovementSource for fast lookup inside workers.
+  // Map "network:name" → MovementSource for fast lookup inside workers. Two sources may share a
+  // name on different networks, so the name alone is not a key (#172).
   const sourceMap = new Map<string, MovementSource>()
-  for (const s of options.sources) sourceMap.set(s.name, s)
+  for (const s of options.sources) sourceMap.set(`${s.network}:${s.name}`, s)
 
   /**
    * Pick the next stream that is eligible to run right now: not caught up,
@@ -113,7 +120,7 @@ export async function schedule(options: SchedulerOptions): Promise<ScheduleRepor
     for (const s of states) {
       if (s.caughtUp || s.contended) continue
       if (s.nextRunAt > t) continue
-      if (active.has(`${s.source}:${s.account}`)) continue
+      if (active.has(`${s.network}:${s.source}:${s.account}`)) continue
       if (best === undefined || s.nextRunAt < best.nextRunAt) best = s
     }
     return best
@@ -150,15 +157,15 @@ export async function schedule(options: SchedulerOptions): Promise<ScheduleRepor
       onSlotFree = resolve
     })
 
-  // Keys of streams currently being worked on: "sourceName:account".
+  // Keys of streams currently being worked on: "network:sourceName:account".
   const active = new Set<string>()
 
   async function runOne(state: StreamState): Promise<void> {
-    const key = `${state.source}:${state.account}`
+    const key = `${state.network}:${state.source}:${state.account}`
     active.add(key)
     inFlight += 1
     try {
-      const source = sourceMap.get(`${state.network}:${state.source}`)!
+      const source = stateSource.get(state)!
       const syncOpts: SyncOptions = {
         store: options.store,
         source,

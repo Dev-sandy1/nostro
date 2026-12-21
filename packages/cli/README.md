@@ -12,7 +12,9 @@ npm install -g @nostro-labs/cli
 nostro migrate                                       # create ./nostro.db
 nostro migrate --db mysql://localhost/nostro         # or a MySQL 8 database named in the URL
 nostro sync --account G...                           # ingest every effect and fee Horizon keeps
+nostro sync --account G... --rpc https://soroban-testnet.stellar.org --token C...:7
 nostro expect INV-1042 --account G... --amount 25    # record what you are owed
+nostro accrual on --backfill                         # accrue open expectations for the tenant
 nostro reconcile                                     # decide every pending movement, and post it
 nostro exceptions                                    # what needs a person, and why
 nostro resolve <id> --apply INV-1042 --note "..."    # that payment was for this invoice
@@ -24,19 +26,70 @@ nostro export --output journal.csv                   # the journal, a row per li
 |---|---|
 | `config` | Prints every resolved setting and its source (flag, environment, profile or default), in text or `--json`. |
 | `migrate` | Creates the database, or applies the migrations it is missing. The only command that changes the schema; every other one refuses a database that is not exactly at the version it expects. |
-| `sync` | Ingests effects and fees for each `--account`, until caught up (or one round with `--once`). |
+| `sync` | Ingests effects and fees for each `--account`, plus SEP-41 token events when `--rpc` and `--token` are given, until caught up (or one round with `--once`). |
 | `expect` | Records an expectation: a reference, an account, an amount, and optionally a muxed id, a memo, payers, due and expiry dates. Never rounds an amount. |
+| `accrual` | Turns tenant accrual mode on, off, or reports its status; `on --backfill` posts accruals for open expectations already stored. Turning off does not reverse existing entries. |
 | `import` | Records many expectations from a CSV or JSON Lines file, all or nothing, with `--dry-run` to check first. Re-running is safe. See [Importing expectations](#importing-expectations). |
 | `expectations` | Lists expectations with what has been allocated to each. |
+| `payment-request` | Prints what a customer needs to pay an expectation: the account, the `M...` address if there is one, the memo, the amount still owed and a SEP-7 `web+stellar:pay` link. `--network public\|testnet` is required. See [docs/matching.md](../../docs/matching.md#telling-the-payer-what-to-send). |
 | `reconcile` | Matches pending movements against expectations and posts each decision to the journal. |
+| `movements` | Lists payments and other movements, newest ledger first, and finds one: `--tx <hash>`, `--payer <G...>`, `--memo <value>` (exact, any memo type), `--kind`, `--from`/`--to` (dates; `--to` exclusive), `--from-ledger`/`--to-ledger`, plus disposition, account, asset and amount filters. `--after <seq>` pages in seq order. See [Finding a payment](#finding-a-payment). |
+| `show` | Traces one record: a movement id, a transaction hash, an exception id, an expectation id or reference. A hash with several movements lists them so you can pick an id. |
 | `exceptions` | Lists what reconcile would not decide alone, with the reason (and, in `--json`, the evidence). |
 | `review` | Walks through open exceptions one at a time in a terminal: shows the payment and the candidate invoices, then applies, ignores, closes or skips each, with a note. Needs a terminal; scripts use `resolve`. |
 | `resolve` | Answers an exception: `--apply <reference[=amount]>` (this payment was for that invoice), `--ignore` (not something to reconcile) or `--close`, with a required `--note`. Moves the movement, its exceptions and the journal together. |
 | `post` | Posts to the journal any decision it does not reflect yet, such as one made outside `reconcile`. Idempotent. |
-| `doctor` | Checks invariants I1 and I3 over every record, and with `--attest` I2: each account's recorded movements against its on-chain balance in every asset. Exits 1 if any does not hold. |
-| `export` | Writes the journal as CSV (RFC 4180) or, with `movements`, `expectations`, `exceptions` or `allocations`, those records as CSV. Supports a date range; to stdout, or to `--output`, which it will not overwrite without `--force` and never leaves half-written. |
+| `doctor` | Checks invariants I1 and I3 over every record, including accrual balances when accrual mode is on, and with `--attest` I2: each account's recorded movements against its on-chain balance in every asset. Exits 1 if any does not hold. |
+| `export` | Writes the journal as CSV (RFC 4180), OFX 2.2, QuickBooks, Xero or Beancount, or, with `movements`, `expectations`, `exceptions` or `allocations`, those records as CSV. Supports a date range; to stdout, or to `--output`, which it will not overwrite without `--force` and never leaves half-written. See [Journal exports](#journal-exports). |
 | `keys` | Creates (`keys create --tenant <id> --label <text> --scopes <list>`, printing the key once), lists (`keys list`, never keys) and revokes (`keys revoke <id>`) the API keys `serve` accepts from the store. A revoked key is refused on its next request, with no restart. |
 | `serve` | Runs the HTTP API ([@nostro-labs/server](../server/README.md)). With `--account`s to watch, syncs and reconciles them every `--interval` seconds; with `--webhook-url`, delivers each decision there, signed ([docs/webhooks.md](../../docs/webhooks.md)). Stops cleanly on Ctrl-C or SIGTERM. |
+
+### Journal exports
+
+```sh
+# QuickBooks Online and Xero: one asset per file, rounded to 2 decimals (--decimals to change)
+nostro export --format quickbooks --asset USDC:GA5Z... --account-map qb.json --output qb.csv
+nostro export --format xero --asset native --account-map xero.json --output xero.csv
+# OFX 2.2 bank statement for one wallet and asset
+nostro export --format ofx --account G... --asset USDC:GA5Z... --currency USD \
+  --from 2026-10-01 --to 2026-11-01 --output wallet.ofx
+# Numbered batches to a destination: each entry is exported exactly once
+nostro export --destination books --format beancount --commodity-map assets.json --output batch.beancount
+nostro export --batches --destination books --json      # list them, with line counts, totals and SHA-256
+nostro export --destination books --batch 3 --commodity-map assets.json --output batch-3.beancount
+```
+
+A QuickBooks or Xero export larger than one import file (998 rows for QuickBooks, 300 lines for
+Xero) is split into `qb-1.csv`, `qb-2.csv` and so on, never cutting an entry in two; all files are
+written or none. To stdout, an export that needs more than one file is refused. The account map
+needs only the accounts in the output, and `equity:rounding` if rounding used it. `--destination`
+refuses `--from` and `--to`; its format and `--entity` are fixed by its first batch. `--batch <n>`
+writes a batch again, and exits 1 if it no longer matches the checksum first recorded. Details in
+[docs/journal.md](../../docs/journal.md#export).
+
+### Accounting reports
+
+```sh
+nostro report trial-balance [--as-of <date>] [--entity <id>] [--consolidated]
+nostro report balance-sheet [--as-of <date>] [--entity <id>] [--consolidated]
+nostro report ledger --account <code> --asset <id> [--from <date>] [--to <date>]
+nostro report income [--from <date>] [--to <date>] [--entity <id>]
+nostro report aging [--as-of <date>] [--buckets 30,60,90]
+nostro report intercompany [--as-of <date>]
+nostro report gains --asset <id> [--from <date>] [--to <date>] [--method fifo]
+```
+
+`report intercompany` prints one row per pair of entities and per asset: what the first paid the
+second, what came back, the net, and who owes it. Entity `none` is a normal row; it holds wallets
+that were never assigned an entity. Each pair's two sides must agree: when one leg is missing
+(typically its period was closed, so it posts later) or the amounts differ, the row is marked and
+the command exits 1, so cron and CI notice a one-sided figure instead of trusting it. `--as-of`
+limits the report to legs effective before that instant.
+
+`--consolidated` (trial-balance and balance-sheet) removes the `due_to` and `due_from` amounts that
+match between the tenant's entities, prints what was removed, and keeps anything unmatched visible,
+so the group's books balance without owing itself anything. It is a usage error together with
+`--entity`. All report output is exact: amounts are decimal strings in `--json`.
 
 ### Record CSV exports
 
@@ -54,18 +107,26 @@ for expectations and allocations, and `opened_at` for exceptions. Journal-only o
 exports. Amounts are exact `Money.toString()` strings; `asset` applies to `amount`, `amount_paid`
 and `amount_outstanding` on expectations.
 
-| Export | Columns |
-|---|---|
-| `movements` | `id, seq, external_id, revision, network, source, account, entity_id, direction, kind, amount, asset, counterparty, muxed_id, memo_type, ledger, tx_hash, operation_id, occurred_at, disposition, ignored_reason, created_at`, plus `memo_value` with `--include-memo` |
-| `expectations` | `id, seq, reference, account, direction, amount, asset, amount_paid, amount_outstanding, muxed_id, payers, due_at, expires_at, status, cancel_reason, fingerprint_suffix, metadata, created_at, updated_at` |
-| `exceptions` | `id, seq, code, status, movement_id, expectation_id, account, amount, asset, detail, resolution_note, opened_at, resolved_at` |
-| `allocations` | `id, movement_id, expectation_id, amount, asset, strategy, score, created_at` |
+| Export         | Columns                                                                                                                                                                                                                                                                |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `movements`    | `id, seq, external_id, revision, network, source, account, entity_id, direction, kind, amount, asset, counterparty, muxed_id, memo_type, ledger, tx_hash, operation_id, occurred_at, disposition, ignored_reason, created_at`, plus `memo_value` with `--include-memo` |
+| `expectations` | `id, seq, reference, account, direction, amount, asset, amount_paid, amount_outstanding, muxed_id, payers, due_at, expires_at, status, cancel_reason, fingerprint_suffix, metadata, created_at, updated_at`                                                            |
+| `exceptions`   | `id, seq, code, status, movement_id, expectation_id, account, amount, asset, detail, resolution_note, opened_at, resolved_at`                                                                                                                                          |
+| `allocations`  | `id, movement_id, expectation_id, amount, asset, strategy, score, created_at`                                                                                                                                                                                          |
 
 `payers` and `metadata` are JSON arrays/objects in one cell. Memo text is omitted by default;
 `--include-memo` adds the formula-guarded `memo_value` column, with non-printing control characters
 escaped. Movements, expectations and exceptions page by `afterSeq` in bounded reads. Allocations
 have no `seq` or cursor in the store contract, so that export reads the tenant's allocations in one
 list; it cannot be bounded by a resume point.
+
+`nostro keys create --expires <date|30d> --rate <n>` gives a stored key an end date and its own request
+limit; `nostro keys rotate <id> --overlap <hours>` replaces a key with one of the same tenant, label,
+scopes and rate, prints it once, and lets the old key work for the overlap (default 24 hours) before
+it expires. An expired key gets the same 401 as a wrong one; `nostro keys list` shows it as
+`expired`. `serve --api-rate <n>` limits each key to `n` requests a minute (default 600; `0` turns the
+default off); over the limit is 429 with `Retry-After`. The count is kept in each `serve` process, so
+two processes count separately. (`--rate-limit` is a different thing: Horizon's request budget.)
 
 `serve` accepts keys from the store (`nostro keys create`), and also reads `tenant:key` pairs from
 `NOSTRO_API_KEYS` (comma-separated) or
@@ -90,6 +151,8 @@ rest. Options can also come from the environment:
 | `NOSTRO_ACCOUNTS` | `--account`, comma or space separated |
 | `NOSTRO_NETWORK` | `--network` (`testnet`, the default, or `public`) |
 | `NOSTRO_HORIZON_URL` | `--horizon` |
+| `NOSTRO_RPC_URL` | `--rpc`, the Stellar RPC endpoint for token events |
+| `NOSTRO_TOKENS` | `--token`, comma or space separated `C...:<decimals>` entries |
 | `NOSTRO_PG_SCHEMA` | the PostgreSQL schema to use (default `nostro`) |
 | `NOSTRO_API_KEYS` | `serve`: `tenant:key` pairs, comma separated |
 | `NOSTRO_WEBHOOK_URL` | `serve`: `--webhook-url` |
@@ -185,15 +248,16 @@ With `--json`, a command prints JSON on stdout and nothing else. A failure print
 stderr instead of text:
 
 ```json
-{"error":{"code":"schema_mismatch","message":"..."}}
+{ "error": { "code": "schema_mismatch", "message": "..." } }
 ```
 
 Codes: `usage` (exit 2), `no_database`, `schema_mismatch`, `horizon`, `failed` and `internal` (exit 1).
 Scripts should branch on `code`, not on `message`, which is for people and may change.
 
 Lists take `--after <seq>`, which returns only records after that `seq`. To page through a list, pass
-the `seq` of the last record you received; a page shorter than `--limit` is the last one. `exceptions`
-and `expectations` also take `--jsonl`, one JSON record per line, for streaming. `--json` and `--jsonl`
+the `seq` of the last record you received; a page shorter than `--limit` is the last one. `movements`
+lists the newest ledger first; with `--after` it pages in `seq` order like the other lists. `exceptions`,
+`expectations` and `movements` also take `--jsonl`, one JSON record per line, for streaming. `--json` and `--jsonl`
 cannot be combined.
 
 The shapes are described in `schemas/output.schema.json` (JSON Schema 2020-12, shipped in the package).
@@ -201,6 +265,24 @@ The shapes are described in `schemas/output.schema.json` (JSON Schema 2020-12, s
 What counts as a breaking change: removing or renaming a field, changing an existing field's type, or
 renaming an error code. Adding a field or an error code is not breaking. Breaking changes are listed in
 CHANGELOG.md.
+
+## Finding a payment
+
+A customer says "I paid yesterday, here is the transaction hash":
+
+```sh
+nostro show 3389e9f0f1a65f19736cacf544c2e825313e8447f569233bb8db39aa607c8889   # that transaction
+nostro movements --tx 3389e9f0f1a65f19736cacf544c2e825313e8447f569233bb8db39aa607c8889
+nostro movements --memo INV-1042                     # an exact memo: text, id digits or hash hex
+nostro movements --payer G... --from 2026-10-30 --to 2026-10-31
+```
+
+`show <hash>` prints the one movement of that transaction, or lists them when there are several (a
+payment and its fee, say) and exits 1, so you can run `show <id>` with the one you want. The table
+shows each movement's transaction and, when it was paid to one, the `M...` address. A wrong memo is
+the most common reason a payment is not settled, so `--memo` matches the stored value exactly, of any
+memo type; it does not match part of a memo or a misspelling. Memos are printed escaped, so one
+carrying terminal control characters cannot rewrite the screen.
 
 ## Importing expectations
 
@@ -220,7 +302,12 @@ INV-1043,GABC...,10,,,
 JSON Lines, one object per line with the same names:
 
 ```json
-{"reference":"INV-1042","account":"GABC...","amount":"25","memo_text":"INV-1042"}
+{
+  "reference": "INV-1042",
+  "account": "GABC...",
+  "amount": "25",
+  "memo_text": "INV-1042"
+}
 ```
 
 Re-running a file is safe. A row whose reference is already recorded with the same fields is skipped. A
@@ -239,3 +326,6 @@ still advance the consumer position. With `--exec`, event JSON is sent on stdin 
 `NOSTRO_EVENT_ID` / `NOSTRO_EVENT_TYPE` / `NOSTRO_EVENT_SEQ` are set in the environment; the cursor
 advances only on exit status 0. Delivery is at-least-once; consumers should dedupe on event `id`.
 The `webhook` consumer name is reserved for webhook delivery.
+
+For production operations—upgrades, backups, key rotation, and `doctor` checks—see
+[docs/operations.md](../../docs/operations.md).

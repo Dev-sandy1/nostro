@@ -16,6 +16,7 @@ import type { Store, StoreTx } from '../store/index.js'
 import { NotFoundError } from '../store/index.js'
 import type { PostingPlanOptions } from './lines.js'
 import { planPosting } from './lines.js'
+import { isPoolAsset } from '../money/index.js'
 
 export type PostOptions = PostingPlanOptions
 
@@ -28,6 +29,8 @@ export async function postMovement(
   const period = await tx.lockJournalPeriod(tenantId)
   const movement = await tx.getMovement(tenantId, movementId)
   if (movement === null) throw new NotFoundError('movement', movementId)
+  const operationMovements = movement.operationId === null ? [movement] : await tx.listMovements({ tenantId, account: movement.account })
+  const poolOperation = operationMovements.some(m => m.network === movement.network && m.operationId === movement.operationId && isPoolAsset(m.amount.asset))
   const plan = planPosting(
     movement,
     await tx.listAllocations({ tenantId, movementId }),
@@ -35,6 +38,7 @@ export async function postMovement(
     await tx.listJournalEntries({ tenantId, movementId }),
     {
       ...options,
+      poolOperation,
       refunds: await tx.listRefundLinks({ tenantId, movementIds: [movementId] }),
       transfers: await tx.listInternalTransferLinks({ tenantId, movementIds: [movementId] }),
     },
@@ -70,7 +74,10 @@ export interface PostJournalReport {
   readonly posted: Readonly<Record<JournalEntryKind, number>>
   /** The last movement `seq` examined, or `null` if there was nothing to examine. */
   readonly lastSeq: number | null
-  readonly errors: readonly { readonly movementId: string; readonly error: Error }[]
+  readonly errors: readonly {
+    readonly movementId: string
+    readonly error: Error
+  }[]
 }
 
 export async function postJournal(options: PostJournalOptions): Promise<PostJournalReport> {
@@ -80,7 +87,15 @@ export async function postJournal(options: PostJournalOptions): Promise<PostJour
     ...(options.afterSeq === undefined ? {} : { afterSeq: options.afterSeq }),
     limit: options.limit ?? 500,
   })
-  const posted: Record<JournalEntryKind, number> = { initial: 0, reclass: 0, correction: 0, conversion: 0, manual: 0, opening: 0 }
+  const posted: Record<JournalEntryKind, number> = {
+    initial: 0,
+    reclass: 0,
+    correction: 0,
+    conversion: 0,
+    manual: 0,
+    opening: 0,
+    accrual: 0,
+  }
   const errors: { movementId: string; error: Error }[] = []
   for (const m of movements) {
     if (m.disposition === 'pending') continue
@@ -88,7 +103,10 @@ export async function postJournal(options: PostJournalOptions): Promise<PostJour
       const entry = await store.transaction((tx) => postMovement(tx, tenantId, m.id, options))
       if (entry !== null) posted[entry.kind] += 1
     } catch (err) {
-      errors.push({ movementId: m.id, error: err instanceof Error ? err : new Error(String(err)) })
+      errors.push({
+        movementId: m.id,
+        error: err instanceof Error ? err : new Error(String(err)),
+      })
     }
   }
   return {

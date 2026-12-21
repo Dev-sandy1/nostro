@@ -93,3 +93,93 @@ it('includes future-due receivables in the current aging bucket', async () => {
   expect(report.receivables.items[0]).toMatchObject({bucket:'current'})
   expect(report.receivables.items[0]!.remainingAmount.raw).toBe(100000000n)
 })
+
+it('reconciles an accrual after an expectation amount changes', async () => {
+  const store = new MemoryStore()
+  const original = Money.parse('10', NATIVE)
+  const amended = Money.parse('12', NATIVE)
+  const e = await store.transaction((tx) =>
+    tx.insertExpectation({
+      tenantId,
+      account,
+      reference: 'accrual-amend',
+      amount: original,
+    }),
+  )
+
+  await store.postAccrualExpectation(e.id, tenantId, 'credit', original, e.reference)
+  const next = await store.transaction((tx) =>
+    tx.amendExpectation(tenantId, e.id, { amount: amended }, 'corrected amount'),
+  )
+  await store.postAccrualExpectation(next.id, tenantId, next.direction, next.amount, next.reference)
+
+  const balance = (await store.listJournalEntries({ tenantId }))
+    .flatMap((entry) => entry.lines)
+    .filter((line) => line.role === 'receivable')
+    .reduce((sum, line) => sum + (line.side === 'debit' ? line.amount.raw : -line.amount.raw), 0n)
+  expect(balance).toBe(120_000_000n)
+})
+
+it('keeps accruals aligned with expectation creation, amendment, and cancellation', async () => {
+  const store = new MemoryStore()
+  const original = Money.parse('10', NATIVE)
+  const amended = Money.parse('12', NATIVE)
+  expect(await store.accrualGetMode(tenantId)).toBe(false)
+  await store.transaction((tx) => tx.accrualSetMode(tenantId, true))
+  expect(await store.accrualGetMode(tenantId)).toBe(true)
+
+  const expectation = await store.transaction((tx) =>
+    tx.insertExpectation({
+      tenantId,
+      account,
+      reference: 'accrual-lifecycle',
+      amount: original,
+    }),
+  )
+  const balance = async () =>
+    (
+      await store.listJournalEntries({
+        tenantId,
+        expectationId: expectation.id,
+      })
+    )
+      .flatMap((entry) => entry.lines)
+      .filter((line) => line.role === 'receivable')
+      .reduce((sum, line) => sum + (line.side === 'debit' ? line.amount.raw : -line.amount.raw), 0n)
+
+  expect(await balance()).toBe(100_000_000n)
+  await store.transaction((tx) =>
+    tx.amendExpectation(tenantId, expectation.id, { amount: amended }, 'corrected amount'),
+  )
+  expect(await balance()).toBe(120_000_000n)
+  await store.transaction((tx) => tx.cancelExpectation(tenantId, expectation.id, 'cancelled'))
+  expect(await balance()).toBe(0n)
+  expect(
+    (
+      await store.listJournalEntries({
+        tenantId,
+        expectationId: expectation.id,
+      })
+    ).map((entry) => entry.postingNo),
+  ).toEqual([1, 2, 3])
+
+  await store.transaction((tx) => tx.accrualSetMode(tenantId, false))
+  const inactive = await store.transaction((tx) =>
+    tx.insertExpectation({
+      tenantId,
+      account,
+      reference: 'accrual-off',
+      amount: original,
+    }),
+  )
+  expect(await store.accrualGetMode(tenantId)).toBe(false)
+  expect(await store.listJournalEntries({ tenantId, expectationId: inactive.id })).toEqual([])
+  expect(
+    (
+      await store.listJournalEntries({
+        tenantId,
+        expectationId: expectation.id,
+      })
+    ).map((entry) => entry.postingNo),
+  ).toEqual([1, 2, 3])
+})

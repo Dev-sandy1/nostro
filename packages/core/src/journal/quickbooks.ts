@@ -1,6 +1,7 @@
 import type { JournalEntry } from '../model/index.js'
-import { journalCsvCell, journalCsvRow, journalEntries } from './csv.js'
-import type { JournalCsvOptions } from './csv.js'
+import { journalCsvCell, journalCsvRow, journalExportEntries } from './csv.js'
+import type { LedgerExportOptions } from './ledger-export.js'
+import { computeLineReportingAmounts, formatReportingAmount, validateLedgerExport, visibleLines } from './ledger-export.js'
 
 export const JOURNAL_QUICKBOOKS_COLUMNS = [
   'Journal No.',
@@ -11,40 +12,51 @@ export const JOURNAL_QUICKBOOKS_COLUMNS = [
   'Description',
 ] as const
 
-export interface JournalQuickBooksOptions extends JournalCsvOptions {
-  readonly accountMap: Readonly<Record<string, string>>
+/** Intuit asks for import files of fewer than 1,000 rows; the header is one of them. */
+export const QUICKBOOKS_ROW_LIMIT = 998
+
+/** QuickBooks Online journal numbers (DocNumber) hold at most 21 characters. */
+export const QUICKBOOKS_JOURNAL_NO_LENGTH = 21
+
+export type JournalQuickBooksOptions = LedgerExportOptions
+
+/** A stable, short journal number: the entry's seq, unique within the tenant. */
+export function quickBooksJournalNo(entry: JournalEntry): string {
+  return `N${entry.seq}`
 }
 
-interface ExportSnapshot {
-  readonly throughSeq: number
-}
+async function entryRows(entry: JournalEntry, options: JournalQuickBooksOptions): Promise<string[]> {
+  const inReporting = options.inReportingCurrency === true
 
-async function validate(options: JournalQuickBooksOptions): Promise<ExportSnapshot> {
-  const assets = new Set<string>()
-  let throughSeq = 0
-  for await (const entry of journalEntries(options)) {
-    throughSeq = entry.seq
-    for (const line of entry.lines) {
-      if (options.entityId !== undefined && line.entityId !== options.entityId) continue
-      assets.add(line.amount.asset)
-      const mapped = options.accountMap[line.account]
-      if (!Object.hasOwn(options.accountMap, line.account) || typeof mapped !== 'string' || mapped.trim() === '') {
-        throw new Error(`No QuickBooks account mapping for ${JSON.stringify(line.account)}.`)
-      }
-    }
+  if (inReporting) {
+    const tenantId = options.tenantId
+    const valuation = entry.movementId !== null
+      ? await options.store.getValuation(tenantId, entry.movementId)
+      : null
+
+    const reportingAmounts = computeLineReportingAmounts(entry, options, valuation)
+    const lines = visibleLines(entry, options)
+    return lines.map((line, i) => {
+      const ra = reportingAmounts![i]!
+      const repStr = formatReportingAmount(ra.raw, ra.decimals)
+      // Description: original entry description + original amount/asset
+      const desc = `${entry.description} [${ra.originalStr} ${ra.originalAsset}]`
+      return journalCsvRow([
+        journalCsvCell(quickBooksJournalNo(entry)),
+        journalCsvCell(entry.effectiveAt.toISOString().slice(0, 10)),
+        journalCsvCell(options.accountMap[line.account]!, true),
+        journalCsvCell(line.side === 'debit' ? repStr : null),
+        journalCsvCell(line.side === 'credit' ? repStr : null),
+        journalCsvCell(desc, true),
+      ])
+    })
   }
-  if (assets.size > 1) {
-    throw new Error('QuickBooks export contains multiple assets; export one asset at a time without an exchange rate.')
-  }
-  return { throughSeq }
-}
 
-function entryRows(entry: JournalEntry, accountMap: Readonly<Record<string, string>>, entityId?: string): string[] {
-  return entry.lines.filter((line) => entityId === undefined || line.entityId === entityId).map((line) =>
+  return visibleLines(entry, options).map((line) =>
     journalCsvRow([
-      journalCsvCell(entry.id),
+      journalCsvCell(quickBooksJournalNo(entry)),
       journalCsvCell(entry.effectiveAt.toISOString().slice(0, 10)),
-      journalCsvCell(accountMap[line.account]!, true),
+      journalCsvCell(options.accountMap[line.account]!, true),
       journalCsvCell(line.side === 'debit' ? line.amount.toString() : null),
       journalCsvCell(line.side === 'credit' ? line.amount.toString() : null),
       journalCsvCell(entry.description, true),
@@ -52,11 +64,24 @@ function entryRows(entry: JournalEntry, accountMap: Readonly<Record<string, stri
   )
 }
 
-/** QuickBooks Online journal-entry CSV, one row per journal line. */
+export const QUICKBOOKS_HEADER = journalCsvRow(JOURNAL_QUICKBOOKS_COLUMNS.map((column) => column))
+
+/** Each entry's rows, after the checks; no header. For splitting into files. */
+export async function* journalQuickBooksEntries(options: JournalQuickBooksOptions): AsyncGenerator<{ id: string; rows: string[] }> {
+  const throughSeq = await validateLedgerExport(options, 'QuickBooks')
+  for await (const entry of journalExportEntries({ ...options, throughSeq })) {
+    yield { id: entry.id, rows: await entryRows(entry, options) }
+  }
+}
+
+/** QuickBooks Online journal-entry CSV, one row per journal line, as one file. */
 export async function* journalQuickBooksRows(options: JournalQuickBooksOptions): AsyncGenerator<string> {
-  const snapshot = await validate(options)
-  yield journalCsvRow(JOURNAL_QUICKBOOKS_COLUMNS.map((column) => column))
-  for await (const entry of journalEntries({ ...options, throughSeq: snapshot.throughSeq })) {
-    yield* entryRows(entry, options.accountMap, options.entityId)
+  const entries = journalQuickBooksEntries(options)
+  const first = await entries.next()
+  yield QUICKBOOKS_HEADER
+  if (first.done === true) return
+  for (const row of first.value.rows) yield row
+  for await (const entry of entries) {
+    for (const row of entry.rows) yield row
   }
 }

@@ -1,4 +1,5 @@
 import { COMMON, database, flag, positionals } from '../args.js'
+import { resolve } from 'node:path'
 import type { Command } from '../command.js'
 import { COMMON_HELP } from '../command.js'
 import { json, write } from '../io.js'
@@ -12,11 +13,14 @@ export const migrate: Command = {
 run again, and from several processes at once. No other command changes the schema.
 
 Options:
+  --check              Compare the live schema against a fresh migration without modifying anything
+  --no-backup          Skip the automatic SQLite backup before a migration
 ${COMMON_HELP}`,
-  options: COMMON,
+  options: { ...COMMON, check: { type: 'boolean' }, 'no-backup': { type: 'boolean' } },
   async run(args, io) {
     positionals(args, 0)
-    const opened = await openStore(database(args, io), io, { create: true }, args)
+    const checkOnly = flag(args, 'check')
+    const opened = await openStore(database(args, io), io, { create: !checkOnly }, args)
     try {
       const before = await opened.store.schemaVersion()
       if (before.current > before.latest) {
@@ -26,6 +30,41 @@ ${COMMON_HELP}`,
             `(${before.latest}). Upgrade @nostro-labs/cli; nothing was changed.\n`,
         )
         return 1
+      }
+      if (checkOnly) {
+        if (before.current !== before.latest) {
+          await write(
+            io.stderr,
+            `${opened.label} is at schema version ${before.current}; expected ${before.latest}. Run "nostro migrate".\n`,
+          )
+          return 1
+        }
+        const result = await opened.store.checkSchema()
+        if (flag(args, 'json')) {
+          await write(io.stdout, json({ database: opened.label, version: before.current, ...result }))
+        } else if (result.ok) {
+          await write(io.stdout, `${opened.label} schema is intact (version ${before.current}).\n`)
+        } else {
+          await write(io.stderr, `${opened.label} schema differs from fresh migration (${result.differences.length} difference(s)):\n`)
+          for (const d of result.differences) {
+            const detail =
+              d.status === 'different'
+                ? ` (expected ${d.expected}, got ${d.actual})`
+                : d.expected !== undefined
+                  ? ` (expected ${d.expected})`
+                  : d.actual !== undefined
+                    ? ` (actual ${d.actual})`
+                    : ''
+            await write(io.stderr, `  [${d.status}] ${d.kind} ${d.name}${detail}\n`)
+          }
+        }
+        return result.ok ? 0 : 1
+      }
+      const rawDb = database(args, io)
+      const sqlitePath = rawDb.startsWith('sqlite:') ? rawDb.slice('sqlite:'.length) : rawDb
+      if (!flag(args, 'no-backup') && before.current > 0 && before.current < before.latest && !/^(postgres|postgresql|mysql):\/\//i.test(rawDb)) {
+        const backup = opened.store as unknown as { backup?: (path: string) => Promise<void> }
+        if (backup.backup !== undefined) await backup.backup(resolve(io.cwd, `${sqlitePath}.v${before.current}.bak`))
       }
       await opened.store.migrate()
       const after = await opened.store.schemaVersion()

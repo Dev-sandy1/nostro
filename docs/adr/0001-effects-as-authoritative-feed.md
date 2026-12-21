@@ -23,8 +23,9 @@ A reconciler built on `/payments` under-reports balances and cannot explain the 
 (and `contract_credited` / `contract_debited`) for all of the above.
 
 `/payments?join=transactions` and `/operations?join=transactions` are **enrichment** feeds, supplying
-memo, muxed ids, operation type, and path-payment source asset/amount. They are stitched onto effects
-by `(ledger, transaction_hash, operation_id)`.
+memo, muxed ids, operation type, and path-payment source/destination asset and amount (stored as
+optional `Movement.counterAmount` when asset or amount differs from the movement's own amount, #184).
+They are stitched onto effects by `(ledger, transaction_hash, operation_id)`.
 
 An effect with no matching enrichment record still produces a `Movement`, flagged
 `ENRICHMENT_MISSING`. It is never dropped.

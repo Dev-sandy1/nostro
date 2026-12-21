@@ -7,8 +7,11 @@ export type ProblemCode =
   | 'unauthorized'
   | 'forbidden'
   | 'invalid_request'
+  | 'body_too_large'
+  | 'unsupported_media_type'
   | 'invalid_expectation'
   | 'invalid_resolution'
+  | 'invalid_account'
   | 'resolution_refused'
   | 'not_found'
   | 'reference_taken'
@@ -20,8 +23,19 @@ export type ProblemCode =
   | 'invalid_replay'
   | 'config_managed'
   | 'has_open_expectations'
+  | 'journal_period_has_blockers'
+  | 'journal_period_backwards'
+  | 'journal_period_not_closed'
+  | 'aging_history_pruned'
+  | 'entity_exists'
+  | 'account_assigned'
+  | 'invalid_key'
+  | 'invalid_export'
   | 'internal'
   | 'not_supported'
+  | 'not_payable'
+  | 'expectation_closed'
+  | 'journal_already_reversed'
   | 'too_many_requests'
 
 export interface Problem {
@@ -39,6 +53,8 @@ const TITLES: Readonly<Record<number, string>> = {
   404: 'Not Found',
   409: 'Conflict',
   410: 'Gone',
+  413: 'Content Too Large',
+  415: 'Unsupported Media Type',
   422: 'Unprocessable Content',
   429: 'Too Many Requests',
   500: 'Internal Server Error',
@@ -50,6 +66,8 @@ export class HttpProblem extends Error {
     public readonly status: number,
     public readonly code: ProblemCode,
     detail: string,
+    /** Response headers to send with the problem, e.g. `retry-after` on a 429. */
+    public readonly headers: Readonly<Record<string, string>> = {},
   ) {
     super(detail)
     this.name = 'HttpProblem'

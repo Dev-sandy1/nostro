@@ -11,6 +11,8 @@ interface ExportSnapshot {
   readonly throughSeq: number
   readonly openDates: ReadonlyMap<string, string>
   readonly accounts: ReadonlyMap<string, string>
+  /** Accounts an earlier batch (entries up to `afterSeq`) already opened, with their dates. */
+  readonly opened: ReadonlyMap<string, string>
 }
 
 function beancountAccount(code: string): string {
@@ -23,6 +25,14 @@ function beancountAccount(code: string): string {
     throw new Error(`Account ${JSON.stringify(code)} must start with Assets, Liabilities, Equity, Income or Expenses.`)
   }
   return account
+}
+
+/** A dimension name as a Beancount metadata key: a lowercase letter, then letters, digits, dashes or underscores. */
+function beancountKey(dimension: string): string {
+  if (!/^[a-z][A-Za-z0-9_-]*$/.test(dimension)) {
+    throw new Error(`Dimension ${JSON.stringify(dimension)} cannot be used as a Beancount metadata key.`)
+  }
+  return dimension
 }
 
 function commodityFor(asset: string, commodityMap: Readonly<Record<string, string>>): string {
@@ -63,7 +73,28 @@ async function validate(options: JournalBeancountOptions): Promise<ExportSnapsho
     }
   }
   for (const asset of assets) commodityFor(asset, options.commodityMap)
-  return { throughSeq, openDates, accounts }
+
+  // A later batch opens only accounts no earlier batch opened, and an entry
+  // dated before an account's open date would fail bean-check when joined.
+  const opened = new Map<string, string>()
+  if (options.afterSeq !== undefined) {
+    const { afterSeq: _after, from: _from, to: _to, ...earlier } = options
+    for await (const entry of journalEntries({ ...earlier, throughSeq: options.afterSeq })) {
+      const date = entry.effectiveAt.toISOString().slice(0, 10)
+      for (const line of entry.lines) {
+        if (options.entityId !== undefined && line.entityId !== options.entityId) continue
+        const account = beancountAccount(line.account)
+        if (!opened.has(account) || date < opened.get(account)!) opened.set(account, date)
+      }
+    }
+    for (const [account, date] of openDates) {
+      const openedOn = opened.get(account)
+      if (openedOn !== undefined && date < openedOn) {
+        throw new Error(`An entry on ${date} posts to ${account}, which an earlier batch opened on ${openedOn}; Beancount would refuse it.`)
+      }
+    }
+  }
+  return { throughSeq, openDates, accounts, opened }
 }
 
 const quoted = (text: string): string => JSON.stringify(text)
@@ -74,8 +105,9 @@ function transactionHeader(entry: JournalEntry): string {
 
 /** Beancount ledger text, with validated accounts, per-issuer commodities and open directives. */
 export async function* journalBeancountRows(options: JournalBeancountOptions): AsyncGenerator<string> {
+  for (const dim of options.dimensions ?? []) beancountKey(dim)
   const snapshot = await validate(options)
-  const accountNames = [...snapshot.accounts.keys()].sort()
+  const accountNames = [...snapshot.accounts.keys()].filter((account) => !snapshot.opened.has(account)).sort()
   for (const account of accountNames) {
     yield `${snapshot.openDates.get(account)!} open ${account}\n`
   }
@@ -101,6 +133,10 @@ export async function* journalBeancountRows(options: JournalBeancountOptions): A
       const amount = `${line.side === 'debit' ? '' : '-'}${line.amount.toString()}`
       const commodity = commodityFor(line.amount.asset, options.commodityMap)
       yield `  ${account}  ${amount} ${commodity}\n`
+      for (const dim of options.dimensions ?? []) {
+        const value = (line.dimensions ?? {})[dim]
+        if (value !== undefined && value !== '') yield `    ${beancountKey(dim)}: ${quoted(value)}\n`
+      }
       if (line.expectationId !== null) {
         if (!references.has(line.expectationId)) {
           references.set(line.expectationId, (await store.getExpectation(tenantId, line.expectationId))?.reference ?? null)
