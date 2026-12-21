@@ -21,7 +21,7 @@ import { sync } from '../ingest/index.js'
 import type { AccountOpening, Movement } from '../model/index.js'
 import { signedAmount } from '../model/index.js'
 import type { AssetId } from '../money/index.js'
-import { Money, issuerOf, isPoolAsset } from '../money/index.js'
+import { Money, isContractAsset, isPoolAsset, issuerOf } from '../money/index.js'
 import type { Store } from '../store/index.js'
 
 export interface BalanceLine {
@@ -86,6 +86,7 @@ export interface BalanceCheck {
    *   no supply was read to attest against.
    * `supply_match`: the issuer's signed movements net to minus the outstanding supply.
    * `supply_mismatch`: they do not.
+   * `not_attested`: a contract token whose balance could not be attested (no `--rpc`).
    */
   readonly status: 'match' | 'mismatch' | 'issuer' | 'supply_match' | 'supply_mismatch' | 'not_attested' | 'supply_missing_issue' | 'supply_short'
   readonly reason?: string,
@@ -135,6 +136,10 @@ export function compareBalances(
     checks.push({ account, asset, chain: line.amount, recorded: sum, ledger: line.lastModifiedLedger, outstanding: null, status, ...(legacyPool ? {reason: 'Pool shares were already held before share movements were recorded.'} : {}) })
   }
   for (const [asset, sum] of recorded) {
+    if (isContractAsset(asset)) {
+      checks.push({ account, asset, chain: Money.zero(asset, sum.decimals), recorded: sum, ledger: snapshot.ledger, outstanding: null, status: 'not_attested' })
+      continue
+    }
     const status = issuerOf(asset) === account ? 'issuer' : sum.isZero() ? 'match' : 'mismatch'
     checks.push({ account, asset, chain: Money.zero(asset, sum.decimals), recorded: sum, ledger: snapshot.ledger, outstanding: null, status })
   }
@@ -152,6 +157,8 @@ export interface AttestOptions {
    */
   readonly sources: readonly MovementSource[]
   readonly accounts: readonly string[]
+  /** Optional Soroban RPC reader for contract token balances (`balance(address)`). */
+  readonly tokenBalance?: (account: string, contractId: string) => Promise<bigint>
   /** Comparisons made before a mismatch is reported. Default 3. */
   readonly attempts?: number
   /** Wait between comparisons. Default 6 seconds, about one ledger. */
@@ -175,6 +182,9 @@ export async function attestBalances(options: AttestOptions): Promise<BalanceChe
     }
   }
 
+  const registeredTokens = (await store.listTokenRegistrations({ network: balances.network })).filter(
+    (t) => t.canonicalAsset === null && isContractAsset(t.asset) && t.contractId !== null,
+  )
   // In attestBalances(), read supplies before catching sources up, then use the
 // supply ledger to include only movements at or before that ledger:
 const supplies = balances.supplies === undefined ? [] : await balances.supplies(account)
@@ -237,7 +247,36 @@ for (let attempt = 1; ; attempt++) {
     for (let attempt = 1; ; attempt++) {
       for (const source of sources) await catchUp(store, source, tenantId, account)
       const opening = await store.getAccountOpening(tenantId, balances.network, account)
-      let found = compareBalances(snapshot, await recorded(store, tenantId, balances.network, account), opening)
+      const movements = await recorded(store, tenantId, balances.network, account)
+      let found = compareBalances(snapshot, movements, opening)
+
+      // Ensure registered non-SAC contract tokens are included even with zero recorded movements.
+      const seenAssets = new Set(found.map((c) => c.asset))
+      for (const tok of registeredTokens) {
+        if (seenAssets.has(tok.asset)) continue
+        found.push({
+          account,
+          asset: tok.asset,
+          chain: Money.zero(tok.asset, tok.decimals),
+          recorded: Money.zero(tok.asset, tok.decimals),
+          ledger: snapshot.ledger,
+          outstanding: null,
+          status: 'not_attested',
+        })
+      }
+
+      if (options.tokenBalance !== undefined) {
+        found = await Promise.all(
+          found.map(async (c) => {
+            if (c.status !== 'not_attested' || !isContractAsset(c.asset)) return c
+            const contractId = c.asset.slice('contract:'.length)
+            const raw = await options.tokenBalance!(account, contractId)
+            const chain = Money.fromRaw(raw, c.asset, c.recorded.decimals)
+            const status = c.recorded.equals(chain) ? ('match' as const) : ('mismatch' as const)
+            return { ...c, chain, status }
+          }),
+        )
+      }
 
       // For assets the account issues (no balance line), attest against supply.
       if (balances.supply !== undefined) {

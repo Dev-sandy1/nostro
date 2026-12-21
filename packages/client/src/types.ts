@@ -7,14 +7,29 @@
  */
 import type {
   AllocationJson,
+  ClaimableBalanceJson,
   ExceptionJson,
   ExpectationJson,
   JournalEntryJson,
+  MovementConfirmationJson,
   MovementJson,
+  MovementOriginJson,
   ScheduleJson,
+  TokenRegistrationJson,
 } from '@nostro-labs/nostro/json'
 
-export type { AllocationJson, ExceptionJson, ExpectationJson, JournalEntryJson, MovementJson, ScheduleJson }
+export type {
+  AllocationJson,
+  ClaimableBalanceJson,
+  ExceptionJson,
+  ExpectationJson,
+  JournalEntryJson,
+  MovementConfirmationJson,
+  MovementJson,
+  MovementOriginJson,
+  ScheduleJson,
+  TokenRegistrationJson,
+}
 
 /** Anything a querystring can carry. Arrays are sent as repeated parameters. */
 export type QueryValue = string | number | boolean | readonly (string | number)[] | undefined
@@ -433,6 +448,38 @@ export interface ExpectationDetail {
   readonly allocations: AllocationJson[]
 }
 
+export interface ListClaimableBalancesParams extends PagingParams {
+  readonly account?: string
+  readonly network?: string
+  readonly status?: 'waiting' | 'claimed' | 'gone'
+  readonly all?: 'true' | 'false'
+}
+
+export interface ListTokensParams {
+  readonly network?: string
+  readonly limit?: number
+}
+
+export interface RegisterTokenBody {
+  readonly network: string
+  readonly asset: string
+  readonly decimals: number
+  readonly canonicalAsset?: string
+  readonly contractId?: string
+  readonly symbol?: string
+  readonly name?: string
+}
+
+export interface ClaimableBalanceEntry extends ClaimableBalanceJson {
+  readonly matchingExpectation: {
+    readonly id: string
+    readonly reference: string
+    readonly amount: string
+    readonly asset: string
+    readonly status: ExpectationStatus
+  } | null
+}
+
 export interface MovementDetail {
   readonly movement: MovementJson
   readonly allocations: AllocationJson[]
@@ -440,6 +487,7 @@ export interface MovementDetail {
   readonly journal: JournalEntryJson[]
   readonly refunds: JsonObject[]
   readonly decision: JsonValue | null
+  readonly confirmation: MovementConfirmationJson | null
 }
 
 export interface SourceRecordJson {

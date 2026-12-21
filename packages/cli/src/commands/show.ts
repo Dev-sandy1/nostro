@@ -110,6 +110,22 @@ ${COMMON_HELP}`,
         const amountText = typeof m.amount === 'string' ? `${m.amount} ${assetLabel(m.asset)}` : money(m.amount)
         const occurred = typeof m.occurredAt === 'string' ? m.occurredAt.slice(0, 16).replace('T', ' ') : when(m.occurredAt)
         const memo = m.memo?.type ? (m.memo.type === 'text' ? (m.memo.text ?? m.memo.value ?? '') : (m.memo.type === 'id' ? String(m.memo.id ?? m.memo.value ?? '') : (m.memo.hash ?? m.memo.value ?? ''))) : memoLabel(m.memo)
+        const origin: any = m.origin ?? (found.movement as any).origin ?? null
+        const originLines =
+          origin === null
+            ? []
+            : [
+                `  origin balance ${clean(origin.balanceId ?? '-')}` +
+                  `${origin.creator ? `   creator ${clean(origin.creator)}` : ''}` +
+                  `${origin.memo ? `   memo ${clean(memoLabel(origin.memo))}` : ''}`,
+                ...(origin.txHash != null || origin.ledger != null
+                  ? [`  origin tx ${clean(origin.txHash ?? '-')}${origin.ledger == null ? '' : `   ledger ${origin.ledger}`}`]
+                  : []),
+              ]
+        const confirmLine =
+          detail.confirmation == null
+            ? ''
+            : `Confirmation: ${detail.confirmation.status} by ${clean(detail.confirmation.horizon)} at ${detail.confirmation.checkedAt} (${detail.confirmation.attempts} attempt(s))`
         await write(
           io.stdout,
           lines([
@@ -117,6 +133,8 @@ ${COMMON_HELP}`,
             `  ${m.direction} ${amountText}${m.counterAmount === null ? '' : `   ${m.direction === 'credit' ? 'payer sent' : 'recipient received'} ${money(m.counterAmount)}`}   occurred ${occurred} UTC   ledger ${m.ledger}   ${m.disposition}`,
             `  counterparty ${clean(m.counterparty ?? '-')}   memo ${clean(String(memo || '-'))}`,
             `  account ${clean(m.account)}   transaction ${clean(m.txHash ?? '-')}`,
+            ...originLines,
+            confirmLine,
             section('Allocations', (detail.allocations ?? []).map((a: any) => allocationLine({ expectationId: a.expectationId, strategy: a.strategy, score: a.score ?? null, amountText: typeof a.amount === 'string' ? `${a.amount} ${assetLabel(a.asset)}` : `${a.amount.toString?.() ?? a.amount} ${assetLabel(a.asset ?? a.amount?.asset)}` }))),
             section('Exceptions', (detail.exceptions ?? []).map((x: any) => `${x.code} ${x.status}: ${clean(x.detail)}`)),
             section('Journal', (detail.journal ?? []).map((j: any) => journalLine(j))),

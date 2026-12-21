@@ -73,6 +73,10 @@ function required(field: string, value: unknown): void {
 async function undecided(tx: StoreTx, tenantId: string, id: string): Promise<Movement> {
   const movement = await tx.getMovement(tenantId, id)
   if (movement === null) throw new NotFoundError('movement', id)
+  if (movement.disposition === 'pending') {
+    const open = await tx.listExceptions({ tenantId, movementId: id, status: 'open' })
+    if (open.length > 0) return movement
+  }
   if (movement.disposition !== 'exception' && movement.disposition !== 'partial') {
     throw new ConstraintError('movement_not_open', `movement ${id} is ${movement.disposition}; there is nothing to decide about it`)
   }

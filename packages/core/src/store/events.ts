@@ -12,8 +12,8 @@
  * Every store emits through the builders below, so the payloads are the
  * same whichever store wrote them.
  */
-import type { Allocation, Disposition, ExceptionRecord, Expectation, JournalEntry, Json, Movement } from '../model/index.js'
-import { allocationJson, exceptionJson, expectationJson, journalEntryJson, movementJson } from '../model/index.js'
+import type { Allocation, ClaimableBalance, Disposition, ExceptionRecord, Expectation, JournalEntry, Json, Movement } from '../model/index.js'
+import { allocationJson, claimableBalanceJson, exceptionJson, expectationJson, journalEntryJson, movementJson } from '../model/index.js'
 
 export type EventType =
   | 'movement.decided'
@@ -28,6 +28,7 @@ export type EventType =
   | 'expectation.created'
   | 'movement.recorded'
   | 'journal.posted'
+  | 'claimable_balance.waiting'
 
 export const EVENT_TYPES: readonly EventType[] = [
   'movement.decided',
@@ -42,6 +43,7 @@ export const EVENT_TYPES: readonly EventType[] = [
   'expectation.created',
   'movement.recorded',
   'journal.posted',
+  'claimable_balance.waiting',
 ]
 
 export interface OutboxEvent {
@@ -193,6 +195,16 @@ export function journalPosted(entry: JournalEntry): NewOutboxEvent {
     type: 'journal.posted',
     subjectId: entry.id,
     payload: json({ entry: journalEntryJson(entry) }),
+  }
+}
+
+/** A waiting claimable balance in a shown asset was discovered (#180). */
+export function claimableBalanceWaiting(balance: ClaimableBalance): NewOutboxEvent {
+  return {
+    tenantId: balance.tenantId,
+    type: 'claimable_balance.waiting',
+    subjectId: balance.id,
+    payload: json({ claimableBalance: claimableBalanceJson(balance) }),
   }
 }
 

@@ -32,6 +32,7 @@ from a saved position and picks up where it stopped.
 | `expectation.created` | a new expectation was recorded | `expectation` |
 | `movement.recorded` | a new movement was ingested | `movement` |
 | `journal.posted` | a journal entry was posted | `entry` |
+| `claimable_balance.waiting` | a waiting claimable balance in a shown asset was found | `claimableBalance` |
 
 Existing records get no events after the fact.
 

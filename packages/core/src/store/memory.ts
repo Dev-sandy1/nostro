@@ -20,8 +20,14 @@ import type {
   AccountEntityQuery,
   AccountOpening,
   Allocation,
+  ClaimableBalance,
+  ClaimableBalanceQuery,
+  ClaimableStatus,
+  ConfirmationStatus,
   CursorKey,
   DecisionRecord,
+  MovementConfirmation,
+  MovementOrigin,
   NewDecisionSnapshot,
   Entity,
   EntityQuery,
@@ -37,12 +43,16 @@ import type {
   NewAccountEntity,
   NewAccountOpening,
   NewAllocation,
+  NewClaimableBalance,
   NewDiscoveryRule,
   NewEntity,
   NewInternalTransferLink,
   NewException,
   NewExpectation,
+  NewMovementConfirmation,
   NewSchedule,
+  NewTokenRegistration,
+  TokenRegistration,
   NewJournalEntry,
   NewMovement,
   NewWalletLimit,
@@ -55,6 +65,8 @@ import type {
 } from '../model/index.js'
 import type { SourceRecord, MovementSourceRecord, NetworkPin } from './store.js'
 import {
+  assertValidConfirmationStatus,
+  assertValidNewClaimableBalance,
   assertValidNewJournalEntry,
   assertValidNewAccountEntity,
   ValidationError,
@@ -66,13 +78,18 @@ import {
   assertValidNewException,
   assertValidNewExpectation,
   assertValidNewMovement,
+  assertValidNewToken,
+  ValidationError,
   assertValidNewWalletLimit,
 } from '../model/index.js'
 import type {
   AccountOpeningQuery,
+  ClaimableUpsertResult,
   DecisionQuery,
+  MovementConfirmationQuery,
   RefundLink,
   RefundQuery,
+  TokenQuery,
   ExportBatch,
   NewExportBatch,
   AllocationQuery,
@@ -108,6 +125,7 @@ import {
   sameFacts,
 } from './rules.js'
 import { Money } from '../money/index.js'
+import type { AssetId } from '../money/index.js'
 import { refundParts, refundCoverage } from './refunds.js'
 import { postAccrual } from './accrual.js'
 import { ConstraintError, NotFoundError, TransactionClosedError, movementOrder } from './store.js'
@@ -133,7 +151,7 @@ import type {
   RewindQuery,
 } from './delivery.js'
 import { DELIVERY_ATTEMPT_LIMIT, DELIVERY_ATTEMPT_TTL_MS } from './delivery.js'
-import { allocationReversed, exceptionChanged, expectationAmended, expectationChanged, expectationCreated, journalPosted, movementDecided, movementRecorded } from './events.js'
+import { allocationReversed, claimableBalanceWaiting, exceptionChanged, expectationAmended, expectationChanged, expectationCreated, journalPosted, movementDecided, movementRecorded } from './events.js'
 import { expectationReferenceKeys } from '../matching/reference.js'
 import type { DumpRecord, LoadableStore } from './dump.js'
 import { eventSeqMapper, isOutboxCursor, oldestFirst, verifyLoadedMovements } from './dump.js'
@@ -200,6 +218,13 @@ interface State {
   readonly journalByMovement: Map<string, readonly string[]>
   readonly refunds: Map<string, RefundLink>
   readonly valuations: Map<string, MovementValuation>
+  /** (network, asset) → the registered token (#178). */
+  readonly tokens: Map<string, TokenRegistration>
+  claimableSeq: number
+  /** (tenant, network, balanceId) → the waiting balance (#180). */
+  readonly claimables: Map<string, ClaimableBalance>
+  /** (tenant, movementId) → what a second Horizon said (#182). */
+  readonly confirmations: Map<string, MovementConfirmation>
   periodActions: readonly {
     readonly tenantId: string
     readonly action: 'close' | 'reopen'
@@ -261,6 +286,10 @@ function emptyState(): State {
     periodActions: [],
     refunds: new Map(),
     valuations: new Map(),
+    tokens: new Map(),
+    claimableSeq: 0,
+    claimables: new Map(),
+    confirmations: new Map(),
     webhookRetryStates: new Map(),
     parkedEvents: new Map(),
     idempotencyKeys: new Map(),
@@ -311,6 +340,10 @@ function cloneState(s: State): State {
     periodActions: [...s.periodActions],
     refunds: new Map(s.refunds),
     valuations: new Map(s.valuations),
+    tokens: new Map(s.tokens),
+    claimableSeq: s.claimableSeq,
+    claimables: new Map(s.claimables),
+    confirmations: new Map(s.confirmations),
     webhookRetryStates: new Map(s.webhookRetryStates),
     parkedEvents: new Map(s.parkedEvents),
     idempotencyKeys: new Map(s.idempotencyKeys),
@@ -318,6 +351,10 @@ function cloneState(s: State): State {
 }
 
 const key = (...parts: readonly string[]): string => JSON.stringify(parts)
+const tokenKey = (t: Pick<TokenRegistration, 'network' | 'asset'>) => key(t.network, t.asset)
+const claimableKey = (c: Pick<ClaimableBalance, 'tenantId' | 'network' | 'balanceId'>) =>
+  key(c.tenantId, c.network, c.balanceId)
+const confirmationKey = (tenantId: string, movementId: string) => key(tenantId, movementId)
 
 function matchesAmountRange(
   value: Money,
@@ -350,6 +387,19 @@ const accountEntityKey = (a: Pick<AccountEntity, 'tenantId' | 'network' | 'accou
 const internalTransferKey = (l: Pick<InternalTransferLink, 'tenantId' | 'network' | 'txHash' | 'movementIds'>) =>
   key(l.tenantId, l.network, l.txHash, [...l.movementIds].sort().join(':'))
 const copyDate = (d: Date): Date => new Date(d.getTime())
+
+/** An origin as every store keeps it: frozen, its memo stored like any memo. */
+function storedOrigin(origin: MovementOrigin | null): MovementOrigin | null {
+  return origin === null
+    ? null
+    : Object.freeze({
+        balanceId: origin.balanceId,
+        creator: origin.creator,
+        memo: origin.memo == null ? null : Object.freeze(storedMemo(origin.memo)),
+        txHash: origin.txHash,
+        ledger: origin.ledger,
+      })
+}
 const copyOpeningBalance = (b: OpeningBalance): OpeningBalance => Object.freeze({ amount: b.amount, lastModifiedLedger: b.lastModifiedLedger })
 
 const memoIndexKey = (tenantId: string, memo: { readonly type: string; readonly value: string | bigint }) =>
@@ -406,6 +456,79 @@ abstract class MemoryReader implements StoreReader {
     this.check()
     const m = this.snapshot().movements.get(id)
     return m !== undefined && m.tenantId === tenantId ? m : null
+  }
+
+  async findMovementByOriginBalance(tenantId: string, network: string, balanceId: string): Promise<Movement | null> {
+    this.check()
+    let found: Movement | null = null
+    for (const m of this.snapshot().movements.values()) {
+      if (m.tenantId !== tenantId || m.network !== network) continue
+      if (m.direction !== 'credit' || m.origin?.balanceId !== balanceId) continue
+      if (found === null || m.seq < found.seq) found = m
+    }
+    return found
+  }
+
+  async getTokenRegistration(network: string, asset: AssetId): Promise<TokenRegistration | null> {
+    this.check()
+    return this.snapshot().tokens.get(tokenKey({ network, asset })) ?? null
+  }
+
+  async listTokenRegistrations(q: TokenQuery): Promise<TokenRegistration[]> {
+    this.check()
+    const out = [...this.snapshot().tokens.values()]
+      .filter((t) => q.network === undefined || t.network === q.network)
+      .sort((a, b) => (a.network < b.network ? -1 : a.network > b.network ? 1 : a.asset < b.asset ? -1 : 1))
+    return q.limit === undefined ? out : out.slice(0, q.limit)
+  }
+
+  async getClaimableBalance(tenantId: string, network: string, balanceId: string): Promise<ClaimableBalance | null> {
+    this.check()
+    return (
+      this.snapshot().claimables.get(claimableKey({ tenantId, network, balanceId })) ?? null
+    )
+  }
+
+  async listClaimableBalances(q: ClaimableBalanceQuery): Promise<ClaimableBalance[]> {
+    this.check()
+    const out: ClaimableBalance[] = []
+    for (const c of this.snapshot().claimables.values()) {
+      if (c.tenantId !== q.tenantId) continue
+      if (q.network !== undefined && c.network !== q.network) continue
+      if (q.account !== undefined && c.account !== q.account) continue
+      if (q.asset !== undefined && c.asset !== q.asset) continue
+      if (q.status !== undefined && !q.status.includes(c.status)) continue
+      if (q.afterSeq !== undefined && c.seq <= q.afterSeq) continue
+      out.push(c)
+    }
+    out.sort((a, b) => a.seq - b.seq)
+    return q.limit === undefined ? out : out.slice(0, q.limit)
+  }
+
+  async getMovementConfirmation(tenantId: string, movementId: string): Promise<MovementConfirmation | null> {
+    this.check()
+    return this.snapshot().confirmations.get(confirmationKey(tenantId, movementId)) ?? null
+  }
+
+  async listMovementConfirmations(q: MovementConfirmationQuery): Promise<MovementConfirmation[]> {
+    this.check()
+    if (q.movementIds?.length === 0) return []
+    const movementIds = q.movementIds === undefined ? null : new Set(q.movementIds)
+    const state = this.snapshot()
+    const out: MovementConfirmation[] = []
+    for (const c of state.confirmations.values()) {
+      if (c.tenantId !== q.tenantId) continue
+      if (movementIds !== null && !movementIds.has(c.movementId)) continue
+      if (q.status !== undefined && !q.status.includes(c.status)) continue
+      if (q.firstAttemptBefore !== undefined && c.firstAttemptAt.getTime() >= q.firstAttemptBefore.getTime()) continue
+      if (q.network !== undefined) {
+        const m = state.movements.get(c.movementId)
+        if (m === undefined || m.network !== q.network) continue
+      }
+      out.push(c)
+    }
+    out.sort((a, b) => a.firstAttemptAt.getTime() - b.firstAttemptAt.getTime() || (a.movementId < b.movementId ? -1 : 1))
+    return q.limit === undefined ? out : out.slice(0, q.limit)
   }
 
   async getNetwork(label: string): Promise<NetworkPin | null> {
@@ -1219,6 +1342,7 @@ class MemoryTx extends MemoryReader implements StoreTx {
         counterparty: n.counterparty ?? null,
         muxedId: n.muxedId ?? null,
         memo: n.memo == null ? null : Object.freeze(storedMemo(n.memo)),
+        origin: storedOrigin(n.origin ?? null),
         ledger: n.ledger,
         txHash: n.txHash ?? null,
         operationId: n.operationId ?? null,
@@ -1247,6 +1371,135 @@ class MemoryTx extends MemoryReader implements StoreTx {
       this.emit(movementRecorded(movement))
     }
     return { inserted, duplicates, conflicts }
+  }
+
+  async upsertTokenRegistration(n: NewTokenRegistration): Promise<TokenRegistration> {
+    this.check()
+    assertValidNewToken(n)
+    const k = tokenKey(n)
+    const existing = this.draft.tokens.get(k)
+    const at = this.now()
+    if (existing === undefined) {
+      const record: TokenRegistration = Object.freeze({
+        network: n.network,
+        asset: n.asset,
+        canonicalAsset: n.canonicalAsset ?? null,
+        contractId: n.contractId ?? null,
+        decimals: n.decimals,
+        symbol: n.symbol ?? null,
+        name: n.name ?? null,
+        createdAt: at,
+        updatedAt: at,
+      })
+      this.draft.tokens.set(k, record)
+      return record
+    }
+    // The first registration fixes decimals and the canonical asset for good.
+    const record: TokenRegistration = Object.freeze({
+      ...existing,
+      contractId: n.contractId ?? existing.contractId,
+      symbol: n.symbol ?? existing.symbol,
+      name: n.name ?? existing.name,
+      updatedAt: at,
+    })
+    this.draft.tokens.set(k, record)
+    return record
+  }
+
+  async upsertClaimableBalance(
+    n: NewClaimableBalance,
+    options?: { readonly announce?: boolean },
+  ): Promise<ClaimableUpsertResult> {
+    this.check()
+    assertValidNewClaimableBalance(n)
+    const k = claimableKey({ tenantId: n.tenantId, network: n.network, balanceId: n.balanceId })
+    const at = this.now()
+    const existing = this.draft.claimables.get(k)
+    if (existing !== undefined && existing.status !== 'waiting') {
+      // A balance that left `waiting` is never reopened.
+      return { record: existing, announced: false }
+    }
+    if (existing === undefined) {
+      const record: ClaimableBalance = Object.freeze({
+        id: this.ids(),
+        tenantId: n.tenantId,
+        seq: ++this.draft.claimableSeq,
+        network: n.network,
+        account: n.account,
+        balanceId: n.balanceId,
+        asset: n.asset,
+        amount: n.amount,
+        creator: n.creator ?? null,
+        memo: n.memo == null ? null : Object.freeze(storedMemo(n.memo)),
+        txHash: n.txHash ?? null,
+        ledger: n.ledger ?? null,
+        claimableFrom: n.claimableFrom ?? null,
+        claimableUntil: n.claimableUntil ?? null,
+        conditions: n.conditions ?? null,
+        status: n.status ?? 'waiting',
+        createdAt: at,
+        updatedAt: at,
+      })
+      this.draft.claimables.set(k, record)
+      const announced = options?.announce === true && record.status === 'waiting'
+      if (announced) this.emit(claimableBalanceWaiting(record))
+      return { record, announced }
+    }
+    const record: ClaimableBalance = Object.freeze({
+      ...existing,
+      amount: n.amount,
+      creator: n.creator ?? existing.creator,
+      memo: n.memo === undefined ? existing.memo : n.memo == null ? null : Object.freeze(storedMemo(n.memo)),
+      txHash: n.txHash ?? existing.txHash,
+      ledger: n.ledger ?? existing.ledger,
+      claimableFrom: n.claimableFrom ?? null,
+      claimableUntil: n.claimableUntil ?? null,
+      conditions: n.conditions ?? null,
+      updatedAt: at,
+    })
+    this.draft.claimables.set(k, record)
+    return { record, announced: false }
+  }
+
+  async setClaimableBalanceStatus(
+    tenantId: string,
+    network: string,
+    balanceId: string,
+    status: ClaimableStatus,
+  ): Promise<ClaimableBalance> {
+    this.check()
+    const k = claimableKey({ tenantId, network, balanceId })
+    const existing = this.draft.claimables.get(k)
+    if (existing === undefined) throw new NotFoundError('claimable_balance', balanceId)
+    if (existing.status === status) return existing
+    const record: ClaimableBalance = Object.freeze({
+      ...existing,
+      status,
+      updatedAt: this.now(),
+    })
+    this.draft.claimables.set(k, record)
+    return record
+  }
+
+  async recordMovementConfirmation(n: NewMovementConfirmation): Promise<MovementConfirmation> {
+    this.check()
+    assertValidConfirmationStatus(n.status)
+    this.movement(n.tenantId, n.movementId)
+    const checkedAt = n.checkedAt ?? this.now()
+    const k = confirmationKey(n.tenantId, n.movementId)
+    const existing = this.draft.confirmations.get(k)
+    const record: MovementConfirmation = Object.freeze({
+      tenantId: n.tenantId,
+      movementId: n.movementId,
+      status: n.status,
+      horizon: n.horizon,
+      checkedAt,
+      firstAttemptAt: existing === undefined ? checkedAt : existing.firstAttemptAt,
+      attempts: (existing?.attempts ?? 0) + 1,
+      evidence: n.evidence ?? null,
+    })
+    this.draft.confirmations.set(k, record)
+    return record
   }
 
   async setDisposition(

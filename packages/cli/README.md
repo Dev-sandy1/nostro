@@ -26,7 +26,9 @@ nostro export --output journal.csv                   # the journal, a row per li
 |---|---|
 | `config` | Prints every resolved setting and its source (flag, environment, profile or default), in text or `--json`. |
 | `migrate` | Creates the database, or applies the migrations it is missing. The only command that changes the schema; every other one refuses a database that is not exactly at the version it expects. |
-| `sync` | Ingests effects and fees for each `--account`, plus SEP-41 token events when `--rpc` and `--token` are given, until caught up (or one round with `--once`). |
+| `sync` | Ingests effects and fees for each `--account`, plus SEP-41 token events when `--rpc` and `--token` are given, until caught up (or one round with `--once`), and refreshes waiting claimable balances at most every 10 minutes per account. |
+| `token` | Registers Stellar Asset Contracts and SEP-41 contract tokens (`token add <C...\|CODE:ISSUER>`, `token list`), reading `decimals`, `symbol`, and `name` over Soroban RPC via unsigned `simulateTransaction`. |
+| `claimable` | Lists waiting claimable balances alongside any open invoice matching their memo (`--all` shows non-relevant/spam assets too). |
 | `expect` | Records an expectation: a reference, an account, an amount, and optionally a muxed id, a memo, payers, due and expiry dates. Never rounds an amount. |
 | `accrual` | Turns tenant accrual mode on, off, or reports its status; `on --backfill` posts accruals for open expectations already stored. Turning off does not reverse existing entries. |
 | `import` | Records many expectations from a CSV or JSON Lines file, all or nothing, with `--dry-run` to check first. Re-running is safe. See [Importing expectations](#importing-expectations). |
@@ -109,7 +111,7 @@ and `amount_outstanding` on expectations.
 
 | Export         | Columns                                                                                                                                                                                                                                                                |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `movements`    | `id, seq, external_id, revision, network, source, account, entity_id, direction, kind, amount, asset, counterparty, muxed_id, memo_type, ledger, tx_hash, operation_id, occurred_at, disposition, ignored_reason, created_at`, plus `memo_value` with `--include-memo` |
+| `movements`    | `id, seq, external_id, revision, network, source, account, entity_id, direction, kind, amount, asset, counterparty, muxed_id, memo_type, origin_balance_id, origin_creator, origin_memo_type, origin_tx_hash, origin_ledger, ledger, tx_hash, operation_id, occurred_at, disposition, ignored_reason, created_at`, plus `memo_value` and `origin_memo_value` with `--include-memo` |
 | `expectations` | `id, seq, reference, account, direction, amount, asset, amount_paid, amount_outstanding, muxed_id, payers, due_at, expires_at, status, cancel_reason, fingerprint_suffix, metadata, created_at, updated_at`                                                            |
 | `exceptions`   | `id, seq, code, status, movement_id, expectation_id, account, amount, asset, detail, resolution_note, opened_at, resolved_at`                                                                                                                                          |
 | `allocations`  | `id, movement_id, expectation_id, amount, asset, strategy, score, created_at`                                                                                                                                                                                          |

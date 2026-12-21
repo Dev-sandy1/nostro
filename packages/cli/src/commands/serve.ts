@@ -2,13 +2,27 @@ import { rematch } from '@nostro-labs/nostro'
 import { readFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { resolve } from 'node:path'
-import type { HorizonClient, HorizonRateLimit, MovementSource, Store } from '@nostro-labs/nostro'
-import { DEFAULT_DISCOVERY_INTERVAL_SECONDS, DEFAULT_WALLET_CHECK_INTERVAL_SECONDS, StreamWatcher, checkAllWallets, deliverUntilDone, discoverAllRules, generateExpectations, sweepExpectations } from '@nostro-labs/nostro'
+import type { ConfirmAboveRule, HorizonRateLimit, MovementConfirmer, MovementSource, Store } from '@nostro-labs/nostro'
+import {
+  DEFAULT_DISCOVERY_INTERVAL_SECONDS,
+  DEFAULT_WALLET_CHECK_INTERVAL_SECONDS,
+  HorizonClient,
+  HorizonMovementConfirmer,
+  StreamWatcher,
+  assertIndependentHorizons,
+  checkAllWallets,
+  deliverUntilDone,
+  discoverAllRules,
+  generateExpectations,
+  parseConfirmAbove,
+  refreshClaimableBalances,
+  sweepExpectations,
+} from '@nostro-labs/nostro'
 import type { KeyGrant, RoundSummary, Scope } from '@nostro-labs/server'
 import { SCOPES, apiKeys, createServer, firstOf, storedKeys } from '@nostro-labs/server'
 import type { StoredKeys } from '@nostro-labs/server'
 import type { Args, Network } from '../args.js'
-import { CliError, NETWORK, RATE_LIMIT, RPC, UsageError, database, flag, integer, positionals, rateLimit, string } from '../args.js'
+import { CliError, NETWORK, RATE_LIMIT, RPC, UsageError, database, flag, integer, positionals, rateLimit, string, strings } from '../args.js'
 import { numberSetting, stringSetting } from '../config.js'
 import type { Command } from '../command.js'
 import { NETWORK_HELP, RATE_LIMIT_HELP, RPC_HELP, horizonClient, movementSources } from '../command.js'
@@ -150,6 +164,8 @@ Options:
   --keep-source-records Retain raw Horizon inputs (about 320 MB per 100,000 movements)
   --webhook-url <url> Deliver events here (env NOSTRO_WEBHOOK_URL); the secret comes only from
                       NOSTRO_WEBHOOK_SECRET
+  --confirm-horizon <url>      Second Horizon to confirm large credits before settling
+  --confirm-above <asset=amt>  Threshold per asset (repeatable)
 ${NETWORK_HELP}
 ${RPC_HELP}
 ${RATE_LIMIT_HELP}
@@ -182,6 +198,8 @@ SSE accelerator (--sse):
     sse: { type: 'boolean' },
     'keep-source-records': { type: 'boolean' },
     'webhook-url': { type: 'string' },
+    'confirm-horizon': { type: 'string' },
+    'confirm-above': { type: 'string', multiple: true },
   },
   async run(args, io) {
     positionals(args, 0)
@@ -206,6 +224,36 @@ SSE accelerator (--sse):
     const keepSourceRecords = flag(args, 'keep-source-records')
     const plans = tenantPlans(args, io)
     const rate = rateLimit(args)
+    const confirmUrl = string(args, 'confirm-horizon')
+    const confirmSpecs = strings(args, 'confirm-above')
+    if (confirmUrl !== undefined && confirmSpecs.length === 0) {
+      throw new UsageError('--confirm-horizon requires at least one --confirm-above <asset>=<amount>.')
+    }
+    if (confirmUrl === undefined && confirmSpecs.length > 0) {
+      throw new UsageError('--confirm-above requires --confirm-horizon <url>.')
+    }
+    let confirmAbove: readonly ConfirmAboveRule[] = []
+    let confirmClient: HorizonClient | undefined
+    if (confirmUrl !== undefined) {
+      try {
+        confirmAbove = parseConfirmAbove(confirmSpecs)
+      } catch (err) {
+        throw new UsageError((err as Error).message)
+      }
+      confirmClient = new HorizonClient({
+        url: confirmUrl,
+        ...(io.fetch === undefined ? {} : { fetch: io.fetch }),
+        ...(rate === undefined ? {} : { rateLimit: rate }),
+      })
+      for (const plan of plans) {
+        if (plan.network === null) continue
+        try {
+          await assertIndependentHorizons(horizonClient(plan.network, io, rate), confirmClient)
+        } catch (err) {
+          throw new UsageError((err as Error).message)
+        }
+      }
+    }
 
     const opened = await openStore(database(args, io), io, { create: false }, args)
     const { store } = opened
@@ -246,7 +294,7 @@ SSE accelerator (--sse):
         await write(io.stdout, 'No accounts to watch and no webhook: serving the API only.\n')
         await stopped(io.signal)
       } else {
-        await runTenants({ store, plans, interval, deliveryInterval, concurrency, shutdownTimeout, useSse, keepSourceRecords, rate, roundManager, io, args })
+        await runTenants({ store, plans, interval, deliveryInterval, concurrency, shutdownTimeout, useSse, keepSourceRecords, rate, roundManager, io, args, ...(confirmClient === undefined ? {} : { confirmClient, confirmAbove }) })
       }
       await app.close()
       await write(io.stdout, 'Stopped.\n')
@@ -272,6 +320,8 @@ interface RunOptions {
   readonly roundManager: RoundManager
   readonly io: Io
   readonly args: Args
+  readonly confirmClient?: HorizonClient
+  readonly confirmAbove?: readonly ConfirmAboveRule[]
 }
 
 /** One log line, with the tenant it is about, so an operator can tell which one a line is about. */
@@ -342,7 +392,23 @@ async function runTenants(o: RunOptions): Promise<void> {
             if (plan.network === null) {
               await sweepExpectations({ store, tenantId: id })
             } else {
-              summary = await syncRound(store, plan, plan.network, horizonFor(plan.network).sources, io, activeRound?.account, o.keepSourceRecords)
+              summary = await syncRound(
+                store,
+                plan,
+                plan.network,
+                horizonFor(plan.network).client,
+                horizonFor(plan.network).sources,
+                io,
+                activeRound?.account,
+                o.keepSourceRecords,
+                o.confirmClient === undefined || o.confirmAbove === undefined
+                  ? undefined
+                  : {
+                      confirmer: new HorizonMovementConfirmer({ client: o.confirmClient, network: plan.network.name }),
+                      confirmAbove: o.confirmAbove,
+                      network: plan.network.name,
+                    },
+              )
             }
             o.roundManager.onRoundDone(id, summary)
             // New events are delivered now, not at the next delivery round.
@@ -429,17 +495,22 @@ async function syncRound(
   store: Store,
   plan: TenantPlan,
   net: Network,
+  client: HorizonClient,
   sources: readonly MovementSource[],
   io: Io,
   targetAccount?: string | null,
   keepSourceRecords = false,
+  confirm?: { readonly confirmer: MovementConfirmer; readonly confirmAbove: readonly ConfirmAboveRule[]; readonly network: string },
 ): Promise<RoundSummary> {
   const id = plan.id
   const watched = (await store.listWatchedAccounts(id)).map((w) => w.account)
   const accounts = targetAccount ? [targetAccount] : watched
   const streams = accounts.length === 0 ? [] : await syncAll({ store, tenantId: id, accounts, sources: [...sources], sourceRecords: keepSourceRecords })
   if (streams.length > 0) await recordSync(store, id, net, streams)
-  const totals = await reconcileAll(store, id, 100)
+  for (const account of accounts) {
+    await refreshClaimableBalances({ store, tenantId: id, network: net.name, account, client })
+  }
+  const totals = await reconcileAll(store, id, 100, undefined, confirm)
   const retried = await rematch({ store, tenantId: id, limit: 100 })
   if (retried.allocated + retried.partial) await line(io.stdout, id, 'Rematched ' + (retried.allocated + retried.partial) + ' movement(s).')
   const inserted = streams.reduce((n, s) => n + s.inserted, 0)

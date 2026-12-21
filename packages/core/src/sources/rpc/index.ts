@@ -4,3 +4,4 @@ export { ScValDecodeError, decodeAmount, decodeScVal, decodeTopic, decodeTopics,
 export type { DecodedScVal } from './scval.js'
 export { RpcTokenEventsSource } from './token-events-source.js'
 export type { TokenConfig, RpcSourceContext, FetchMovementsResult, RpcTokenEventsSourceOptions } from './token-events-source.js'
+export * from './token-metadata.js'

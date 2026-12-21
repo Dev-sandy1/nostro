@@ -165,6 +165,7 @@ const EVENT_TYPES = list([
   'expectation.created',
   'movement.recorded',
   'journal.posted',
+  'claimable_balance.waiting',
 ])
 const EXCEPTION_CODES = list([
   'UNMATCHED_NO_CANDIDATE',

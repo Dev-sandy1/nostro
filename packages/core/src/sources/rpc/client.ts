@@ -66,6 +66,11 @@ export interface GetHealthResult {
   ledgerRetentionWindow: number
 }
 
+export interface SimulateTransactionResult {
+  readonly results?: readonly { readonly xdr?: string }[]
+  readonly error?: string
+}
+
 export interface StellarRpcClientOptions {
   /** JSON-RPC endpoint URL. */
   url: string
@@ -106,6 +111,14 @@ export class StellarRpcClient implements StellarRpcLike {
 
   async getHealth(): Promise<GetHealthResult> {
     return this.call<GetHealthResult>('getHealth', {})
+  }
+
+  /** Simulate an unsigned transaction envelope; reads cost no fee and no signature (#178). */
+  async simulateTransaction(params: {
+    transaction: string
+    resourceConfig?: unknown
+  }): Promise<SimulateTransactionResult> {
+    return this.call<SimulateTransactionResult>('simulateTransaction', params)
   }
 
   async getEvents(params: GetEventsParams): Promise<GetEventsResult> {

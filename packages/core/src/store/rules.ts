@@ -17,6 +17,7 @@ import type {
   LineRole,
   Memo,
   Movement,
+  MovementOrigin,
   NewAllocation,
   NewJournalEntry,
   NewMovement,
@@ -54,6 +55,18 @@ function sameMemo(a: Memo | null, b: Memo | null): boolean {
   return a.type === stored.type && a.value === stored.value
 }
 
+function sameOrigin(a: MovementOrigin | null, b: MovementOrigin | null): boolean {
+  // Movements already stored without origin stay as they are: adding origin later is not a conflict (#179).
+  if (a === null || b === null) return true
+  return (
+    a.balanceId === b.balanceId &&
+    a.creator === b.creator &&
+    sameMemo(a.memo, b.memo) &&
+    a.txHash === b.txHash &&
+    a.ledger === b.ledger
+  )
+}
+
 function sameMoney(a: Money | null, b: Money | null): boolean {
   if (a === null || b === null) return a === b
   return a.asset === b.asset && a.decimals === b.decimals && a.equals(b)
@@ -70,6 +83,7 @@ export function sameFacts(existing: Movement, incoming: NewMovement): boolean {
     existing.counterparty === (incoming.counterparty ?? null) &&
     existing.muxedId === (incoming.muxedId ?? null) &&
     sameMemo(existing.memo, incoming.memo ?? null) &&
+    sameOrigin(existing.origin, incoming.origin ?? null) &&
     existing.ledger === incoming.ledger &&
     existing.txHash === (incoming.txHash ?? null) &&
     existing.operationId === (incoming.operationId ?? null) &&

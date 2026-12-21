@@ -4,7 +4,7 @@
  * serves the feeds the Horizon sources read, so tests can run them offline.
  */
 import { expect } from 'vitest'
-import type { HorizonAccount, HorizonEffect, HorizonLedgerRecord, HorizonOperation, HorizonTransaction } from '@nostro-labs/nostro'
+import type { HorizonAccount, HorizonClaimableBalance, HorizonEffect, HorizonLedgerRecord, HorizonOperation, HorizonTransaction } from '@nostro-labs/nostro'
 import { HorizonClient } from '@nostro-labs/nostro'
 
 /** A TOID for operation `op` of the first transaction in `ledger`. */
@@ -48,6 +48,9 @@ export class FakeHorizon {
   baseReserveInStroops = 5_000_000
   /** Oldest ledger whose history is still kept. 0 means no retention window. */
   elderLedger = 0
+  networkPassphrase = 'Test SDF Network ; September 2015'
+  claimableBalances: HorizonClaimableBalance[] = []
+  claimableOperations = new Map<string, HorizonOperation[]>()
   gone = new Set<string>()
   /** The `network_passphrase` GET / answers with; unset leaves it out, as older fakes did. */
   passphrase: string | undefined = undefined
@@ -89,6 +92,7 @@ export class FakeHorizon {
     let m: RegExpMatchArray | null
     if (url.pathname === '/') {
       return respond({
+        network_passphrase: this.networkPassphrase,
         history_elder_ledger: this.elderLedger,
         history_latest_ledger: this.latestLedger,
         ingest_latest_ledger: this.latestLedger,
@@ -138,9 +142,27 @@ export class FakeHorizon {
       expect(q.get('join')).toBe('transactions')
       return page([...this.operations.values()].filter((o) => this.participants.get(o.id)?.has(m![1]!)))
     }
+    if ((m = url.pathname.match(/^\/operations\/(\d+)\/effects$/))) {
+      const op = this.operations.get(m[1]!)
+      if (op === undefined || this.gone.has(op.id)) return notFound()
+      const prefix = `${m[1]!.padStart(19, '0')}-`
+      return page(this.effects.filter((e) => e.id.startsWith(prefix)))
+    }
     if ((m = url.pathname.match(/^\/operations\/(\d+)$/))) {
       const op = this.operations.get(m[1]!)
       return op === undefined || this.gone.has(op.id) ? notFound() : respond(op)
+    }
+    if (url.pathname === '/claimable_balances') {
+      const claimant = q.get('claimant')
+      const matches = claimant === null
+        ? this.claimableBalances
+        : this.claimableBalances.filter((b) => b.claimants.some((c) => c.destination === claimant))
+      return page(matches)
+    }
+    if ((m = url.pathname.match(/^\/claimable_balances\/([^/]+)\/operations$/))) {
+      const balanceId = decodeURIComponent(m[1]!)
+      const ops = this.claimableOperations.get(balanceId)
+      return ops === undefined ? notFound() : page(ops)
     }
     if ((m = url.pathname.match(/^\/accounts\/(\w+)\/transactions$/))) {
       if (!known(m[1]!)) return notFound()

@@ -14,6 +14,9 @@
  * form; the two compare equal through the SAC equality helpers below.
  */
 
+import { createHash } from "node:crypto";
+import { decodeAccountAddress, encodeContractAddress } from "../strkey.js";
+
 /** Canonical asset identifier: `native`, `CODE:ISSUER`, `contract:C...`, or `pool:<id>`. */
 export type AssetId = string & { readonly __brand: "AssetId" };
 
@@ -84,11 +87,26 @@ export function isContractAsset(id: AssetId): boolean {
   return id.startsWith(CONTRACT_PREFIX);
 }
 
-/** Extract the contract address from a contract asset id, or null for other forms. */
-export function contractIdOf(id: AssetId): string | null {
+/**
+ * The contract address a contract asset id names, or null for other forms.
+ * Renamed from `contractIdOf`, which now computes a classic asset's SAC id.
+ */
+export function contractAddressOf(id: AssetId): string | null {
   if (!isContractAsset(id)) return null;
   return id.slice(CONTRACT_PREFIX.length);
 }
+
+/** The network passphrases Stellar publishes, keyed by the labels nostro uses. */
+export const NETWORK_PASSPHRASES: Readonly<Record<string, string>> = {
+  public: "Public Global Stellar Network ; September 2015",
+  testnet: "Test SDF Network ; September 2015",
+};
+
+/** The passphrase for a network label, when one is known. */
+export function passphraseOf(network: string): string | null {
+  return NETWORK_PASSPHRASES[network] ?? null;
+}
+
 
 /** Parse a canonical asset id, round-tripping `asset()`, `contractAsset()` and `NATIVE`. */
 export function parseAsset(id: string): AssetId {
@@ -106,6 +124,28 @@ export function parseAsset(id: string): AssetId {
   }
   return asset(id.slice(0, idx), id.slice(idx + 1));
 }
+
+/**
+ * The Stellar Asset Contract id of a classic asset (#178): the strkey-encoded
+ * SHA-256 of the XDR `HashIdPreimage` for `CONTRACT_ID_FROM_ASSET`.
+ *
+ * Every classic asset has one, so a payment that names the SAC compares equal
+ * to the `CODE:ISSUER` form of the same asset, never to a contract token. The
+ * encoding is hand-rolled (`sacContractPreimage`) and pinned by test vectors:
+ * Circle's pubnet USDC, `CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75`,
+ * is `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`.
+ */
+export function contractIdOf(id: AssetId, passphrase: string): string | null {
+  if (isNative(id)) return null;
+  if (isContractAsset(id)) return contractAddressOf(id);
+  const issuer = issuerOf(id);
+  if (issuer === null) return null;
+  const address = decodeAccountAddress(issuer);
+  if (address === null) return null;
+  const code = id.slice(0, id.indexOf(":"));
+  return encodeContractAddress(sacContractId(passphrase, code, address));
+}
+
 
 export function isNative(id: AssetId): boolean {
   return id === NATIVE;
@@ -136,3 +176,42 @@ export function isSameCodeDifferentIssuer(a: AssetId, b: AssetId): boolean {
   if (isContractAsset(a) || isContractAsset(b) || isPoolAsset(a) || isPoolAsset(b)) return false;
   return a.slice(0, a.indexOf(":")) === b.slice(0, b.indexOf(":"));
 }
+
+// ─── SAC contract ids ────────────────────────────────────────────────────────
+
+/** `EnvelopeType::ENVELOPE_TYPE_CONTRACT_ID`. */
+const ENVELOPE_TYPE_CONTRACT_ID = 8;
+/** `ContractIDPreimageType::CONTRACT_ID_PREIMAGE_FROM_ASSET`. */
+const CONTRACT_ID_PREIMAGE_FROM_ASSET = 1;
+/** `AssetType::ASSET_TYPE_CREDIT_ALPHANUM4` / `_ALPHANUM12`. */
+const ASSET_TYPE_ALPHANUM4 = 1;
+const ASSET_TYPE_ALPHANUM12 = 2;
+
+/** The raw bytes of a classic asset's XDR `Asset` union. */
+function assetXdr(code: string, issuerAddress: Uint8Array): Buffer {
+  const arm = code.length <= 4 ? ASSET_TYPE_ALPHANUM4 : ASSET_TYPE_ALPHANUM12
+  const width = arm === ASSET_TYPE_ALPHANUM4 ? 4 : 12
+  const padded = Buffer.alloc(width)
+  padded.write(code, 0, "ascii")
+  const issuer = Buffer.alloc(36)
+  issuer.writeUInt32BE(0, 0) // AccountID: uint256 arm 0 (ed25519)
+  Buffer.from(issuerAddress).copy(issuer, 4)
+  return Buffer.concat([Buffer.from(arm === ASSET_TYPE_ALPHANUM4 ? [0, 0, 0, 1] : [0, 0, 0, 2]), padded, issuer])
+}
+
+/** The XDR `HashIdPreimage` whose SHA-256 is a classic asset's SAC contract id. */
+export function sacContractPreimage(passphrase: string, code: string, issuerAddress: Uint8Array): Buffer {
+  const networkId = createHash("sha256").update(passphrase, "utf8").digest()
+  const head = Buffer.alloc(4)
+  head.writeUInt32BE(ENVELOPE_TYPE_CONTRACT_ID, 0)
+  const preimageType = Buffer.alloc(4)
+  preimageType.writeUInt32BE(CONTRACT_ID_PREIMAGE_FROM_ASSET, 0)
+  return Buffer.concat([head, networkId, preimageType, assetXdr(code, issuerAddress)])
+}
+
+/** The 32-byte SAC contract id of a classic asset. */
+export function sacContractId(passphrase: string, code: string, issuerAddress: Uint8Array): Buffer {
+  return createHash("sha256").update(sacContractPreimage(passphrase, code, issuerAddress)).digest();
+}
+
+

@@ -27,6 +27,7 @@ import { expect } from './commands/expect.js'
 import { expectations } from './commands/expectations.js'
 import { reverse } from './commands/reverse.js'
 import { cancel } from './commands/cancel.js'
+import { claimable } from './commands/claimable.js'
 import { amend } from './commands/amend.js'
 import { audit } from './commands/audit.js'
 import { exportJournal } from './commands/export.js'
@@ -52,6 +53,7 @@ import { review } from './commands/review.js'
 import { serve } from './commands/serve.js'
 import { show } from './commands/show.js'
 import { sync } from './commands/sync.js'
+import { token } from './commands/token.js'
 import type { Io } from './io.js'
 import { clean, write } from './io.js'
 
@@ -61,6 +63,8 @@ export const COMMANDS: readonly Command[] = [
   accrual,
   keys,
   sync,
+  token,
+  claimable,
   reingest,
   entity,
   open,

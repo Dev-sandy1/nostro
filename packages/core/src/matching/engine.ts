@@ -53,6 +53,7 @@ export type Decision =
       readonly strategy: string
       readonly score: number
       readonly evidence: Json
+      readonly memoSource?: 'origin' | 'claim' | null
     }
   | {
       readonly outcome: 'exception'
@@ -61,6 +62,7 @@ export type Decision =
       readonly amount: Money | null
       readonly detail: string
       readonly evidence: Json
+      readonly memoSource?: 'origin' | 'claim' | null
     }
   | { readonly outcome: 'ignore'; readonly reason: string }
 
@@ -129,6 +131,41 @@ const WEAK_MEMO_STRATEGIES = new Set([
 ])
 
 export function decide(
+  movement: Movement,
+  candidates: readonly Candidate[],
+  options: DecideOptions = {},
+): Decision {
+  // When a claimed claimable balance carries an origin memo from a different
+  // creator (#179), try the origin memo first, then the claim's memo. If the
+  // creator claimed its own balance back, ignore the origin memo.
+  const origin = movement.origin ?? null
+  if (origin !== null) {
+    const canUseOriginMemo = origin.memo !== null && origin.creator !== movement.account
+    if (canUseOriginMemo) {
+      const strategies = options.strategies ?? DEFAULT_STRATEGIES
+      const viaOrigin = decideSingleMemo({ ...movement, memo: origin.memo }, candidates, options)
+      if (viaOrigin.outcome === 'allocate') {
+        return { ...viaOrigin, memoSource: 'origin' }
+      }
+      if (viaOrigin.outcome === 'ignore') return viaOrigin
+      const originHasIdentifierMatch = candidates.some((c) =>
+        strategies.some((s) => s.family === 'identifier' && (s.evaluate({ ...movement, memo: origin.memo }, c, candidates) ?? null) !== null),
+      )
+      if (originHasIdentifierMatch || movement.memo === null) {
+        return { ...viaOrigin, memoSource: 'origin' }
+      }
+      const viaClaim = decideSingleMemo(movement, candidates, options)
+      return viaClaim.outcome === 'ignore' ? viaClaim : { ...viaClaim, memoSource: 'claim' }
+    }
+    const viaClaim = decideSingleMemo(movement, candidates, options)
+    return viaClaim.outcome === 'ignore'
+      ? viaClaim
+      : { ...viaClaim, memoSource: movement.memo === null ? null : 'claim' }
+  }
+  return decideSingleMemo(movement, candidates, options)
+}
+
+function decideSingleMemo(
   movement: Movement,
   candidates: readonly Candidate[],
   options: DecideOptions = {},

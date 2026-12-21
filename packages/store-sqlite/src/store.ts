@@ -40,10 +40,17 @@ import type {
   SumAllocationsQuery,
   AccountEntity,
   AccountEntityQuery,
+  ClaimableBalance,
+  ClaimableBalanceQuery,
+  ClaimableUpsertResult,
+  ClaimableStatus,
   CursorKey,
   DecisionQuery,
   DecisionRecord,
   DecisionSnapshot,
+  MovementConfirmation,
+  MovementConfirmationQuery,
+  MovementOrigin,
   NewSchedule,
   Schedule,
   ScheduleQuery,
@@ -75,6 +82,7 @@ import type {
   NewAccountEntity,
   NewAccountOpening,
   NewAllocation,
+  NewClaimableBalance,
   NewDecisionSnapshot,
   NewEntity,
   NewInternalTransferLink,
@@ -82,6 +90,10 @@ import type {
   NewExpectation,
   NewJournalEntry,
   NewMovement,
+  NewMovementConfirmation,
+  NewTokenRegistration,
+  TokenRegistration,
+  TokenQuery,
   NewDeliveryAttempt,
   NewOutboxEvent,
   OutboxEvent,
@@ -130,6 +142,8 @@ import {
   assertValidNewAccountEntity,
   assertValidNewAccountOpening,
   assertValidNewAllocation,
+  assertValidNewClaimableBalance,
+  assertValidConfirmationStatus,
   assertValidNewEntity,
   assertValidNewInternalTransferLink,
   assertValidNewException,
@@ -137,6 +151,7 @@ import {
   assertValidNewJournalEntry,
   assertValidNewMovement,
   assertValidNewDiscoveryRule,
+  assertValidNewToken,
   assertValidNewWalletLimit,
   DELIVERY_ATTEMPT_LIMIT,
   DELIVERY_ATTEMPT_TTL_MS,
@@ -152,6 +167,7 @@ import {
   checkJournalPeriodClose,
   checkJournalPeriodReopen,
   checkResolution,
+  claimableBalanceWaiting,
   exceptionChanged,
   issueMuxedId,
   expectationAmended,
@@ -294,6 +310,87 @@ function memoOf(r: Row): Memo | null {
   }
 }
 
+/** The origin columns of a movement row, as a `MovementOrigin` (#179). */
+function originOf(r: Row): MovementOrigin | null {
+  if (
+    r.origin_balance_id === null &&
+    r.origin_creator === null &&
+    r.origin_memo_type === null &&
+    r.origin_tx_hash === null &&
+    r.origin_ledger === null
+  ) {
+    return null
+  }
+  let memo: Memo | null = null
+  switch (r.origin_memo_type) {
+    case null:
+      memo = null
+      break
+    case 'text':
+      memo = Object.freeze({ type: 'text', value: ((r.origin_memo_text as Buffer | null) ?? Buffer.alloc(0)).toString('utf8') })
+      break
+    case 'id':
+      memo = Object.freeze({ type: 'id', value: BigInt(r.origin_memo_value as string) })
+      break
+    default:
+      memo = Object.freeze({ type: r.origin_memo_type as 'hash' | 'return', value: r.origin_memo_value as string })
+  }
+  return Object.freeze({
+    balanceId: r.origin_balance_id as string | null,
+    creator: r.origin_creator as string | null,
+    memo,
+    txHash: r.origin_tx_hash as string | null,
+    ledger: r.origin_ledger === null ? null : (r.origin_ledger as number),
+  })
+}
+
+const toTokenRegistration = (r: Row): TokenRegistration =>
+  Object.freeze({
+    network: r.network as string,
+    asset: parseAsset(r.asset as string),
+    canonicalAsset: r.canonical_asset === null ? null : parseAsset(r.canonical_asset as string),
+    contractId: r.contract_id as string | null,
+    decimals: r.decimals as number,
+    symbol: r.symbol as string | null,
+    name: r.name as string | null,
+    createdAt: new Date(r.created_at as number),
+    updatedAt: new Date(r.updated_at as number),
+  })
+
+const toClaimableBalance = (r: Row): ClaimableBalance =>
+  Object.freeze({
+    id: r.id as string,
+    tenantId: r.tenant_id as string,
+    seq: r.seq as number,
+    network: r.network as string,
+    account: r.account as string,
+    balanceId: r.balance_id as string,
+    asset: parseAsset(r.asset as string),
+    amount: money(r.amount, r.asset, r.decimals),
+    creator: r.creator as string | null,
+    memo: memoOf(r),
+    txHash: r.tx_hash as string | null,
+    ledger: r.ledger === null ? null : (r.ledger as number),
+    claimableFrom: date(r.claimable_from),
+    claimableUntil: date(r.claimable_until),
+    conditions: r.conditions === null ? null : (JSON.parse(r.conditions as string) as Json),
+    status: r.status as ClaimableStatus,
+    createdAt: new Date(r.created_at as number),
+    updatedAt: new Date(r.updated_at as number),
+  })
+
+const toMovementConfirmation = (r: Row): MovementConfirmation =>
+  Object.freeze({
+    tenantId: r.tenant_id as string,
+    movementId: r.movement_id as string,
+    status: r.status as MovementConfirmation['status'],
+    horizon: r.horizon as string,
+    checkedAt: new Date(r.checked_at as number),
+    firstAttemptAt: new Date(r.first_attempt_at as number),
+    attempts: r.attempts as number,
+    evidence: r.evidence === null ? null : (JSON.parse(r.evidence as string) as Json),
+  })
+
 const toMovement = (r: Row): Movement =>
   Object.freeze({
     id: r.id as string,
@@ -315,6 +412,7 @@ const toMovement = (r: Row): Movement =>
     counterparty: r.counterparty as string | null,
     muxedId: r.muxed_id === null ? null : BigInt(r.muxed_id as string),
     memo: memoOf(r),
+    origin: originOf(r),
     ledger: r.ledger as number,
     txHash: r.tx_hash as string | null,
     operationId: r.operation_id as string | null,
@@ -739,6 +837,67 @@ class SqliteReader implements StoreReader {
     addAmountFilters(w, q)
     const orderBy = order === 'newest' ? 'ledger DESC, seq DESC' : `seq${desc ? ' DESC' : ''}`
     return this.all(`SELECT * FROM movements${w} ORDER BY ${orderBy}${w.limit(q.limit)}`, w.params).map(toMovement)
+  }
+
+  async findMovementByOriginBalance(tenantId: string, network: string, balanceId: string): Promise<Movement | null> {
+    const row = this.one(
+      `SELECT * FROM movements
+        WHERE tenant_id = ? AND network = ? AND origin_balance_id = ? AND direction = 'credit'
+        ORDER BY seq LIMIT 1`,
+      [tenantId, network, balanceId],
+    )
+    return row === undefined ? null : toMovement(row)
+  }
+
+  async getTokenRegistration(network: string, asset: AssetId): Promise<TokenRegistration | null> {
+    const row = this.one('SELECT * FROM token_registrations WHERE network = ? AND asset = ?', [network, asset])
+    return row === undefined ? null : toTokenRegistration(row)
+  }
+
+  async listTokenRegistrations(q: TokenQuery): Promise<TokenRegistration[]> {
+    const w = new Where().add('network = ?', q.network)
+    return this.all(`SELECT * FROM token_registrations${w} ORDER BY network, asset${w.limit(q.limit)}`, w.params).map(toTokenRegistration)
+  }
+
+  async getClaimableBalance(tenantId: string, network: string, balanceId: string): Promise<ClaimableBalance | null> {
+    const row = this.one(
+      'SELECT * FROM claimable_balances WHERE tenant_id = ? AND network = ? AND balance_id = ?',
+      [tenantId, network, balanceId],
+    )
+    return row === undefined ? null : toClaimableBalance(row)
+  }
+
+  async listClaimableBalances(q: ClaimableBalanceQuery): Promise<ClaimableBalance[]> {
+    const w = new Where()
+      .add('tenant_id = ?', q.tenantId)
+      .add('network = ?', q.network)
+      .add('account = ?', q.account)
+      .add('asset = ?', q.asset)
+      .in('status', q.status)
+      .add('seq > ?', q.afterSeq)
+    return this.all(`SELECT * FROM claimable_balances${w} ORDER BY seq${w.limit(q.limit)}`, w.params).map(toClaimableBalance)
+  }
+
+  async getMovementConfirmation(tenantId: string, movementId: string): Promise<MovementConfirmation | null> {
+    const row = this.one(
+      'SELECT * FROM movement_confirmations WHERE tenant_id = ? AND movement_id = ?',
+      [tenantId, movementId],
+    )
+    return row === undefined ? null : toMovementConfirmation(row)
+  }
+
+  async listMovementConfirmations(q: MovementConfirmationQuery): Promise<MovementConfirmation[]> {
+    const w = new Where()
+      .add('c.tenant_id = ?', q.tenantId)
+      .in('c.movement_id', q.movementIds)
+      .in('c.status', q.status)
+      .add('c.first_attempt_at < ?', q.firstAttemptBefore === undefined ? undefined : q.firstAttemptBefore.getTime())
+    const network = q.network === undefined ? '' : ' JOIN movements m ON m.id = c.movement_id AND m.network = ?'
+    const params = q.network === undefined ? [...w.params] : [q.network, ...w.params]
+    return this.all(
+      `SELECT c.* FROM movement_confirmations c${network}${w} ORDER BY c.first_attempt_at, c.movement_id${w.limit(q.limit)}`,
+      params,
+    ).map(toMovementConfirmation)
   }
 
   async getExpectation(tenantId: string, id: string): Promise<Expectation | null> {
@@ -1830,12 +1989,15 @@ class SqliteTx extends SqliteReader implements StoreTx {
         throw new ConstraintError('entity_unknown', `entity ${entityId} does not exist in this tenant`)
       }
       const [memoType, memoValue, memoText] = memoColumns(n.memo)
+      const [originMemoType, originMemoValue, originMemoText] = memoColumns(n.origin?.memo ?? null)
       const row = this.one(
         `INSERT INTO movements (
            id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
            asset, decimals, amount, counter_asset, counter_decimals, counter_amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
+           origin_balance_id, origin_creator, origin_memo_type, origin_memo_value, origin_memo_text,
+           origin_tx_hash, origin_ledger,
            ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
          ON CONFLICT (tenant_id, network, source, external_id) DO NOTHING
          RETURNING *`,
         [
@@ -1860,6 +2022,13 @@ class SqliteTx extends SqliteReader implements StoreTx {
           memoType,
           memoValue,
           memoText,
+          n.origin?.balanceId ?? null,
+          n.origin?.creator ?? null,
+          originMemoType,
+          originMemoValue,
+          originMemoText,
+          n.origin?.txHash ?? null,
+          n.origin?.ledger ?? null,
           n.ledger,
           n.txHash ?? null,
           n.operationId ?? null,
@@ -1884,6 +2053,152 @@ class SqliteTx extends SqliteReader implements StoreTx {
       else conflicts.push({ existing, incoming: n })
     }
     return { inserted, duplicates, conflicts }
+  }
+
+  async upsertTokenRegistration(n: NewTokenRegistration): Promise<TokenRegistration> {
+    assertValidNewToken(n)
+    const at = this.now().getTime()
+    const row = this.one(
+      `INSERT INTO token_registrations
+         (network, asset, canonical_asset, contract_id, decimals, symbol, name, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (network, asset) DO UPDATE SET
+         contract_id = coalesce(excluded.contract_id, token_registrations.contract_id),
+         symbol = coalesce(excluded.symbol, token_registrations.symbol),
+         name = coalesce(excluded.name, token_registrations.name),
+         updated_at = excluded.updated_at
+       RETURNING *`,
+      [
+        n.network,
+        n.asset,
+        n.canonicalAsset ?? null,
+        n.contractId ?? null,
+        n.decimals,
+        n.symbol ?? null,
+        n.name ?? null,
+        at,
+        at,
+      ],
+    )
+    return toTokenRegistration(row!)
+  }
+
+  async upsertClaimableBalance(
+    n: NewClaimableBalance,
+    options?: { readonly announce?: boolean },
+  ): Promise<ClaimableUpsertResult> {
+    assertValidNewClaimableBalance(n)
+    const at = this.now().getTime()
+    const existing = await this.getClaimableBalance(n.tenantId, n.network, n.balanceId)
+    if (existing !== null && existing.status !== 'waiting') {
+      return { record: existing, announced: false }
+    }
+    const [memoType, memoValue, memoText] = memoColumns(n.memo)
+    if (existing === null) {
+      const row = this.one(
+        `INSERT INTO claimable_balances
+           (id, tenant_id, network, account, balance_id, asset, decimals, amount, creator,
+            memo_type, memo_value, memo_text, tx_hash, ledger, claimable_from, claimable_until,
+            conditions, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING *`,
+        [
+          this.ids(),
+          n.tenantId,
+          n.network,
+          n.account,
+          n.balanceId,
+          n.amount.asset,
+          n.amount.decimals,
+          n.amount.raw.toString(),
+          n.creator ?? null,
+          memoType,
+          memoValue,
+          memoText,
+          n.txHash ?? null,
+          n.ledger ?? null,
+          ms(n.claimableFrom),
+          ms(n.claimableUntil),
+          n.conditions === undefined || n.conditions === null ? null : JSON.stringify(n.conditions),
+          n.status ?? 'waiting',
+          at,
+          at,
+        ],
+      )
+      const record = toClaimableBalance(row!)
+      const announced = options?.announce === true && record.status === 'waiting'
+      if (announced) this.emit(claimableBalanceWaiting(record))
+      return { record, announced }
+    }
+    const row = this.one(
+      `UPDATE claimable_balances SET
+         amount = ?, decimals = ?, creator = coalesce(?, creator), memo_type = ?, memo_value = ?, memo_text = ?,
+         tx_hash = coalesce(?, tx_hash), ledger = coalesce(?, ledger), claimable_from = ?, claimable_until = ?,
+         conditions = ?, updated_at = ?
+       WHERE tenant_id = ? AND network = ? AND balance_id = ?
+       RETURNING *`,
+      [
+        n.amount.raw.toString(),
+        n.amount.decimals,
+        n.creator ?? null,
+        memoType,
+        memoValue,
+        memoText,
+        n.txHash ?? null,
+        n.ledger ?? null,
+        ms(n.claimableFrom),
+        ms(n.claimableUntil),
+        n.conditions === undefined || n.conditions === null ? null : JSON.stringify(n.conditions),
+        at,
+        n.tenantId,
+        n.network,
+        n.balanceId,
+      ],
+    )
+    return { record: toClaimableBalance(row!), announced: false }
+  }
+
+  async setClaimableBalanceStatus(
+    tenantId: string,
+    network: string,
+    balanceId: string,
+    status: ClaimableStatus,
+  ): Promise<ClaimableBalance> {
+    const row = this.one(
+      `UPDATE claimable_balances SET status = ?, updated_at = ?
+       WHERE tenant_id = ? AND network = ? AND balance_id = ?
+       RETURNING *`,
+      [status, this.now().getTime(), tenantId, network, balanceId],
+    )
+    if (row === undefined) throw new NotFoundError('claimable_balance', balanceId)
+    return toClaimableBalance(row)
+  }
+
+  async recordMovementConfirmation(n: NewMovementConfirmation): Promise<MovementConfirmation> {
+    assertValidConfirmationStatus(n.status)
+    this.movement(n.tenantId, n.movementId)
+    const row = this.one(
+      `INSERT INTO movement_confirmations
+         (tenant_id, movement_id, status, horizon, checked_at, first_attempt_at, attempts, evidence)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT (tenant_id, movement_id) DO UPDATE SET
+         status = excluded.status,
+         horizon = excluded.horizon,
+         checked_at = excluded.checked_at,
+         attempts = movement_confirmations.attempts + 1,
+         evidence = excluded.evidence
+       RETURNING *`,
+      [
+        n.tenantId,
+        n.movementId,
+        n.status,
+        n.horizon,
+        (n.checkedAt ?? this.now()).getTime(),
+        (n.checkedAt ?? this.now()).getTime(),
+        n.evidence === undefined || n.evidence === null ? null : JSON.stringify(n.evidence),
+      ],
+    )
+    return toMovementConfirmation(row!)
   }
 
   async setDisposition(
