@@ -5,6 +5,13 @@ before 1.0, a minor version may change the API.
 
 ## Unreleased
 
+- **Release and image smoke checks (#274).** `scripts/release-packages.mjs` is the single source of
+  publishable packages in dependency order; `release.yml` and `scripts/check-packages.mjs` use it
+  (including `@nostro-labs/client`). `scripts/smoke-image.sh` runs in CI and image builds: migrate,
+  serve, healthy, an authenticated API call, 401 without a key, non-root, and clean stop. The image
+  has a node-based `HEALTHCHECK` on `/v1/health`. The compose example pulls `ghcr.io/nostro-labs/nostro`
+  by default, with `compose.build.yaml` for local builds.
+
 - **Payment requests (#254).** `paymentRequest()` turns an expectation and a network into what a
   payer needs: the `G...` account, the `M...` address if there is one, the memo to send, the amount
   still owed, the asset, an unsigned SEP-7 `web+stellar:pay` link and a list of warnings. The memo is

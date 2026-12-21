@@ -5,8 +5,14 @@ request's signature with `verifyWebhook()` from nostro.
 
 ```sh
 cp .env.example .env    # then fill it in: openssl rand -hex 32 for each secret
-docker compose up -d --build
+docker compose up -d
 docker compose logs -f receiver
+```
+
+To build the image from this repository instead of pulling it, add `-f compose.build.yaml`:
+
+```sh
+docker compose -f compose.yaml -f compose.build.yaml up -d --build
 ```
 
 With `NOSTRO_ACCOUNTS` set to a testnet account, `serve` syncs and reconciles it every 30 seconds,

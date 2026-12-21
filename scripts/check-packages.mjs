@@ -20,10 +20,10 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
-const PACKAGES = ['core', 'store-conformance', 'store-sqlite', 'store-postgres', 'store-mysql', 'server', 'client', 'cli']
-const work = mkdtempSync(join(tmpdir(), 'nostro-packages-'))
 const run = (cmd, args, cwd, input) =>
   execFileSync(cmd, args, { cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], ...(input === undefined ? {} : { input }) })
+const PACKAGES = run('node', ['scripts/release-packages.mjs'], root).trim().split('\n').filter(Boolean)
+const work = mkdtempSync(join(tmpdir(), 'nostro-packages-'))
 let failed = false
 const check = (ok, what) => {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`)
@@ -63,7 +63,7 @@ try {
   run('mkdir', ['-p', app], work)
   writeFileSync(join(app, 'package.json'), JSON.stringify({ name: 'app', private: true, type: 'module' }))
   run('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error', ...tarballs], app)
-  check(true, 'npm installed all eight tarballs into an empty directory')
+  check(true, `npm installed all ${PACKAGES.length} tarballs into an empty directory`)
   run('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error', 'vitest@^2.1.8'], app)
   check(true, 'npm installed vitest for the published conformance suite')
 
