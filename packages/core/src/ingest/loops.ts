@@ -19,6 +19,8 @@ import type { PostOptions } from '../journal/index.js'
 import { deliverWebhooks } from '../webhooks/index.js'
 import type { DeliverOptions } from '../webhooks/index.js'
 
+const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
+
 // ---------------------------------------------------------------------------
 // syncUntilCaughtUp
 // ---------------------------------------------------------------------------
@@ -105,6 +107,7 @@ export async function syncUntilCaughtUp(options: SyncUntilCaughtUpOptions): Prom
       await options.onRound?.(source, remaining)
       if (options.once === true) break
       remaining = remaining.filter((r) => !r.caughtUp && !r.contended && r.error === null)
+      await yieldToEventLoop()
     }
     if (aborted) break
   }
@@ -168,6 +171,7 @@ export async function reconcileUntilDone(options: ReconcileUntilDoneOptions): Pr
     for (const { movementId, error } of report.errors) totals.errors.set(movementId, error.message)
     // A movement that failed stays pending, so stop once a round decides nothing new.
     if (report.processed + report.skipped === 0) return { ...totals, aborted: false }
+    await yieldToEventLoop()
   }
 }
 
@@ -225,6 +229,7 @@ export async function postUntilDone(options: PostUntilDoneOptions): Promise<Post
       }
     }
     afterSeq = report.lastSeq
+    await yieldToEventLoop()
   }
 }
 

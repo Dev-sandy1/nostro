@@ -11,6 +11,7 @@ export type ProblemCode =
   | 'unsupported_media_type'
   | 'invalid_expectation'
   | 'invalid_resolution'
+  | 'invalid_account'
   | 'resolution_refused'
   | 'not_found'
   | 'reference_taken'

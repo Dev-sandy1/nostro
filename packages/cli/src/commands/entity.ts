@@ -1,5 +1,6 @@
 import { ConstraintError } from '@nostro-labs/nostro'
 import { COMMON, CliError, UsageError, flag, positionals, string, tenant } from '../args.js'
+import { isAccountId, isValidAccountId } from '@nostro-labs/nostro'
 import type { Args } from '../args.js'
 import type { Command } from '../command.js'
 import { COMMON_HELP, withStore } from '../command.js'
@@ -7,7 +8,9 @@ import type { Io } from '../io.js'
 import { json, table, write } from '../io.js'
 
 const networkName = (args: Args, io: Io): string => {
-  const name = string(args, 'network') ?? io.env.NOSTRO_NETWORK ?? 'testnet'
+  // --network flag, then profile, then env, then default testnet.
+  const fromProfile = (io.config as any)?.file?.profiles?.[(io.config as any)?.selected ?? '']?.network
+  const name = string(args, 'network') ?? (typeof fromProfile === 'string' ? fromProfile : undefined) ?? io.env.NOSTRO_NETWORK ?? 'testnet'
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) throw new UsageError('--network must be a lowercase label such as testnet or public.')
   return name
 }
@@ -91,6 +94,7 @@ ${COMMON_HELP}`,
         const account = string(args, 'account')
         const entityId = string(args, 'entity-id')
         if (account === undefined || account.trim() === '') throw new UsageError('assign requires --account <G...>.')
+        if (!isAccountId(account) || !isValidAccountId(account)) throw new UsageError('--account has an invalid checksum; check the account id.')
         if (entityId === undefined || entityId.trim() === '') throw new UsageError('assign requires --entity-id <id>.')
         const assignment = await withConstraintMessages(() =>
           store.transaction((tx) => tx.assignAccountEntity({ tenantId, network: networkName(args, io), account, entityId })),
@@ -103,6 +107,7 @@ ${COMMON_HELP}`,
       if (sub === 'accounts') {
         const entityId = string(args, 'entity-id')
         const account = string(args, 'account')
+        if (account !== undefined && (!isAccountId(account) || !isValidAccountId(account))) throw new UsageError('--account has an invalid checksum; check the account id.')
         const assignments = await store.listAccountEntities({
           tenantId,
           ...(entityId === undefined ? {} : { entityId }),

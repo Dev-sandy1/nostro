@@ -71,7 +71,7 @@ ${COMMON_HELP_CONFIG}`,
       ['port', String(numberSetting('port', args, io, 8080, 0, 65_535).value), sourceOf('port')],
       ['host', stringSetting('host', args, io, '127.0.0.1').value!, sourceOf('host')],
       ['interval', String(numberSetting('interval', args, io, 30, 1, 86_400).value), sourceOf('interval')],
-      ['api', api === undefined ? '(none; local mode)' : safeUrl(api), api === undefined ? 'default' : string(args, 'api') !== undefined ? 'flag' : 'environment'],
+      ['api', api === undefined ? '(none; local mode)' : safeUrl(api), sourceOf('api')],
       ['apiKey', (io.env.NOSTRO_API_KEY ?? '') !== '' ? '(set, hidden)' : '(unset)', 'environment'],
     ]
     if (flag(args, 'json')) {

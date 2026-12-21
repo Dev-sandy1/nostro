@@ -102,7 +102,9 @@ import type { RateLimitOptions } from './rate-limit.js'
 import { buildOpenApi } from './openapi.js'
 import { HttpProblem } from './problem.js'
 import { checkSchema } from './validate.js'
+import { isValidAccountId } from '@nostro-labs/nostro'
 import {
+  ACCOUNT,
   UINT64,
   accountBody,
   accountParams,
@@ -611,6 +613,44 @@ export function createServer(options: ServerOptions): FastifyInstance {
         return payload
       })
 
+
+      const ACCOUNT_SHAPE = /^G[A-Z2-7]{55}$/
+      const accountFieldName = (path: string) => {
+        const last = path.split('.').pop() ?? path
+        return last
+      }
+      const isAccountKey = (key: string) => key === 'account' || key === 'counterparty' || key === 'payer' || key === 'payers'
+      const walkAccounts = (value: unknown, path: string, bad: string[]): void => {
+        if (Array.isArray(value)) {
+          value.forEach((v, i) => walkAccounts(v, `${path}[${i}]`, bad))
+          return
+        }
+        if (value && typeof value === 'object') {
+          for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            const next = path ? `${path}.${k}` : k
+            if ((k === 'account' || k === 'counterparty') && typeof v === 'string') {
+              if (ACCOUNT_SHAPE.test(v) && !isValidAccountId(v)) bad.push(next)
+            } else if (k === 'payers' && Array.isArray(v)) {
+              v.forEach((p, i) => { if (typeof p === 'string' && ACCOUNT_SHAPE.test(p) && !isValidAccountId(p)) bad.push(`${next}[${i}]`) })
+            } else {
+              walkAccounts(v, next, bad)
+            }
+          }
+        }
+      }
+      v1.addHook('preValidation', async (request) => {
+        // DELETE /v1/accounts/:account must accept a mistyped account so it can be removed.
+        const route = (request.routeOptions?.method ?? request.method) + ' ' + (request.routeOptions?.url ?? '')
+        if (route === 'DELETE /v1/accounts/:account') return
+        const bad: string[] = []
+        walkAccounts(request.params, '', bad)
+        walkAccounts(request.query, '', bad)
+        walkAccounts(request.body, '', bad)
+        if (bad.length > 0) {
+          const field = bad[0]!
+          throw new HttpProblem(422, 'invalid_account', `Invalid Stellar account checksum for ${field}.`)
+        }
+      })
       v1.get('/accounts', async ({ tenantId }) => {
         const [watched, states] = await Promise.all([store.listWatchedAccounts(tenantId), store.listSyncState(tenantId)])
         return {
