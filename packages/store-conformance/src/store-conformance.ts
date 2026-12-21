@@ -2316,8 +2316,9 @@ export function describeStoreConformance(
           await tx.parkEvent(T, 'webhook', 3, 'permanent_http_404: Not Found')
           await tx.parkEvent(T, 'webhook', 9, 'refusal')
           await tx.parkEvent(T, 'billing', 4, 'refusal')
-          await tx.parkEvent(OTHER, 'webhook', 5, 'refusal')
         })
+        // A transaction under row-level security writes for one tenant, so the other tenant gets its own.
+        await store.transaction((tx) => tx.parkEvent(OTHER, 'webhook', 5, 'refusal'))
         expect((await store.getParkedEvents(T, 'webhook')).map((p) => p.eventSeq)).toEqual([3, 7, 9])
         expect((await store.getParkedEvents(T, 'webhook')).find((p) => p.eventSeq === 7)).toEqual(parked)
 
