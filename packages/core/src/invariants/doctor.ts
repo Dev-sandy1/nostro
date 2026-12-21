@@ -96,15 +96,18 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
   // First, so the movements it catches up are checked below too.
   const balances = options.attest === undefined ? null : await attestBalances({ store, tenantId, ...options.attest })
   for (const c of balances ?? []) {
-    if (c.status === 'match' || c.status === 'issuer' || c.status === 'supply_match' || c.status === 'not_attested') continue
-    if (c.status === 'supply_mismatch') {
+    if (
+      c.status === 'match' ||
+      c.status === 'supply_match' ||
+      c.status === 'not_attested'
+    ) continue
+  
+    if (c.status === 'issuer') {
       findings.push({
         invariant: 'I2',
-        severity: 'error',
-        code: 'balance_mismatch',
-        detail:
-          `the chain says ${c.account} issues ${c.outstanding!.toString()} ${c.asset}` +
-          `${c.ledger === null ? '' : ` outstanding as of ledger ${c.ledger}`}, but its recorded movements net to ${c.recorded.toString()} (expected ${c.outstanding!.negate().toString()})`,
+        severity: 'warning',
+        code: 'supply_short',
+        detail: c.reason ?? `Issuer supply for ${c.asset} was not attested because the account has an opening.`,
         movementId: null,
         entryId: null,
         account: c.account,
@@ -112,13 +115,20 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
       })
       continue
     }
+  
+    const isMissingIssue = c.status === 'supply_missing_issue'
+    const isSupply = isMissingIssue || c.status === 'supply_short'
+    const parts = isSupply
+      ? `accounts ${c.outstanding!.subtract(c.outstanding!.subtract(c.outstanding!)).toString()}, claimable balances, pools, and contracts`
+      : ''
+  
     findings.push({
       invariant: 'I2',
-      severity: 'error',
-      code: 'balance_mismatch',
-      detail:
-        `the chain says ${c.account} holds ${c.chain.toString()} ${c.asset}` +
-        `${c.ledger === null ? '' : ` as of ledger ${c.ledger}`}, but its recorded movements add up to ${c.recorded.toString()}`,
+      severity: isMissingIssue ? 'error' : c.status === 'supply_short' ? 'warning' : 'error',
+      code: isMissingIssue ? 'supply_missing_issue' : c.status === 'supply_short' ? 'supply_short' : 'balance_mismatch',
+      detail: isSupply
+        ? `Horizon reports ${c.outstanding!.toString()} ${c.asset} outstanding (${parts}); recorded issuer movements net to ${c.recorded.toString()}.`
+        : `the chain says ${c.account} holds ${c.chain.toString()} ${c.asset}${c.ledger === null ? '' : ` as of ledger ${c.ledger}`}, but its recorded movements add up to ${c.recorded.toString()}`,
       movementId: null,
       entryId: null,
       account: c.account,
