@@ -15,6 +15,8 @@ export interface PullRequest {
   readonly cursor: string | null
   /** Upper bound on records read from the feed in this pull. */
   readonly limit: number
+  /** Ask an evidence-aware source to return the raw inputs it normalised. */
+  readonly includeSourceRecords?: boolean
 }
 
 /** Evidence that a feed starts after the point this pull needed to read from. */
@@ -45,6 +47,32 @@ export interface PullResult {
    * SOURCE_GAP_DETECTED exception for a person to resolve.
    */
   readonly gap?: SourceGap
+  /**
+   * The ledger up to which every record of this account has been read, when
+   * the pull proves it (#166): a full page proves it up to the ledger before
+   * its last record. Absent when the pull cannot tell.
+   */
+  readonly completeThrough?: number
+  /**
+   * A recent operation Horizon could not find yet (#168). The batch ended
+   * before it, and `sync()` ends this stream for the call; the next round
+   * reads it again instead of recording the movement without its memo.
+   */
+  readonly waiting?: { readonly operationId: string; readonly ledger: number }
+  /**
+   * Effect and operation types the source does not know (#169). `sync()`
+   * opens one SOURCE_GAP_DETECTED exception per account and type.
+   */
+  readonly unknownTypes?: readonly UnknownSourceType[]
+  /** Raw upstream inputs with the movement external ids they produced. */
+  readonly movementSourceRecords?: readonly PulledSourceRecord[]
+}
+
+export interface PulledSourceRecord {
+  readonly kind: 'effect' | 'operation' | 'transaction'
+  readonly id: string
+  readonly json: import('../model/index.js').Json
+  readonly movementExternalIds: readonly string[]
 }
 
 export interface MovementSource {
@@ -52,5 +80,26 @@ export interface MovementSource {
   readonly name: string
   /** e.g. `testnet` or `public`. */
   readonly network: string
+  /** History retained by the source, when it can report an upstream window. */
+  historyWindow?(): Promise<{ readonly elderLedger: number; readonly latestLedger: number }>
+  /** The chain the source reads, for pinning the network label (#167). Null when it cannot tell. */
+  networkIdentity?(): Promise<NetworkIdentity | null>
   pull(request: PullRequest): Promise<PullResult>
+}
+
+/** A record type outside the source's table of known types. */
+export interface UnknownSourceType {
+  readonly reason: 'unknown_effect' | 'unknown_operation'
+  readonly type: string
+  readonly operationId: string | null
+  /** The raw record, kept as evidence. */
+  readonly record: import('../model/index.js').Json
+}
+
+/**
+ * The chain a source reads, so a network label can be pinned to it (#167).
+ * A source that cannot tell returns null and is not checked.
+ */
+export interface NetworkIdentity {
+  readonly passphrase: string
 }

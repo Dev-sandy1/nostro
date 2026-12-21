@@ -75,7 +75,8 @@ describe('nostro serve, several tenants', () => {
       return fetch(url, init)
     }) as typeof globalThis.fetch
     const server = await start(cwd, ['--config', 'tenants.json', '--interval', '1', '--delivery-interval', '1'], { env, fetch: horizonFails })
-    await server.until(() => received.beta!.length > 0)
+    // Each tenant delivers its expectation.created event at once, so beta can hear from it before acme's first sync fails.
+    await server.until(() => received.beta!.some((b) => b.includes('INV-B') && b.includes('movement')) && server.out.stderr.includes('[tenant=acme] horizon'))
     expect(server.out.stderr).toMatch(new RegExp(`\\[tenant=acme\\] horizon ${A}:`))
     expect(server.out.stderr).not.toMatch(new RegExp(`\\[tenant=beta\\] horizon`))
     expect(await server.stop()).toBe(0)

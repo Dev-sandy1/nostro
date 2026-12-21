@@ -100,6 +100,8 @@ describe('checkMovement', () => {
     tenantId: T,
     seq: postingNo,
     movementId: 'm1',
+    expectationId: null,
+    reversesEntryId: null,
     postingNo,
     kind: postingNo === 1 ? 'initial' : 'reclass',
     effectiveAt: OCCURRED,
@@ -171,13 +173,29 @@ describe('checkMovement', () => {
       exceptions: [],
       entries: [bad, entry(2, [line('receivable', 'credit', usdc('1'), 'e-a1'), line('cash', 'debit', usdc('1'))])],
     })
-    expect(findings).toEqual([expect.objectContaining({ invariant: 'I3', code: 'journal_unbalanced', entryId: 'j1' })])
+    expect(findings).toEqual([
+      expect.objectContaining({
+        invariant: 'I3',
+        code: 'journal_unbalanced',
+        entryId: 'j1',
+      }),
+    ])
   })
 
   it('flags a gap in posting numbers', () => {
     const second = { ...applied(), id: 'j3', postingNo: 3 }
-    const findings = checkMovement({ movement: movement(), allocations: [allocation('a1', usdc('10'))], exceptions: [], entries: [second] })
-    expect(findings).toEqual([expect.objectContaining({ code: 'journal_posting_sequence', entryId: 'j3' })])
+    const findings = checkMovement({
+      movement: movement(),
+      allocations: [allocation('a1', usdc('10'))],
+      exceptions: [],
+      entries: [second],
+    })
+    expect(findings).toEqual([
+      expect.objectContaining({
+        code: 'journal_posting_sequence',
+        entryId: 'j3',
+      }),
+    ])
   })
 
   it('flags a cash leg that does not match the movement', () => {
@@ -211,7 +229,14 @@ describe('checkMovement', () => {
       entries: [applied()],
     })
     expect(codes(later)).toEqual([['I3', 'warning', 'journal_stale']])
-    expect(checkMovement({ movement: movement({ disposition: 'pending' }), allocations: [], exceptions: [], entries: [] })).toEqual([])
+    expect(
+      checkMovement({
+        movement: movement({ disposition: 'pending' }),
+        allocations: [],
+        exceptions: [],
+        entries: [],
+      }),
+    ).toEqual([])
   })
 })
 
@@ -250,7 +275,7 @@ function tampered(
           return async (q: Parameters<Store['listJournalEntries']>[0]) => edit(await t.listJournalEntries(q))
         }
         if (prop === 'transaction') {
-          return <R>(fn: (tx: StoreTx) => Promise<R>) =>
+          return <R,>(fn: (tx: StoreTx) => Promise<R>) =>
             (t as Store).transaction((tx) => fn(where === 'everywhere' ? wrap(tx) : tx))
         }
         const value = Reflect.get(t, prop) as unknown
@@ -275,13 +300,27 @@ function tamperedExpectations(store: Store, edit: (expectations: Expectation[]) 
 async function reconciled() {
   const store = new MemoryStore()
   await store.transaction(async (tx) => {
-    await tx.insertExpectation({ tenantId: T, reference: 'INV-2', account: ACCOUNT, amount: usdc('25') })
-    await tx.insertExpectation({ tenantId: T, reference: 'INV-3', account: ACCOUNT, amount: usdc('5') })
+    await tx.insertExpectation({
+      tenantId: T,
+      reference: 'INV-2',
+      account: ACCOUNT,
+      amount: usdc('25'),
+    })
+    await tx.insertExpectation({
+      tenantId: T,
+      reference: 'INV-3',
+      account: ACCOUNT,
+      amount: usdc('5'),
+    })
     await tx.insertMovements([
       payment({ amount: usdc('30'), memo: { type: 'text', value: 'INV 2' } }), // overpaid: partial
       payment({ amount: usdc('5'), memo: { type: 'text', value: 'INV-3' } }), // allocated
       payment({ amount: usdc('7') }), // unexplained: exception
-      payment({ kind: 'fee', direction: 'debit', amount: Money.fromRaw(100n, NATIVE) }), // ignored
+      payment({
+        kind: 'fee',
+        direction: 'debit',
+        amount: Money.fromRaw(100n, NATIVE),
+      }), // ignored
     ])
   })
   await reconcile({ store, tenantId: T })
@@ -300,7 +339,13 @@ describe('doctor', () => {
     expect(report.ok).toBe(true)
     expect(report.movements).toEqual({
       total: 6,
-      byDisposition: { pending: 2, allocated: 1, partial: 1, exception: 1, ignored: 1 },
+      byDisposition: {
+        pending: 2,
+        allocated: 1,
+        partial: 1,
+        exception: 1,
+        ignored: 1,
+      },
       oldestPending: OCCURRED,
     })
     expect(report.journal.entries).toBe(4)
@@ -317,10 +362,76 @@ describe('doctor', () => {
     expect(report.journal.entries).toBe(4)
   })
 
+  it('finds missing and doubled expectation accruals', async () => {
+    const store = new MemoryStore()
+    const expectation = await store.transaction((tx) =>
+      tx.insertExpectation({
+        tenantId: T,
+        reference: 'ACCRUAL-DOCTOR',
+        account: ACCOUNT,
+        amount: usdc('10'),
+      }),
+    )
+    await store.transaction((tx) => tx.accrualSetMode(T, true))
+    expect((await doctor({ store, tenantId: T })).findings).toEqual([
+      expect.objectContaining({
+        code: 'accrual_mismatch',
+        account: ACCOUNT,
+        asset: USDC,
+      }),
+    ])
+
+    await store.postAccrualExpectation(
+      expectation.id,
+      T,
+      expectation.direction,
+      expectation.amount,
+      expectation.reference,
+    )
+    await store.transaction((tx) =>
+      tx.postJournalEntry({
+        tenantId: T,
+        expectationId: expectation.id,
+        postingNo: 2,
+        kind: 'accrual',
+        description: 'Duplicate accrual',
+        lines: [
+          {
+            account: 'assets:receivable',
+            role: 'receivable',
+            side: 'debit',
+            amount: usdc('10'),
+            expectationId: expectation.id,
+          },
+          {
+            account: 'income:uncategorized',
+            role: 'uncategorized_income',
+            side: 'credit',
+            amount: usdc('10'),
+            expectationId: expectation.id,
+          },
+        ],
+      }),
+    )
+    expect((await doctor({ store, tenantId: T })).findings).toEqual([
+      expect.objectContaining({
+        code: 'accrual_mismatch',
+        account: ACCOUNT,
+        asset: USDC,
+      }),
+    ])
+  })
+
   it('flags a duplicated muxed id on an expectation', async () => {
     const store = new MemoryStore()
     const e = await store.transaction((tx) =>
-      tx.insertExpectation({ tenantId: T, reference: 'MUX-DUP', account: ACCOUNT, amount: usdc('10'), muxedId: 7n }),
+      tx.insertExpectation({
+        tenantId: T,
+        reference: 'MUX-DUP',
+        account: ACCOUNT,
+        amount: usdc('10'),
+        muxedId: 7n,
+      }),
     )
     const tamperedStore = tamperedExpectations(store, (expectations) =>
       expectations.flatMap((x) => (x.id === e.id ? [x, { ...x, id: `${x.id}-copy` }] : [x])),
@@ -341,9 +452,20 @@ describe('doctor', () => {
 
   it('flags a partial movement left behind when its exception is resolved, until it is re-marked', async () => {
     const store = await reconciled()
-    const [over] = await store.listMovements({ tenantId: T, disposition: 'partial' })
-    const [exception] = await store.listExceptions({ tenantId: T, movementId: over!.id })
-    await store.transaction((tx) => tx.resolveException(T, exception!.id, { status: 'resolved', note: 'refunded' }))
+    const [over] = await store.listMovements({
+      tenantId: T,
+      disposition: 'partial',
+    })
+    const [exception] = await store.listExceptions({
+      tenantId: T,
+      movementId: over!.id,
+    })
+    await store.transaction((tx) =>
+      tx.resolveException(T, exception!.id, {
+        status: 'resolved',
+        note: 'refunded',
+      }),
+    )
 
     const report = await doctor({ store, tenantId: T })
     expect(report.ok).toBe(false)
@@ -357,10 +479,24 @@ describe('doctor', () => {
 
   it('warns that the books lag a decision made by hand, until the journal is posted', async () => {
     const store = await reconciled()
-    const [unexplained] = await store.listMovements({ tenantId: T, disposition: 'exception' })
+    const [unexplained] = await store.listMovements({
+      tenantId: T,
+      disposition: 'exception',
+    })
     await store.transaction(async (tx) => {
-      const e = await tx.insertExpectation({ tenantId: T, reference: 'INV-9', account: ACCOUNT, amount: usdc('7') })
-      await tx.allocate({ tenantId: T, movementId: unexplained!.id, expectationId: e.id, amount: usdc('7'), strategy: 'manual' })
+      const e = await tx.insertExpectation({
+        tenantId: T,
+        reference: 'INV-9',
+        account: ACCOUNT,
+        amount: usdc('7'),
+      })
+      await tx.allocate({
+        tenantId: T,
+        movementId: unexplained!.id,
+        expectationId: e.id,
+        amount: usdc('7'),
+        strategy: 'manual',
+      })
       await tx.setDisposition(T, unexplained!.id, 'allocated')
     })
 
@@ -390,8 +526,18 @@ describe('doctor', () => {
         kind: 'initial',
         description: 'opening balance',
         lines: [
-          { account: 'assets:opening', role: 'other', side: 'debit', amount: usdc('3') },
-          { account: 'equity:opening', role: 'other', side: 'credit', amount: usdc('3') },
+          {
+            account: 'assets:opening',
+            role: 'other',
+            side: 'debit',
+            amount: usdc('3'),
+          },
+          {
+            account: 'equity:opening',
+            role: 'other',
+            side: 'credit',
+            amount: usdc('3'),
+          },
         ],
       }),
     )
@@ -399,7 +545,10 @@ describe('doctor', () => {
       e.kind === 'initial' && (e.movementId === null || e.lines[0]!.amount.equals(usdc('5')))
         ? { ...e, lines: [...e.lines, { ...e.lines[0]!, amount: usdc('1') }] }
         : e
-    const report = await doctor({ store: tampered(store, (es) => es.map(extra), 'everywhere'), tenantId: T })
+    const report = await doctor({
+      store: tampered(store, (es) => es.map(extra), 'everywhere'),
+      tenantId: T,
+    })
     expect(report.ok).toBe(false)
     expect(report.findings.map((f) => [f.code, f.movementId === null])).toEqual([
       ['journal_unbalanced', false],
@@ -411,7 +560,12 @@ describe('doctor', () => {
 describe('doctor over every captured Horizon fixture', () => {
   it('finds nothing wrong once every participant has been ingested, reconciled and posted', async () => {
     const dir = new URL('../../../fixtures/horizon/pubnet/', import.meta.url)
-    const ctx = (account: string, source: string) => ({ tenantId: T, network: 'public', source, account })
+    const ctx = (account: string, source: string) => ({
+      tenantId: T,
+      network: 'public',
+      source,
+      account,
+    })
     const facts: NewMovement[] = []
     for (const name of readdirSync(fileURLToPath(dir)).filter((f) => f.endsWith('.json'))) {
       const f = JSON.parse(readFileSync(fileURLToPath(new URL(name, dir)), 'utf8')) as {

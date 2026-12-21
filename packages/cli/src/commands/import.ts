@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Expectation, NewExpectation } from '@nostro-labs/nostro'
-import { ConstraintError, ValidationError } from '@nostro-labs/nostro'
+import { ConstraintError, ValidationError, expectationMatches } from '@nostro-labs/nostro'
 import type { Args } from '../args.js'
-import { COMMON, CliError, UsageError, flag, positionals, string, tenant } from '../args.js'
+import { COMMON, CliError, UsageError, flag, positionals, string, strings, tenant } from '../args.js'
 import type { Command } from '../command.js'
 import { COMMON_HELP, withStore } from '../command.js'
 import { parseCsv } from '../csv.js'
@@ -54,35 +54,40 @@ function rowArgs(row: ReadonlyMap<string, string>): Args {
   return { values, positionals: [row.get('reference') ?? ''], argv: [] }
 }
 
-/** The fields two expectations are compared on. Equal fields mean the same expectation. */
-function fieldsOf(e: NewExpectation | Expectation): Record<string, string> {
-  // Optional fields take the store's defaults, so an omitted field and its default compare equal.
-  const memo = e.memo ?? null
-  const dueAt = e.dueAt ?? null
-  const expiresAt = e.expiresAt ?? null
-  const metadata = e.metadata ?? {}
-  const payers = e.payers ?? []
-  const muxedId = e.muxedId ?? null
-  return {
-    account: e.account,
-    direction: e.direction ?? 'credit',
-    amount: e.amount.toString(),
-    asset: e.amount.asset,
-    muxedId: muxedId === null ? '' : String(muxedId),
-    memo: memo === null ? '' : `${memo.type}:${String(memo.value)}`,
-    payers: [...payers].sort().join('|'),
-    dueAt: dueAt === null ? '' : dueAt.toISOString(),
-    expiresAt: expiresAt === null ? '' : expiresAt.toISOString(),
-    metadata: JSON.stringify(Object.keys(metadata).sort().map((k) => [k, metadata[k]])),
+/** The first field on which two expectations differ, or null when they are the same. */
+function firstDifference(a: NewExpectation, b: Expectation): string | null {
+  if (expectationMatches(a, b)) return null
+  const fields: (keyof NewExpectation)[] = ['account', 'direction', 'amount', 'muxedId', 'memo', 'payers', 'dueAt', 'expiresAt', 'metadata']
+  for (const key of fields) {
+    const aa = (a as any)[key]
+    const bb = (b as any)[key]
+    const norm = (v: any) => {
+      if (v === undefined || v === null) return null
+      if (typeof v === 'bigint') return v.toString()
+      if (v instanceof Date) return v.toISOString()
+      if (Array.isArray(v)) return JSON.stringify(v)
+      if (typeof v === 'object' && 'toString' in v && typeof v.toString === 'function' && key === 'amount') return v.toString()
+      if (typeof v === 'object') return JSON.stringify(v)
+      return v
+    }
+    if (JSON.stringify(norm(aa)) !== JSON.stringify(norm(bb))) return String(key)
   }
+  return 'fields'
 }
 
-/** The first field on which two expectations differ, or null when they are the same. */
-function firstDifference(a: NewExpectation | Expectation, b: NewExpectation | Expectation): string | null {
-  const x = fieldsOf(a)
-  const y = fieldsOf(b)
-  for (const key of Object.keys(x)) if (x[key] !== y[key]) return key
-  return null
+/** An expectation from earlier in the same file, with the defaults the store would give it. */
+function asRecorded(e: NewExpectation | Expectation): Expectation {
+  if ('status' in e) return e
+  return {
+    ...e,
+    direction: e.direction ?? 'credit',
+    muxedId: e.muxedId ?? null,
+    memo: e.memo ?? null,
+    payers: e.payers ?? [],
+    dueAt: e.dueAt ?? null,
+    expiresAt: e.expiresAt ?? null,
+    metadata: e.metadata ?? {},
+  } as unknown as Expectation
 }
 
 interface RowOutcome {
@@ -103,24 +108,38 @@ interface Rows {
   readonly refused: Refusal[]
 }
 
-function fromCsv(text: string): Rows {
-  const [header, ...records] = parseCsv(text)
+function applyColumnMap(names: string[], map: ReadonlyMap<string,string>): string[] {
+  return names.map((n) => map.get(n) ?? n)
+}
+
+function fromCsv(text: string, columnMap: ReadonlyMap<string,string> = new Map()): Rows {
+  let records
+  try {
+    records = parseCsv(text)
+  } catch (err) {
+    throw new UsageError((err as Error).message)
+  }
+  const [header, ...rest] = records
   if (header === undefined) return { rows: [], refused: [] }
-  const names = header.cells.map((c) => c.trim())
-  for (const name of names) {
+  const rawNames = header.cells.map((c) => c.trim())
+  const mapped = applyColumnMap(rawNames, columnMap)
+  const seen = new Set<string>()
+  for (const name of mapped) {
+    if (seen.has(name)) throw new UsageError(`Duplicate column ${JSON.stringify(name)} in the header after mapping.`)
+    seen.add(name)
     if (!knownColumn(name)) throw new UsageError(`Unknown column ${JSON.stringify(name)} in the header.`)
   }
   for (const required of REQUIRED) {
-    if (!names.includes(required)) throw new UsageError(`The header must have a ${required} column.`)
+    if (!mapped.includes(required)) throw new UsageError(`The header must have a ${required} column.`)
   }
   const rows: { line: number; cells: Map<string, string> }[] = []
   const refused: Refusal[] = []
-  for (const record of records) {
-    if (record.cells.length !== names.length) {
-      refused.push({ line: record.line, error: `expected ${names.length} cells, found ${record.cells.length}.` })
+  for (const record of rest) {
+    if (record.cells.length !== mapped.length) {
+      refused.push({ line: record.line, error: `expected ${mapped.length} cells, found ${record.cells.length}.` })
       continue
     }
-    rows.push({ line: record.line, cells: new Map(names.map((name, i) => [name, record.cells[i]!])) })
+    rows.push({ line: record.line, cells: new Map(mapped.map((name, i) => [name, record.cells[i]!])) })
   }
   return { rows, refused }
 }
@@ -144,16 +163,22 @@ function fromJsonLines(text: string): Rows {
       return
     }
     const cells = new Map<string, string>()
+    let bad = false
     for (const [key, value] of Object.entries(object as Record<string, unknown>)) {
-      if (!knownColumn(key)) throw new UsageError(`Unknown field ${JSON.stringify(key)} on line ${line}.`)
-      if (value === null) cells.set(key, '')
-      else if (typeof value === 'string' || typeof value === 'number') cells.set(key, String(value))
-      else {
-        refused.push({ line, error: `${key} must be a string or number.` })
-        return
+      if (!knownColumn(key)) { refused.push({ line, error: `Unknown field ${JSON.stringify(key)}.` }); bad = true; break }
+      if (value === null) { cells.set(key, ''); continue }
+      if (typeof value === 'string') { cells.set(key, value); continue }
+      if (typeof value === 'number') {
+        if ((key === 'amount' || key === 'muxed_id' || key === 'memo_id') && !Number.isInteger(value) ? true : (key === 'amount' || key === 'muxed_id' || key === 'memo_id')) {
+          refused.push({ line, error: `${key} must be a string, not a JSON number (write it quoted to avoid rounding).` }); bad = true; break
+        }
+        // other numeric fields are rare; keep as string for compatibility
+        cells.set(key, String(value))
+        continue
       }
+      refused.push({ line, error: `${key} must be a string.` }); bad = true; break
     }
-    rows.push({ line, cells })
+    if (!bad) rows.push({ line, cells })
   })
   return { rows, refused }
 }
@@ -180,7 +205,7 @@ Options:
   --format <f>        csv or jsonl (default: jsonl for .jsonl and .ndjson files, else csv)
   --dry-run           Check every row; write nothing
 ${COMMON_HELP}`,
-  options: { ...COMMON, format: { type: 'string' }, 'dry-run': { type: 'boolean' } },
+  options: { ...COMMON, format: { type: 'string' }, 'dry-run': { type: 'boolean' }, map: { type: 'string', multiple: true } },
   async run(args, io) {
     const [source] = positionals(args, 1)
     if (source === undefined) throw new UsageError('Give the file to import, or - for standard input.')
@@ -203,9 +228,17 @@ ${COMMON_HELP}`,
     const format = string(args, 'format') ?? (source.endsWith('.jsonl') || source.endsWith('.ndjson') ? 'jsonl' : 'csv')
     if (format !== 'csv' && format !== 'jsonl') throw new UsageError(`--format takes csv or jsonl, not ${JSON.stringify(format)}.`)
 
+    const mapEntries = strings(args, 'map')
+    const columnMap = new Map<string, string>()
+    for (const m of mapEntries) {
+      const eq = m.indexOf('=')
+      if (eq < 1) throw new UsageError(`--map must be source=target, not ${JSON.stringify(m)}.`)
+      columnMap.set(m.slice(0, eq), m.slice(eq + 1))
+    }
+
     let parsed: Rows
     try {
-      parsed = format === 'csv' ? fromCsv(text) : fromJsonLines(text)
+      parsed = format === 'csv' ? fromCsv(text, columnMap) : fromJsonLines(text)
     } catch (err) {
       if (err instanceof UsageError) throw err
       throw new UsageError((err as Error).message)
@@ -233,7 +266,7 @@ ${COMMON_HELP}`,
           outcomes.push({ line: row.line, reference: expectation.reference, kind: 'create', expectation })
           continue
         }
-        const difference = firstDifference(earlier, expectation)
+        const difference = firstDifference(expectation, asRecorded(earlier))
         if (difference === null) {
           outcomes.push({ line: row.line, reference: expectation.reference, kind: 'skip' })
         } else {

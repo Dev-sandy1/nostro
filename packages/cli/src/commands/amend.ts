@@ -1,5 +1,5 @@
 import type { ExpectationChanges, Memo } from '@nostro-labs/nostro'
-import { ConstraintError, Money, NotFoundError, ValidationError, sumAmounts } from '@nostro-labs/nostro'
+import { ConstraintError, Money, NotFoundError, ValidationError, isAccountId, isValidAccountId, sumAmounts } from '@nostro-labs/nostro'
 import type { Args } from '../args.js'
 import { COMMON, CliError, UsageError, date, flag, positionals, string, strings, tenant } from '../args.js'
 import type { Command } from '../command.js'
@@ -103,7 +103,14 @@ ${COMMON_HELP}`,
       const memo = memoOf(args)
       if (memo !== undefined) changes.memo = memo
       const payers = strings(args, 'payer')
-      if (payers.length > 0) changes.payers = payers
+      if (payers.length > 0) {
+        for (const p of payers) {
+          // A malformed id gets the same answer as the API's (payers[0]: must be a G... account id);
+          // a well-formed one with a wrong checksum is refused here.
+          if (isAccountId(p) && !isValidAccountId(p)) throw new UsageError(`--payer ${JSON.stringify(p)} has an invalid checksum; check the account id.`)
+        }
+        changes.payers = payers
+      }
       if (flag(args, 'clear-due')) changes.dueAt = null
       else { const d = date(args, 'due'); if (d !== undefined) changes.dueAt = d }
       if (flag(args, 'clear-expires')) changes.expiresAt = null

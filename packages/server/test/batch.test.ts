@@ -4,7 +4,7 @@ import { apiKeys, createServer } from '../src/index.js'
 import { checkSchema } from '../src/validate.js'
 import { expectationBody } from '../src/schemas.js'
 
-const A = `G${'A'.repeat(55)}`
+const A = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
 const KEY = 'a'.repeat(64)
 const headers = { authorization: `Bearer ${KEY}` }
 const good = (reference: string, extra: object = {}) => ({ reference, account: A, amount: '1', ...extra })
@@ -75,7 +75,7 @@ describe('POST /v1/expectations/batch', () => {
     let calls = 0
     store.transaction = (async (fn: Parameters<typeof original>[0]) => {
       calls += 1
-      if (calls === 3) throw new Error('connection lost')
+      if (calls === 4) throw new Error('connection lost')
       return original(fn)
     }) as typeof store.transaction
     const res = await post(server, [good('one'), good('two'), good('three'), good('four'), good('five')])

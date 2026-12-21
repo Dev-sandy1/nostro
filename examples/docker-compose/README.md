@@ -43,4 +43,5 @@ exit 1 (2 for a malformed request).
 
 `migrate` runs before `serve` starts and is the only thing that changes the schema; run
 `docker compose run --rm migrate` after upgrading the image. `docker compose down` stops
-everything cleanly; add `-v` to delete the database too.
+everything cleanly; add `-v` to delete the database too. See [docs/operations.md](../../docs/operations.md)
+for upgrades, rollbacks, database backups, and rotating secrets.
