@@ -913,6 +913,14 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
     `CREATE INDEX decisions_tenant_seq ON ${s}.decisions (tenant_id, seq)`,
     `CREATE INDEX refund_links_tenant_seq ON ${s}.refund_links (tenant_id, seq)`,
   ],
+
+  (s) => [
+    `DROP INDEX expectations_fingerprint ON ${s}.expectations`,
+    `ALTER TABLE ${s}.expectations DROP COLUMN open_fingerprint`,
+    `ALTER TABLE ${s}.expectations ADD COLUMN open_fingerprint ${MONEY}
+       GENERATED ALWAYS AS (CASE WHEN status IN ('open', 'partially_paid') THEN fingerprint_suffix END) STORED`,
+    `CREATE UNIQUE INDEX expectations_fingerprint ON ${s}.expectations (tenant_id, account, asset, open_fingerprint)`,
+  ],
 ]
 
 export const SCHEMA_LISTS = {

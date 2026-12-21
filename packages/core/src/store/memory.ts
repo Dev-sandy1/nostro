@@ -120,7 +120,9 @@ import {
   checkJournalPeriodClose,
   checkJournalPeriodReopen,
   checkResolution,
+  fingerprintedAmount,
   issueMuxedId,
+  pickFingerprintSuffix,
   storedMemo,
   sameFacts,
 } from './rules.js'
@@ -702,7 +704,8 @@ abstract class MemoryReader implements StoreReader {
           d.tenantId === q.tenantId &&
           (q.movementId === undefined || d.movementId === q.movementId) &&
           (q.from === undefined || d.decidedAt >= q.from) &&
-          (q.to === undefined || d.decidedAt < q.to),
+          (q.to === undefined || d.decidedAt < q.to) &&
+          (q.afterSeq === undefined || d.seq > q.afterSeq),
       )
       .sort((a, b) => a.seq - b.seq)
     return q.limit === undefined ? out : out.slice(0, q.limit)
@@ -1889,22 +1892,32 @@ class MemoryTx extends MemoryReader implements StoreTx {
     let fingerprintSuffix: bigint | null = null
     if (n.fingerprintSuffix === 'allocate') {
       const taken = new Set<bigint>()
+      const openAmounts = new Set<bigint>()
       for (const e of this.draft.expectations.values()) {
-        if (e.tenantId === n.tenantId && e.account === n.account &&
-            e.amount.asset === n.amount.asset && e.status === 'open' &&
-            e.fingerprintSuffix !== null) {
-          taken.add(e.fingerprintSuffix)
+        if (
+          e.tenantId === n.tenantId &&
+          e.account === n.account &&
+          e.amount.asset === n.amount.asset &&
+          (e.status === 'open' || e.status === 'partially_paid')
+        ) {
+          if (e.fingerprintSuffix !== null) taken.add(e.fingerprintSuffix)
+          if (e.amount.decimals === n.amount.decimals) {
+            const allocated = this.allocationsOf('expectationId', e.id).reduce((sum, a) => sum + a.amount.raw, 0n)
+            openAmounts.add(e.amount.raw - allocated)
+          }
         }
       }
-      let candidate = 1n
-      while (taken.has(candidate)) candidate++
-      fingerprintSuffix = candidate
+      fingerprintSuffix = pickFingerprintSuffix(n.amount.raw, taken, openAmounts)
     } else if (n.fingerprintSuffix != null) {
-      // Check uniqueness among open expectations on the same (account, asset).
+      // Check uniqueness among open and part-paid expectations on the same (account, asset).
       for (const e of this.draft.expectations.values()) {
-        if (e.tenantId === n.tenantId && e.account === n.account &&
-            e.amount.asset === n.amount.asset && e.status === 'open' &&
-            e.fingerprintSuffix === n.fingerprintSuffix) {
+        if (
+          e.tenantId === n.tenantId &&
+          e.account === n.account &&
+          e.amount.asset === n.amount.asset &&
+          (e.status === 'open' || e.status === 'partially_paid') &&
+          e.fingerprintSuffix === n.fingerprintSuffix
+        ) {
           throw new ConstraintError(
             'expectation_fingerprint_unique',
             `fingerprint suffix ${n.fingerprintSuffix.toString()} is already in use on account ${n.account} / asset ${n.amount.asset}`,
@@ -1913,6 +1926,7 @@ class MemoryTx extends MemoryReader implements StoreTx {
       }
       fingerprintSuffix = n.fingerprintSuffix
     }
+    const storedAmount = fingerprintedAmount(n.amount, fingerprintSuffix)
     const now = this.now()
     const expectation: Expectation = Object.freeze({
       id: this.ids(),
@@ -1921,7 +1935,7 @@ class MemoryTx extends MemoryReader implements StoreTx {
       reference: n.reference,
       account: n.account,
       direction: n.direction ?? 'credit',
-      amount: n.amount,
+      amount: storedAmount,
       muxedId,
       memo: n.memo == null ? null : Object.freeze(storedMemo(n.memo)),
       payers: Object.freeze([...(n.payers ?? [])]),

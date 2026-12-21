@@ -2,6 +2,7 @@ import {
   HorizonClient,
   HorizonMovementConfirmer,
   assertIndependentHorizons,
+  pairInternalTransfers,
   parseConfirmAbove,
   rematch,
 } from '@nostro-labs/nostro'
@@ -29,6 +30,7 @@ Options:
   --confirm-above <asset=amt>  Threshold per asset (repeatable, e.g. native=1000 or USDC:G...=5000)
   --network <name>             Network label (used with --confirm-horizon; default testnet)
   --horizon <url>              Primary Horizon URL (checked against --confirm-horizon)
+  --pair-transfers             Pair internal transfers already in the exceptions queue
 ${COMMON_HELP}`,
   options: {
     ...COMMON,
@@ -39,6 +41,7 @@ ${COMMON_HELP}`,
     'confirm-above': { type: 'string', multiple: true },
     network: { type: 'string' },
     horizon: { type: 'string' },
+    'pair-transfers': { type: 'boolean' },
   },
   async run(args, io) {
     positionals(args, 0)
@@ -76,6 +79,32 @@ ${COMMON_HELP}`,
         confirmAbove: rules,
         network: net.name,
       }
+    }
+
+    if (flag(args, 'pair-transfers')) {
+      const report = await withStore(args, io, (store) => pairInternalTransfers({ store, tenantId, limit }))
+      const failed = report.errors.length > 0
+      if (flag(args, 'json')) {
+        await write(
+          io.stdout,
+          json({
+            examined: report.examined,
+            paired: report.paired,
+            skipped: report.skipped,
+            journalEntries: report.journalEntries,
+            errors: report.errors.map((e) => ({ movementId: e.movementId, error: e.error.message })),
+          }),
+        )
+        return failed ? 1 : 0
+      }
+      await write(
+        io.stdout,
+        `Examined ${report.examined} exception movement(s): paired ${report.paired} internal transfer(s), skipped ${report.skipped}. Posted ${report.journalEntries} journal entr${report.journalEntries === 1 ? 'y' : 'ies'}.\n`,
+      )
+      for (const e of report.errors) {
+        await write(io.stderr, `Failed on movement ${e.movementId}: ${clean(e.error.message)}\n`)
+      }
+      return failed ? 1 : 0
     }
 
     if (flag(args, 'all') && !flag(args, 'rematch')) throw new UsageError('--all requires --rematch')

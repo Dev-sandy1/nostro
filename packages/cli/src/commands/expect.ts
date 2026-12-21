@@ -99,6 +99,7 @@ export function expectationOf(args: Args, tenantId: string, resolvedAsset?: { re
     dueAt: date(args, 'due') ?? null,
     expiresAt: date(args, 'expires') ?? null,
     metadata: metadataOf(args),
+    ...(flag(args, 'fingerprint') ? { fingerprintSuffix: 'allocate' as const } : {}),
   }
 }
 
@@ -123,6 +124,7 @@ Options:
   --debit             Money you will pay out, rather than money you are owed
   --muxed-id <n>      The muxed (M...) id you gave the payer for this
   --issue-muxed-id    Issue the next free muxed id for this account
+  --fingerprint       Allocate a unique sub-unit suffix and add it to --amount
   --memo-text <text>  The text memo you asked the payer to send, if not the reference
   --memo-id <n>       The id memo you asked the payer to send
   --memo-hash <hex>   The 64 lowercase hex characters of the hash memo you asked for
@@ -142,6 +144,7 @@ Dates are 2026-10-31 (midnight UTC) or an instant with its offset, 2026-10-31T17
     debit: { type: 'boolean' },
     'muxed-id': { type: 'string' },
     'issue-muxed-id': { type: 'boolean' },
+    fingerprint: { type: 'boolean' },
     'memo-text': { type: 'string' },
     'memo-id': { type: 'string' },
     'memo-hash': { type: 'string' },

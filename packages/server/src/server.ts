@@ -380,6 +380,7 @@ interface ExpectationBody {
   dueAt?: string
   expiresAt?: string
   metadata?: Record<string, string>
+  fingerprint?: boolean
 }
 
 /**
@@ -471,6 +472,7 @@ async function toNewExpectation(store: Store, tenantId: string, b: ExpectationBo
     dueAt: b.dueAt === undefined ? null : new Date(b.dueAt),
     expiresAt: b.expiresAt === undefined ? null : new Date(b.expiresAt),
     metadata: b.metadata ?? {},
+    ...(b.fingerprint === true ? { fingerprintSuffix: 'allocate' as const } : {}),
   }
 }
 
@@ -498,6 +500,8 @@ export function createServer(options: ServerOptions): FastifyInstance {
       problem = new HttpProblem(409, 'reference_taken', 'An expectation with this reference already exists.')
     } else if (err instanceof ConstraintError && err.constraint === 'expectation_muxed_id_unique') {
       problem = new HttpProblem(409, 'muxed_id_taken', 'That muxed id is already used for an expectation on this account.')
+    } else if (err instanceof ConstraintError && err.constraint === 'expectation_fingerprint_unique') {
+      problem = new HttpProblem(409, 'fingerprint_taken', err.message)
     } else if (err instanceof ConstraintError && (err.constraint === 'expectation_not_amendable' || err.constraint === 'amendment_below_allocated' || err.constraint === 'expectation_has_allocations' || err.constraint === 'expectation_not_open')) {
       problem = new HttpProblem(409, 'expectation_conflict', err.message)
     } else if (err instanceof ConsumerPositionConflict) {
@@ -959,7 +963,13 @@ export function createServer(options: ServerOptions): FastifyInstance {
 
       v1.post<{ Body: ExpectationBody }>(
         '/expectations',
-        { schema: { body: expectationBody }, preValidation: async (request) => onlyStrings(request.body, '') },
+        {
+          schema: { body: expectationBody },
+          preValidation: async (request) => {
+            const b = request.body as unknown
+            onlyStrings(b && typeof b === 'object' && !Array.isArray(b) ? { ...(b as object), fingerprint: undefined } : b, '')
+          },
+        },
         async (request, reply) => {
           const input = await toNewExpectation(store, request.tenantId, request.body)
           const created = await store.transaction((tx) => tx.insertExpectation(input))
@@ -983,7 +993,11 @@ export function createServer(options: ServerOptions): FastifyInstance {
             const item = body[index] as unknown
             let input: NewExpectation
             try {
-              onlyStrings(item, `[${index}]`)
+              // fingerprint is the one boolean field (#186); every other value must be a string.
+              onlyStrings(
+                item !== null && typeof item === 'object' && !Array.isArray(item) ? { ...item, fingerprint: undefined } : item,
+                `[${index}]`,
+              )
               // The same schema, checked by the same rules, as POST /v1/expectations.
               const schemaProblem = checkSchema(expectationBody, item)
               if (schemaProblem !== null) throw new HttpProblem(400, 'invalid_request', schemaProblem)

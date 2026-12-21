@@ -167,7 +167,9 @@ import {
   checkResolution,
   claimableBalanceWaiting,
   exceptionChanged,
+  fingerprintedAmount,
   issueMuxedId,
+  pickFingerprintSuffix,
   expectationAmended,
   expectationChanged,
   expectationCreated,
@@ -638,6 +640,7 @@ class PgReader implements StoreReader {
       .add((p) => `movement_id = ${p}`, q.movementId)
       .add((p) => `decided_at >= ${p}`, q.from)
       .add((p) => `decided_at < ${p}`, q.to)
+      .add((p) => `seq > ${p}`, q.afterSeq)
     const sql = `SELECT * FROM ${this.s}.decisions${w} ORDER BY seq${w.limit(q.limit)}`
     return (await this.run<DecisionRow>(sql, w.params)).map(toDecisionRecord)
   }
@@ -2408,18 +2411,25 @@ class PgTx extends PgReader implements StoreTx {
       }
     }
     const takenFpByBucket = new Map<string, Set<bigint>>()
+    const openAmountsByBucket = new Map<string, { decimals: number; raw: bigint }[]>()
     if (fpBuckets.size > 0) {
       const lockKeys = [...fpBuckets.values()]
         .map((b) => `nostro:fingerprint:${this.s}:${b.tenantId}:${b.account}:${b.asset}`)
         .sort()
       await this.run('SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k', [lockKeys])
       const bucketList = [...fpBuckets.values()].map((b) => ({ tenant_id: b.tenantId, account: b.account, asset: b.asset }))
-      const rows = await this.run<{ tenant_id: string; account: string; asset: string; fingerprint_suffix: string }>(
-        `SELECT e.tenant_id, e.account, e.asset, e.fingerprint_suffix::text AS fingerprint_suffix
+      // Open and part-paid invoices hold their suffix, and their amount (or what is left of it)
+      // must not be reachable by a new fingerprinted amount (#186).
+      const rows = await this.run<{ tenant_id: string; account: string; asset: string; fingerprint_suffix: string | null; decimals: number; outstanding: string }>(
+        `SELECT e.tenant_id, e.account, e.asset, e.fingerprint_suffix::text AS fingerprint_suffix, e.decimals,
+                (e.amount - CASE WHEN e.status = 'partially_paid'
+                   THEN coalesce((SELECT sum(a.amount) FROM ${this.s}.allocations a
+                                   WHERE a.tenant_id = e.tenant_id AND a.expectation_id = e.id), 0)
+                   ELSE 0 END)::text AS outstanding
            FROM ${this.s}.expectations e
            JOIN jsonb_to_recordset($1::jsonb) AS x(tenant_id text, account text, asset text)
              ON e.tenant_id = x.tenant_id AND e.account = x.account AND e.asset = x.asset
-          WHERE e.status = 'open' AND e.fingerprint_suffix IS NOT NULL`,
+          WHERE e.status IN ('open', 'partially_paid')`,
         [JSON.stringify(bucketList)],
       )
       for (const r of rows) {
@@ -2429,7 +2439,13 @@ class PgTx extends PgReader implements StoreTx {
           set = new Set()
           takenFpByBucket.set(k, set)
         }
-        set.add(BigInt(r.fingerprint_suffix))
+        if (r.fingerprint_suffix != null) set.add(BigInt(r.fingerprint_suffix))
+        let amounts = openAmountsByBucket.get(k)
+        if (!amounts) {
+          amounts = []
+          openAmountsByBucket.set(k, amounts)
+        }
+        amounts.push({ decimals: Number(r.decimals), raw: BigInt(r.outstanding) })
       }
     }
 
@@ -2463,13 +2479,21 @@ class PgTx extends PgReader implements StoreTx {
           taken = new Set()
           takenFpByBucket.set(bk, taken)
         }
-        let candidate = 1n
-        while (taken.has(candidate)) candidate++
+        let amounts = openAmountsByBucket.get(bk)
+        if (!amounts) {
+          amounts = []
+          openAmountsByBucket.set(bk, amounts)
+        }
+        const openAmounts = new Set(amounts.filter((x) => x.decimals === n.amount.decimals).map((x) => x.raw))
+        const candidate = pickFingerprintSuffix(n.amount.raw, taken, openAmounts)
         taken.add(candidate)
         fingerprintSuffix = candidate
+        // A later item in this batch must not land on this one's amount either.
+        amounts.push({ decimals: n.amount.decimals, raw: fingerprintedAmount(n.amount, candidate).raw })
       } else if (n.fingerprintSuffix != null) {
         fingerprintSuffix = n.fingerprintSuffix
       }
+      const storedAmount = fingerprintedAmount(n.amount, fingerprintSuffix)
 
       const [memoType, memoValue, memoText] = memoColumns(n.memo)
       return {
@@ -2479,9 +2503,9 @@ class PgTx extends PgReader implements StoreTx {
         reference: n.reference,
         account: n.account,
         direction: n.direction ?? 'credit',
-        asset: n.amount.asset,
-        decimals: n.amount.decimals,
-        amount: n.amount.raw.toString(),
+        asset: storedAmount.asset,
+        decimals: storedAmount.decimals,
+        amount: storedAmount.raw.toString(),
         muxed_id: muxedId == null ? null : muxedId.toString(),
         memo_type: memoType,
         memo_value: memoValue,
@@ -2542,6 +2566,9 @@ class PgTx extends PgReader implements StoreTx {
       }
       if (isUniqueViolation(err, 'expectation_muxed_id_unique')) {
         throw new ConstraintError('expectation_muxed_id_unique', 'a muxed id in this batch is already used on its account')
+      }
+      if (isUniqueViolation(err, 'expectations_fingerprint')) {
+        throw new ConstraintError('expectation_fingerprint_unique', 'that amount suffix is already used on this account and asset')
       }
       throw err
     }
@@ -2617,7 +2644,7 @@ class PgTx extends PgReader implements StoreTx {
     const [row] = await this.run<ExpectationRow>(
       `UPDATE ${this.s}.expectations
          SET amount = $3, decimals = $4, asset = $5, muxed_id = $6, memo_type = $7, memo_value = $8, memo_text = $9,
-             payers = $10, due_at = $11, expires_at = $12, status = $13, metadata = $14, updated_at = $15
+             payers = $10, due_at = $11, expires_at = $12, status = $13, metadata = $14, fingerprint_suffix = $15, updated_at = $16
        WHERE tenant_id = $1 AND id = $2 RETURNING *`,
       [
         tenantId,
@@ -2634,6 +2661,7 @@ class PgTx extends PgReader implements StoreTx {
         next.expiresAt,
         next.status,
         JSON.stringify({ ...next.metadata }),
+        next.fingerprintSuffix == null ? null : next.fingerprintSuffix.toString(),
         next.updatedAt,
       ],
     )

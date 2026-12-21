@@ -169,7 +169,9 @@ import {
   checkResolution,
   claimableBalanceWaiting,
   exceptionChanged,
+  fingerprintedAmount,
   issueMuxedId,
+  pickFingerprintSuffix,
   expectationAmended,
   expectationChanged,
   expectationCreated,
@@ -1007,6 +1009,7 @@ w.add('tenant_id = ?', query.tenantId)
       .add('movement_id = ?', q.movementId)
       .add('decided_at >= ?', q.from === undefined ? undefined : q.from.getTime())
       .add('decided_at < ?', q.to === undefined ? undefined : q.to.getTime())
+      .add('seq > ?', q.afterSeq)
     const rows = this.all(`SELECT * FROM decisions${w} ORDER BY seq${w.limit(q.limit)}`, w.params)
     return rows.map(toDecisionRecord)
   }
@@ -2315,50 +2318,82 @@ class SqliteTx extends SqliteReader implements StoreTx {
     // Resolve fingerprintSuffix: 'allocate' picks the lowest free value.
     let fingerprintSuffix: bigint | null = null
     if (n.fingerprintSuffix === 'allocate') {
-      const rows = this.all(
-        "SELECT fingerprint_suffix FROM expectations WHERE tenant_id = ? AND account = ? AND asset = ? AND status = 'open' AND fingerprint_suffix IS NOT NULL ORDER BY CAST(fingerprint_suffix AS INTEGER)",
+      const openRows = this.all(
+        "SELECT id, amount, decimals, status, fingerprint_suffix FROM expectations WHERE tenant_id = ? AND account = ? AND asset = ? AND status IN ('open', 'partially_paid')",
         [n.tenantId, n.account, n.amount.asset],
       ) as Row[]
-      const taken = new Set(rows.map((r) => BigInt(r.fingerprint_suffix as string)))
-      let candidate = 1n
-      while (taken.has(candidate)) candidate++
-      fingerprintSuffix = candidate
+      const taken = new Set<bigint>()
+      const openAmounts = new Set<bigint>()
+      const partIds: string[] = []
+      for (const r of openRows) {
+        if (r.fingerprint_suffix != null) taken.add(BigInt(r.fingerprint_suffix as string))
+        if (r.status === 'partially_paid') partIds.push(r.id as string)
+        else if (Number(r.decimals) === n.amount.decimals) openAmounts.add(BigInt(r.amount as string))
+      }
+      const allocatedByExp = new Map<string, bigint>()
+      if (partIds.length > 0) {
+        const allocRows = this.all(
+          `SELECT expectation_id, amount FROM allocations WHERE tenant_id = ? AND expectation_id IN (${partIds.map(() => '?').join(',')})`,
+          [n.tenantId, ...partIds],
+        ) as Row[]
+        for (const a of allocRows) {
+          const eid = a.expectation_id as string
+          allocatedByExp.set(eid, (allocatedByExp.get(eid) ?? 0n) + BigInt(a.amount as string))
+        }
+      }
+      for (const r of openRows) {
+        if (r.status === 'partially_paid' && Number(r.decimals) === n.amount.decimals) {
+          const rem = BigInt(r.amount as string) - (allocatedByExp.get(r.id as string) ?? 0n)
+          openAmounts.add(rem)
+        }
+      }
+      fingerprintSuffix = pickFingerprintSuffix(n.amount.raw, taken, openAmounts)
     } else if (n.fingerprintSuffix != null) {
       fingerprintSuffix = n.fingerprintSuffix
     }
+    const storedAmount = fingerprintedAmount(n.amount, fingerprintSuffix)
     const [memoType, memoValue, memoText] = memoColumns(n.memo)
     const now = this.now().getTime()
     const id = this.ids()
-    const row = this.one(
-      `INSERT INTO expectations (
-         id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
-         memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata, schedule_id, schedule_period,
-         fingerprint_suffix, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-      [
-        id,
-        n.tenantId,
-        n.reference,
-        n.account,
-        n.direction ?? 'credit',
-        n.amount.asset,
-        n.amount.decimals,
-        n.amount.raw.toString(),
-        muxedId == null ? null : muxedId.toString(),
-        memoType,
-        memoValue,
-        memoText,
-        JSON.stringify(n.payers ?? []),
-        ms(n.dueAt),
-        ms(n.expiresAt),
-        JSON.stringify(n.metadata ?? {}),
-          n.scheduleId ?? null, n.schedulePeriod ?? null,
-        fingerprintSuffix == null ? null : fingerprintSuffix.toString(),
-        now,
-        now,
-      ],
-    )!
+    let row: Row
+    try {
+      row = this.one(
+        `INSERT INTO expectations (
+           id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
+           memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata, schedule_id, schedule_period,
+           fingerprint_suffix, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)
+         RETURNING *`,
+        [
+          id,
+          n.tenantId,
+          n.reference,
+          n.account,
+          n.direction ?? 'credit',
+          storedAmount.asset,
+          storedAmount.decimals,
+          storedAmount.raw.toString(),
+          muxedId == null ? null : muxedId.toString(),
+          memoType,
+          memoValue,
+          memoText,
+          JSON.stringify(n.payers ?? []),
+          ms(n.dueAt),
+          ms(n.expiresAt),
+          JSON.stringify(n.metadata ?? {}),
+          n.scheduleId ?? null,
+          n.schedulePeriod ?? null,
+          fingerprintSuffix == null ? null : fingerprintSuffix.toString(),
+          now,
+          now,
+        ],
+      )!
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('fingerprint_suffix already in use')) {
+        throw new ConstraintError('expectation_fingerprint_unique', 'that amount suffix is already used on this account and asset')
+      }
+      throw err
+    }
     const index = this.db.prepare(
       'INSERT OR IGNORE INTO expectation_reference_index (tenant_id, normalized, expectation_id) VALUES (?, ?, ?)',
     )
@@ -2404,7 +2439,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
     const saved = toExpectation(
       this.one(
         `UPDATE expectations SET amount = ?, decimals = ?, asset = ?, muxed_id = ?, memo_type = ?, memo_value = ?, memo_text = ?,
-           payers = ?, due_at = ?, expires_at = ?, status = ?, metadata = ?, updated_at = ?
+           payers = ?, due_at = ?, expires_at = ?, status = ?, metadata = ?, fingerprint_suffix = ?, updated_at = ?
          WHERE id = ? RETURNING *`,
         [
           next.amount.raw.toString(),
@@ -2419,6 +2454,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
           ms(next.expiresAt),
           next.status,
           JSON.stringify({ ...next.metadata }),
+          next.fingerprintSuffix == null ? null : next.fingerprintSuffix.toString(),
           next.updatedAt.getTime(),
           e.id,
         ],

@@ -594,6 +594,20 @@ describe('resolving exceptions', () => {
     expect((await resolve(id, { action: 'ignore', note: 'n' }, OTHER_KEY)).statusCode).toBe(404)
     expect((await resolve(id, { action: 'ignore', note: 'still open' })).statusCode).toBe(200)
   })
+
+  it('when two people send different answers for one movement at once, one wins and the other gets 409', async () => {
+    const { id, resolve, owe } = await unmatched()
+    await owe('INV-RACE', '7')
+    const [a, b] = await Promise.all([
+      resolve(id, { action: 'apply', allocations: [{ reference: 'INV-RACE' }], note: 'person A' }),
+      resolve(id, { action: 'ignore', note: 'person B' }),
+    ])
+    const statuses = [a.statusCode, b.statusCode].sort()
+    expect(statuses).toEqual([200, 409])
+    const loser = a.statusCode === 409 ? a.json() : b.json()
+    expect(loser).toMatchObject({ status: 409, code: 'resolution_refused' })
+    expect(loser.detail).toContain('exception_not_open')
+  })
 })
 
 describe('events', () => {

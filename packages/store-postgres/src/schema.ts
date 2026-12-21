@@ -1160,6 +1160,12 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
     CREATE INDEX IF NOT EXISTS journal_entries_tenant_seq ON ${s}.journal_entries (tenant_id, seq);
     CREATE INDEX IF NOT EXISTS refund_links_tenant_seq ON ${s}.refund_links (tenant_id, seq);
   `,
+  (s) => `
+    DROP INDEX IF EXISTS ${s}.expectations_fingerprint;
+    CREATE UNIQUE INDEX IF NOT EXISTS expectations_fingerprint
+      ON ${s}.expectations (tenant_id, account, asset, fingerprint_suffix)
+      WHERE status IN ('open', 'partially_paid') AND fingerprint_suffix IS NOT NULL;
+  `,
 ]
 
 export const SCHEMA_LISTS = {

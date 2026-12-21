@@ -360,6 +360,11 @@ export function assertValidNewExpectation(e: NewExpectation): void {
   e.payers?.forEach((p, i) => classicAccount(`payers[${i}]`, p));
   if (e.dueAt != null) date("dueAt", e.dueAt);
   if (e.expiresAt != null) date("expiresAt", e.expiresAt);
+  if (e.fingerprintSuffix !== undefined && e.fingerprintSuffix !== null && e.fingerprintSuffix !== 'allocate') {
+    if (typeof e.fingerprintSuffix !== 'bigint' || e.fingerprintSuffix <= 0n || e.fingerprintSuffix > UINT64_MAX) {
+      throw new ValidationError("fingerprintSuffix", 'must be a positive bigint (1..2^64-1) or "allocate"');
+    }
+  }
   if (e.metadata !== undefined) {
     for (const [k, v] of Object.entries(e.metadata)) {
       if (typeof v !== "string")
@@ -371,6 +376,9 @@ export function assertValidNewExpectation(e: NewExpectation): void {
 }
 
 export function assertValidExpectationChanges(c: import('./types.js').ExpectationChanges): void {
+  if ('fingerprintSuffix' in (c as object)) {
+    throw new ValidationError('fingerprintSuffix', 'cannot be amended directly; amend amount instead')
+  }
   let any = false
   if (c.amount !== undefined) { any = true; positive('amount', c.amount) }
   if (c.muxedId !== undefined) { any = true; if (c.muxedId != null) uint64('muxedId', c.muxedId) }

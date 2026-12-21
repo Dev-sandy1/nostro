@@ -52,8 +52,9 @@ Options:
   --ignore            This is not something to reconcile. What was allocated stays allocated
   --close             The exception is dealt with. Refused if an undecided movement depends on it
   --dismiss           With --close: dismissed, rather than resolved
-  --file <path>       CSV with columns: exception id,action,reference[=amount],note
-  --mode <mode>       Batch mode: atomic or row (default atomic)
+  --file <path>       CSV with columns: exception id,action,reference[=amount],note (up to 200 rows)
+  --mode <mode>       Batch mode: atomic (all-or-nothing, default) or row (commits each valid row;
+                      safe to retry with the same file after fixing bad rows or transient errors)
   --note <why>        Required. Kept with what this closes
 ${COMMON_HELP}`,
   options: {

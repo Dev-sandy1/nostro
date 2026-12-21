@@ -96,6 +96,7 @@ export interface ExpectationJson {
   readonly scheduleId?: string | null
   readonly schedulePeriod?: string | null
   readonly metadata: Readonly<Record<string, string>>
+  readonly fingerprintSuffix: string | null
   readonly createdAt: string
   readonly updatedAt: string
 }
@@ -214,6 +215,7 @@ export function expectationJson(e: Expectation): ExpectationJson {
     cancelReason: e.cancelReason,
     ...(e.scheduleId ? { scheduleId: e.scheduleId, schedulePeriod: e.schedulePeriod ?? null } : {}),
     metadata: { ...e.metadata },
+    fingerprintSuffix: e.fingerprintSuffix === null ? null : e.fingerprintSuffix.toString(),
     createdAt: e.createdAt.toISOString(),
     updatedAt: e.updatedAt.toISOString(),
   }
@@ -394,7 +396,7 @@ export function expectationFromJson(j: ExpectationJson, tenantId = ''): Expectat
     scheduleId: j.scheduleId ?? null,
     schedulePeriod: j.schedulePeriod ?? null,
     metadata: { ...j.metadata },
-    fingerprintSuffix: null,
+    fingerprintSuffix: j.fingerprintSuffix == null ? null : BigInt(j.fingerprintSuffix),
     createdAt: new Date(j.createdAt),
     updatedAt: new Date(j.updatedAt),
   }

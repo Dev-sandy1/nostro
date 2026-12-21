@@ -30,14 +30,52 @@ export interface ExplainReport {
   readonly reason: string | null
 }
 
-const same = (a: Json, b: Json) => JSON.stringify(a) === JSON.stringify(b)
+interface ResultShape {
+  readonly outcome?: string
+  readonly code?: string | null
+  readonly expectationId?: string | null
+  readonly amount?: string | null
+  readonly residual?: string | null
+  readonly reason?: string | null
+}
+
+function sameOutcome(recorded: Json, proposed: Json): boolean {
+  const a = (recorded ?? {}) as ResultShape
+  const b = (proposed ?? {}) as ResultShape
+  if (a.outcome !== b.outcome) return false
+  if (a.outcome === 'allocate') {
+    return (
+      a.expectationId === b.expectationId &&
+      a.amount === b.amount &&
+      (a.residual ?? null) === (b.residual ?? null)
+    )
+  }
+  if (a.outcome === 'exception') {
+    return a.code === b.code && (a.expectationId ?? null) === (b.expectationId ?? null)
+  }
+  if (a.outcome === 'ignore') {
+    return (a.reason ?? null) === (b.reason ?? null)
+  }
+  return JSON.stringify(a) === JSON.stringify(b)
+}
 
 function replay(snapshot: DecisionSnapshot, options: DecideOptions): { decision: Decision; options: DecideOptions } | string {
+  const recordedOutcome = (snapshot.result as { outcome?: string } | null)?.outcome
+  if (recordedOutcome === 'internal_transfer' || recordedOutcome === 'refund') {
+    return `this movement was decided as ${recordedOutcome}, outside matching strategies`
+  }
   let inputs
   try {
     inputs = decodeInputs(snapshot.inputs)
   } catch (err) {
     return `recorded inputs cannot be decoded: ${(err as Error).message}`
+  }
+  if (options.strategies !== undefined) {
+    const recordedNames = new Set(snapshot.options.strategies)
+    const missing = options.strategies.filter((s) => !recordedNames.has(s.name))
+    if (missing.length > 0) {
+      return `strategy ${missing.map((s) => s.name).join(', ')} was not in the recorded strategy list`
+    }
   }
   const strategies = options.strategies ?? resolveStrategies(snapshot.options.strategies)
   if (strategies === null) return 'the strategies used for this decision are not available'
@@ -46,7 +84,8 @@ function replay(snapshot: DecisionSnapshot, options: DecideOptions): { decision:
     margin: options.margin ?? snapshot.options.margin,
     strategies,
   }
-  return { decision: decide(inputs.movement, inputs.candidates, resolved), options: resolved }
+  const considered = snapshot.inputs.considered ?? inputs.candidates.length
+  return { decision: decide(inputs.movement, inputs.candidates, resolved, considered), options: resolved }
 }
 
 /** Re-run the recorded decision with today's engine and say whether it agrees. */
@@ -78,7 +117,7 @@ export async function explainMovement(options: ExplainOptions): Promise<ExplainR
     }
   }
   const current = decisionResult(outcome.decision)
-  const agrees = same(current, snapshot.result)
+  const agrees = sameOutcome(snapshot.result, current)
   return {
     movementId,
     status: agrees ? 'agree' : 'disagree',
@@ -101,7 +140,13 @@ export interface ReplayOptions {
   readonly limit?: number | undefined
 }
 
-export type ReplayChange = 'none' | 'would_settle' | 'would_go_to_person' | 'would_change_expectation' | 'unreplayable'
+export type ReplayChange =
+  | 'none'
+  | 'would_settle'
+  | 'would_go_to_person'
+  | 'would_change_expectation'
+  | 'would_change_exception'
+  | 'unreplayable'
 
 export interface ReplayRow {
   readonly movementId: string
@@ -121,29 +166,63 @@ export interface ReplayReport {
   readonly wouldSettle: number
   readonly wouldGoToPerson: number
   readonly wouldChangeExpectation: number
+  readonly wouldChangeException: number
   readonly unreplayable: number
+  readonly truncated: boolean
   readonly rows: readonly ReplayRow[]
 }
 
 function changeOf(recorded: Json, proposed: Json): ReplayChange {
-  if (same(recorded, proposed)) return 'none'
-  const a = recorded as { outcome?: string; expectationId?: string | null }
-  const b = proposed as { outcome?: string; expectationId?: string | null }
+  if (sameOutcome(recorded, proposed)) return 'none'
+  const a = recorded as ResultShape
+  const b = proposed as ResultShape
   if (a.outcome !== 'allocate' && b.outcome === 'allocate') return 'would_settle'
   if (a.outcome === 'allocate' && b.outcome !== 'allocate') return 'would_go_to_person'
-  if (a.expectationId !== b.expectationId) return 'would_change_expectation'
+  if (a.outcome === 'allocate' && b.outcome === 'allocate' && a.expectationId !== b.expectationId) {
+    return 'would_change_expectation'
+  }
+  if (a.outcome === 'exception' && b.outcome === 'exception' && a.code !== b.code) {
+    return 'would_change_exception'
+  }
   return 'would_go_to_person'
 }
+
+const REPLAY_PAGE_SIZE = 500
 
 /** Replay every decision in a range under the proposed options, without writing. */
 export async function replayDecisions(options: ReplayOptions): Promise<ReplayReport> {
   const { store, tenantId, from, to, limit } = options
-  const query: DecisionQuery = { tenantId, limit: limit ?? 1000 }
-  if (from !== undefined) (query as { from?: Date }).from = from
-  if (to !== undefined) (query as { to?: Date }).to = to
-  const records = await store.listDecisions(query)
+  const records = []
+  let afterSeq: number | undefined
+  let truncated = false
+  for (;;) {
+    const remaining = limit === undefined ? REPLAY_PAGE_SIZE : limit - records.length + 1
+    const pageLimit = Math.min(REPLAY_PAGE_SIZE, remaining)
+    const query: DecisionQuery = {
+      tenantId,
+      limit: pageLimit,
+      ...(afterSeq === undefined ? {} : { afterSeq }),
+      ...(from === undefined ? {} : { from }),
+      ...(to === undefined ? {} : { to }),
+    }
+    const batch = await store.listDecisions(query)
+    if (batch.length === 0) break
+    if (limit !== undefined && records.length + batch.length > limit) {
+      records.push(...batch.slice(0, limit - records.length))
+      truncated = true
+      break
+    }
+    records.push(...batch)
+    afterSeq = batch[batch.length - 1]!.seq
+    if (batch.length < pageLimit) break
+  }
+
   const movements = records.map((r) => r.movementId)
-  const allocations = movements.length === 0 ? [] : await store.listAllocations({ tenantId, movementIds: movements })
+  const allocations = []
+  for (let i = 0; i < movements.length; i += REPLAY_PAGE_SIZE) {
+    const chunk = movements.slice(i, i + REPLAY_PAGE_SIZE)
+    allocations.push(...(await store.listAllocations({ tenantId, movementIds: chunk })))
+  }
   const manual = new Map<string, (typeof allocations)[number]>()
   for (const a of allocations) {
     if (a.strategy !== 'manual') continue
@@ -154,7 +233,14 @@ export async function replayDecisions(options: ReplayOptions): Promise<ReplayRep
   }
 
   const rows: ReplayRow[] = []
-  const totals = { unchanged: 0, wouldSettle: 0, wouldGoToPerson: 0, wouldChangeExpectation: 0, unreplayable: 0 }
+  const totals = {
+    unchanged: 0,
+    wouldSettle: 0,
+    wouldGoToPerson: 0,
+    wouldChangeExpectation: 0,
+    wouldChangeException: 0,
+    unreplayable: 0,
+  }
   for (const record of records) {
     const strategies = options.options?.strategies ?? options.strategies
     const outcome = replay(record.snapshot, strategies === undefined ? { ...options.options } : { ...options.options, strategies })
@@ -177,6 +263,7 @@ export async function replayDecisions(options: ReplayOptions): Promise<ReplayRep
     else if (change === 'would_settle') totals.wouldSettle++
     else if (change === 'would_go_to_person') totals.wouldGoToPerson++
     else if (change === 'would_change_expectation') totals.wouldChangeExpectation++
+    else if (change === 'would_change_exception') totals.wouldChangeException++
     const person = manual.get(record.movementId)
     const expected = proposed as { expectationId?: string | null }
     rows.push({
@@ -192,5 +279,5 @@ export async function replayDecisions(options: ReplayOptions): Promise<ReplayRep
       reason: null,
     })
   }
-  return { engineVersion: ENGINE_VERSION, replayed: records.length, ...totals, rows }
+  return { engineVersion: ENGINE_VERSION, replayed: records.length, ...totals, truncated, rows }
 }

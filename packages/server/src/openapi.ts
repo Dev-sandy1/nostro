@@ -343,7 +343,7 @@ export function buildOpenApi() {
               ...ok('Expectation', 'Recorded'),
               headers: { Location: { description: 'Where it can be read back.', schema: { type: 'string' } } },
             },
-            '409': problem('The reference or muxed id is already used in this tenant (`reference_taken`, `muxed_id_taken`).'),
+            '409': problem('The reference, muxed id, or fingerprint suffix is already used (`reference_taken`, `muxed_id_taken`, `fingerprint_taken`).'),
             '422': problem('Well formed but not recordable exactly, e.g. more decimals than the asset has (`invalid_expectation`).'),
             ...errors,
           },

@@ -1236,6 +1236,37 @@ PRIMARY KEY (tenant_id, destination)
     CREATE INDEX IF NOT EXISTS journal_entries_tenant_seq ON journal_entries (tenant_id, seq);
     CREATE INDEX IF NOT EXISTS refund_links_tenant_seq ON refund_links (tenant_id, seq);
   `,
+  `
+    DROP TRIGGER IF EXISTS expectations_fingerprint_insert;
+    DROP TRIGGER IF EXISTS expectations_fingerprint_update;
+    CREATE TRIGGER expectations_fingerprint_insert
+      BEFORE INSERT ON expectations
+      WHEN NEW.fingerprint_suffix IS NOT NULL AND NEW.status IN ('open', 'partially_paid')
+        AND EXISTS (
+          SELECT 1 FROM expectations
+          WHERE tenant_id = NEW.tenant_id
+            AND account = NEW.account
+            AND asset = NEW.asset
+            AND fingerprint_suffix = NEW.fingerprint_suffix
+            AND status IN ('open', 'partially_paid')
+        )
+      BEGIN SELECT RAISE(ABORT, 'fingerprint_suffix already in use on this account/asset'); END;
+    CREATE TRIGGER expectations_fingerprint_update
+      BEFORE UPDATE ON expectations
+      WHEN NEW.fingerprint_suffix IS NOT NULL AND NEW.status IN ('open', 'partially_paid')
+        AND (NEW.fingerprint_suffix IS NOT OLD.fingerprint_suffix
+             OR NEW.status IS NOT OLD.status)
+        AND EXISTS (
+          SELECT 1 FROM expectations
+          WHERE tenant_id = NEW.tenant_id
+            AND account = NEW.account
+            AND asset = NEW.asset
+            AND fingerprint_suffix = NEW.fingerprint_suffix
+            AND status IN ('open', 'partially_paid')
+            AND id <> NEW.id
+        )
+      BEGIN SELECT RAISE(ABORT, 'fingerprint_suffix already in use on this account/asset'); END;
+  `,
 ]
 
 export const SCHEMA_LISTS = {

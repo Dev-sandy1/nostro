@@ -109,6 +109,7 @@ export interface CreateExpectationBody {
   readonly dueAt?: string
   readonly expiresAt?: string
   readonly metadata?: Readonly<Record<string, string>>
+  readonly fingerprint?: boolean
 }
 
 export interface CancelExpectationBody {
