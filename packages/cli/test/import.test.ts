@@ -107,10 +107,15 @@ describe('nostro import', () => {
     const cwd = await migrated()
     const lines = [
       JSON.stringify({ reference: 'J-1', account: A, amount: '5', memo_text: 'J-1' }),
-      JSON.stringify({ reference: 'J-2', account: A, amount: 6, 'meta.po': '77' }),
+      JSON.stringify({ reference: 'J-2', account: A, amount: '6', 'meta.po': '77' }),
     ]
     const run = await nostro(cwd, ['import', writeFile(cwd, 'h.jsonl', lines.join('\n') + '\n')])
-    expect(run.code).toBe(0)
+    expect(run.code, run.stdout + run.stderr).toBe(0)
+    expect((await expectationsJson(cwd)).map((r) => r.reference).sort()).toEqual(['J-1', 'J-2'])
+
+    // An amount written as a JSON number could already be rounded, so it is refused (#323).
+    const number = await nostro(cwd, ['import', writeFile(cwd, 'n.jsonl', JSON.stringify({ reference: 'J-3', account: A, amount: 6 }) + '\n')])
+    expect(number.stdout + number.stderr).toContain('amount must be a string, not a JSON number')
     expect((await expectationsJson(cwd)).map((r) => r.reference).sort()).toEqual(['J-1', 'J-2'])
   })
 })
